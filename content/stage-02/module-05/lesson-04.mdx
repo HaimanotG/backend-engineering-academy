@@ -1,0 +1,364 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A migration is a schema change with a deploy attached. On a laptop with an empty database, almost anything works. On a production table with 40 million rows and continuous traffic, the same migration can lock writes, rewrite a table, or fail halfway and leave the application running against a schema it no longer understands.
+
+This lesson is about changing schemas safely while the application is live: forward-only thinking, expand-and-contract, lock awareness, backfills and the difference between a migration that is correct and one that is safe.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Write migrations that deploy without blocking traffic.
+- Use expand-and-contract for changes that cannot happen in one step.
+- Avoid table rewrites and long locks on large tables.
+- Backfill data in batches with resumability.
+- Decouple schema changes from application deploys.
+- Roll back safely, or know why you cannot.
+
+## The real-world problem: the migration that took the site down
+
+RetailOS deploys a migration that adds a `NOT NULL` column with a default to a table of 30 million orders:
+
+```sql
+ALTER TABLE orders ADD COLUMN channel text NOT NULL DEFAULT 'web';
+```
+
+On the team's PostgreSQL version this rewrites the entire table while holding an `ACCESS EXCLUSIVE` lock. The deploy waits; every read and write to orders blocks; the health check times out; the load balancer removes the nodes; the site is down for eleven minutes.
+
+The column was harmless. The operation was not.
+
+A second migration adds an index without `CONCURRENTLY`, blocking writes for the duration of the build. A third renames a column in one step, and the old application code — still running during a rolling deploy — starts failing because the column it expects is gone.
+
+Each mistake has a known remedy. The discipline is to plan the change as a sequence of compatible states rather than a single statement.
+
+<Callout variant="insight" title="Migrations run while the old code is still serving">
+  A rolling deploy means two versions of the application run at once. Every schema change must be compatible with both versions until the new version is fully live. That constraint, not the SQL, drives the plan.
+</Callout>
+
+## Generate, then edit
+
+Laravel's generator gives a useful skeleton:
+
+```bash
+php artisan make:migration add_channel_to_orders_table --table=orders
+```
+
+```php title="database/migrations/2026_01_12_000000_add_channel_to_orders_table.php"
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('orders', function (Blueprint $table) {
+            $table->string('channel', 32)->nullable()->after('status');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('orders', function (Blueprint $table) {
+            $table->dropColumn('channel');
+        });
+    }
+};
+```
+
+A few rules:
+
+- **One concern per migration.** A migration that adds a column, backfills it and adds a constraint is three deploys in one file.
+- **`up()` and `down()` should be honest.** If `down()` loses data, say so in a comment; do not pretend it is reversible.
+- **Never edit a migration that has run in production.** Add a new one.
+- **Name the migration for the intent**, not the SQL: `add_channel_to_orders` explains why.
+
+## Expand and contract
+
+The safest pattern for a breaking change has three phases:
+
+<FlowDiagram
+  title="Expand, migrate, contract"
+  steps={[
+    { title: "Expand", detail: "Add the new column or table as nullable; deploy code that writes both." },
+    { title: "Backfill", detail: "Populate existing rows in batches while both versions run." },
+    { title: "Switch reads", detail: "Deploy code that reads the new shape." },
+    { title: "Constrain", detail: "Add NOT NULL, unique or foreign keys once data is clean." },
+    { title: "Remove old", detail: "Drop the old column or code path in a later deploy." },
+  ]}
+  caption="Three deploys are cheaper than one outage. Each phase is compatible with the previous application version."
+/>
+
+### Renaming a column
+
+A direct rename breaks the old code. Instead:
+
+1. Add `new_name` as nullable.
+2. Deploy code that writes both `old_name` and `new_name`.
+3. Backfill `new_name` from `old_name`.
+4. Deploy code that reads `new_name`.
+5. Drop `old_name`.
+
+If the rename is purely internal and no old code will run, a direct rename is fine. The pattern is for rolling deploys and external consumers.
+
+### Changing a type
+
+Changing `varchar` to `text` or widening a numeric type is usually metadata-only. Narrowing, or converting between incompatible types, rewrites the table. Use a new column:
+
+```sql
+ALTER TABLE products ADD COLUMN price_minor bigint;
+-- backfill in batches
+-- add constraint, switch reads, drop old column
+```
+
+<Callout variant="warning" title="Adding NOT NULL with a default may rewrite">
+  Recent PostgreSQL versions can add a column with a constant default without a rewrite, but adding `NOT NULL` still requires validation. On large tables, add the column nullable, backfill, then add the constraint with `NOT VALID` and validate separately.
+</Callout>
+
+## Locks
+
+Every DDL statement takes a lock. The question is which lock and for how long.
+
+| Operation | Lock | Risk |
+| --- | --- | --- |
+| `ADD COLUMN` (nullable, no default) | brief `ACCESS EXCLUSIVE` | low |
+| `ADD COLUMN ... DEFAULT` | version-dependent | possible rewrite |
+| `CREATE INDEX` | `SHARE` | blocks writes |
+| `CREATE INDEX CONCURRENTLY` | weaker, longer | does not block writes |
+| `ALTER COLUMN TYPE` | `ACCESS EXCLUSIVE` | rewrite |
+| `ADD CONSTRAINT ... NOT VALID` | brief | low |
+| `VALIDATE CONSTRAINT` | `SHARE UPDATE EXCLUSIVE` | concurrent reads/writes allowed |
+| `DROP COLUMN` | brief `ACCESS EXCLUSIVE` | metadata only |
+
+For large tables:
+
+```sql
+-- Safe: does not block writes.
+CREATE INDEX CONCURRENTLY stock_movements_product_time
+    ON stock_movements (product_id, occurred_at DESC);
+
+-- Safe: validates without blocking, but scan is expensive.
+ALTER TABLE orders
+    ADD CONSTRAINT orders_channel_not_null
+    CHECK (channel IS NOT NULL) NOT VALID;
+
+ALTER TABLE orders VALIDATE CONSTRAINT orders_channel_not_null;
+```
+
+`CREATE INDEX CONCURRENTLY` cannot run inside a transaction. Laravel migrations run in a transaction by default for databases that support DDL transactions; disable it for the migration:
+
+```php
+public bool $withinTransaction = false;
+```
+
+Or use raw SQL with `DB::statement()` and set the property. Confirm the behaviour on your PostgreSQL version.
+
+<Callout variant="danger" title="A lock queue blocks everything behind it">
+  A DDL statement waiting for a lock can block later queries even if it has not acquired the lock yet. Set `lock_timeout` and `statement_timeout` for migrations so a stuck change fails fast instead of cascading:
+  `SET lock_timeout = '5s'; SET statement_timeout = '60s';`
+</Callout>
+
+## Backfills
+
+Never backfill millions of rows in one transaction. It holds locks, bloats the WAL and can fail halfway with no resume point.
+
+Use batches:
+
+```php title="app/Console/Commands/BackfillOrderChannel.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Console\Commands;
+
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
+
+final class BackfillOrderChannel extends Command
+{
+    protected $signature = 'orders:backfill-channel {--chunk=1000}';
+
+    protected $description = 'Populate orders.channel from the legacy source.';
+
+    public function handle(): int
+    {
+        $chunk = (int) $this->option('chunk');
+
+        DB::table('orders')
+            ->whereNull('channel')
+            ->orderBy('id')
+            ->chunkById($chunk, function ($orders) {
+                foreach ($orders as $order) {
+                    DB::table('orders')
+                        ->where('id', $order->id)
+                        ->update(['channel' => $this->infer($order)]);
+                }
+
+                $this->output->write('.');
+            });
+
+        $this->newLine();
+
+        return self::SUCCESS;
+    }
+
+    private function infer(object $order): string
+    {
+        return $order->source === 'api' ? 'api' : 'web';
+    }
+}
+```
+
+Properties of a safe backfill:
+
+- **Idempotent.** Running it twice produces the same result.
+- **Resumable.** It selects rows that still need work, not a fixed range.
+- **Batched.** Small transactions, short locks.
+- **Observable.** It logs progress and a final count.
+- **Separate from the migration.** Deploy the column, run the backfill, then constrain.
+
+`chunkById` is important: offset pagination gets slower and can skip rows as the table changes. Keyset pagination stays efficient and stable.
+
+## Migrations and application deploy order
+
+The deploy sequence matters as much as the SQL:
+
+```text
+1. Backup / snapshot
+2. Run migrations that are backward compatible
+3. Deploy new application code
+4. Run backfills
+5. Add constraints
+6. Deploy code that removes the old path
+7. Drop old columns in a later release
+```
+
+Never deploy code that depends on a column before the column exists. Never drop a column the running code still reads. When in doubt, ship the expand phase separately.
+
+<Callout variant="note" title="Forward-only is a valid policy">
+  Many teams make migrations forward-only in production: `down()` exists for local development but is never used in a live incident. Rolling forward with a corrective migration is usually safer than reversing a data change that already ran. Decide the policy and document it.
+</Callout>
+
+## Testing migrations
+
+Test the migration, not just the resulting schema:
+
+```php title="tests/Feature/Migrations/ChannelMigrationTest.php"
+<?php
+
+use Illuminate\Support\Facades\Schema;
+
+it('adds a nullable channel column', function () {
+    expect(Schema::hasColumn('orders', 'channel'))->toBeTrue();
+});
+
+it('keeps existing orders valid during backfill', function () {
+    $order = legacyOrder();
+
+    expect($order->fresh()->channel)->toBeNull();
+
+    $this->artisan('orders:backfill-channel')->assertSuccessful();
+
+    expect($order->fresh()->channel)->toBe('web');
+});
+```
+
+Also run migrations against a copy of production-shaped data in staging. The most expensive migration bugs are about row counts and distributions, which a fresh test database cannot reproduce.
+
+<Hint title="Rehearse in staging with production size">
+  Restore a recent snapshot into staging, run the migration with `lock_timeout` set, and measure duration. If it takes longer than your deploy window, change the plan before production.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Single-step migration",
+      strengths: "Simple, one deploy",
+      costs: "Breaks rolling deploys; locks large tables",
+      useWhen: "Small tables and no concurrent old code",
+    },
+    {
+      approach: "Expand and contract",
+      strengths: "Compatible with both application versions",
+      costs: "Multiple deploys and temporary duplication",
+      useWhen: "Renames, type changes and large backfills",
+    },
+    {
+      approach: "Concurrent index build",
+      strengths: "No write blocking",
+      costs: "Longer, cannot run in a transaction, can fail and leave invalid index",
+      useWhen: "Large tables in production",
+    },
+    {
+      approach: "Batched backfill",
+      strengths: "Short locks, resumable, observable",
+      costs: "More code and a separate run step",
+      useWhen: "Millions of rows",
+    },
+    {
+      approach: "Forward-only migrations",
+      strengths: "No risky reverse data changes",
+      costs: "Requires a corrective migration for every mistake",
+      useWhen: "Most production systems",
+    },
+  ]}
+  caption="The safe plan is usually more steps, not more clever SQL."
+/>
+
+## Common mistakes
+
+- **`NOT NULL` with a default on a huge table.** Possible rewrite and long lock.
+- **`CREATE INDEX` without `CONCURRENTLY`.** Writes block for the build duration.
+- **Renaming a column in one deploy.** Old code breaks mid-rollout.
+- **Backfilling in one transaction.** Locks, WAL bloat and no resume.
+- **Offset pagination in a backfill.** Slow and can skip rows.
+- **Editing a migration that already ran.** Environments diverge.
+- **Deploying code before the schema change.** Missing column errors.
+- **Dropping a column the old version still reads.** Errors during the rollout.
+- **No `lock_timeout`.** A waiting DDL blocks the queue behind it.
+- **Testing only on an empty database.** Row counts are the risk.
+
+## Summary
+
+A migration is a deploy with a schema attached. Plan it as a sequence of compatible states: expand, backfill, switch reads, constrain, remove. Avoid rewrites and long locks on large tables, build indexes concurrently, and backfill in idempotent batches outside the migration transaction.
+
+The application and schema move together, so every step must tolerate the previous version. Test with production-shaped data, set timeouts, and prefer rolling forward over reversing a data change. The next lesson reads the plans that tell you whether any of it worked.
+
+<KeyTakeaways
+  items={[
+    "A rolling deploy runs two application versions; schema changes must be compatible with both.",
+    "Use expand-and-contract for renames, type changes and large backfills.",
+    "Add columns nullable, backfill, then add and validate constraints.",
+    "Use `CREATE INDEX CONCURRENTLY` on large tables and disable the migration transaction.",
+    "Backfill in idempotent, resumable batches with keyset pagination.",
+    "Set `lock_timeout` so a stuck DDL fails instead of blocking the queue.",
+    "Test migrations against production-shaped data, not an empty database.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Migrations](https://laravel.com/docs/migrations) — schema builder, indexes, transactions
+- PostgreSQL docs: [ALTER TABLE](https://www.postgresql.org/docs/current/sql-altertable.html) and [lock levels](https://www.postgresql.org/docs/current/explicit-locking.html)
+- PostgreSQL docs: [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — `CONCURRENTLY`
+- PostgreSQL wiki: [Lock monitoring](https://wiki.postgresql.org/wiki/Lock_Monitoring)
+- Article: "Zero-downtime schema migrations" — search for expand/contract patterns
+- Book: *Refactoring Databases* by Scott Ambler and Pramod Sadalage

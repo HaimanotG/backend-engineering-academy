@@ -1,0 +1,315 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+An index is a bet that a particular access path matters enough to pay for on every write. The database will use it only when the query shape matches, the statistics suggest it is cheaper, and the planner believes the cost. Adding indexes without queries is guessing; adding them from `EXPLAIN` output is engineering.
+
+This lesson is about the B-tree first, because it serves most application queries, then composite ordering, partial indexes, covering indexes and the cases where a different index type is the right tool.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain how a B-tree serves equality, range and ordering.
+- Choose the column order for a composite index from real queries.
+- Use partial and covering indexes without over-indexing.
+- Recognize when GIN, hash or BRIN is appropriate.
+- Measure the cost of an index on writes and storage.
+- Validate an index decision with `EXPLAIN ANALYZE`.
+
+## The real-world problem: the index that never helped
+
+RetailOS has a `stock_movements` table with 40 million rows. A dashboard filters by `product_id`, `reason` and a date range:
+
+```sql
+SELECT *
+FROM stock_movements
+WHERE product_id = 42
+  AND reason = 'sale'
+  AND occurred_at >= now() - interval '30 days'
+ORDER BY occurred_at DESC;
+```
+
+The team adds three single-column indexes: one on `product_id`, one on `reason`, one on `occurred_at`. The query still scans millions of rows. The planner can use only one index, and `reason` has three distinct values, so its index is almost useless.
+
+The right index is composite and ordered by selectivity and query shape:
+
+```sql
+CREATE INDEX stock_movements_product_reason_time
+    ON stock_movements (product_id, reason, occurred_at DESC);
+```
+
+With that index, PostgreSQL can seek to the product, filter by reason within the index, and read the date range in order. The three single-column indexes were not free: they slowed every insert and consumed storage for no benefit.
+
+The lesson is that indexes are designed per query, not per column.
+
+<Callout variant="insight" title="Index for the query, not the column">
+  A single-column index answers "where is this value?" A composite index answers "where is this value, within this other value, ordered by time?" Most application queries are the second kind.
+</Callout>
+
+## How a B-tree works
+
+A B-tree stores keys in sorted order and keeps the tree balanced. That single property gives it three capabilities:
+
+- **Equality:** descend to the key.
+- **Range:** descend to the start and walk forward.
+- **Ordering:** read in index order, avoiding a sort.
+
+```text
+             [50]
+          /        \
+      [20]          [80]
+     /    \        /    \
+  [5,10] [25,30] [60,70] [90,95]
+```
+
+The leaf level is a linked list, which is why a range scan is efficient. The index does not store the whole row; it stores the key and a pointer to the heap tuple.
+
+The planner chooses between an index scan, an index-only scan (when all requested columns are in the index) and a sequential scan. Small tables and low-selectivity predicates often favour the sequential scan, which is correct.
+
+## Composite index order
+
+For a composite B-tree on `(a, b, c)`:
+
+- It can serve `a`, `(a, b)` and `(a, b, c)`.
+- It cannot efficiently serve `b` alone, or `(b, c)`.
+- It can serve a range on `a` and then filter on `b` within the matching keys.
+- It preserves order by `a`, then `b`, then `c`, which can satisfy `ORDER BY` if the direction matches.
+
+The ordering rule of thumb:
+
+1. **Equality columns first**, most selective first when the query filters on several.
+2. **Range column next**, because a range stops the index from being useful for later columns' ordering.
+3. **Sort column last** if the query orders by it.
+
+For the dashboard query, `product_id` is equality, `reason` is equality, `occurred_at` is range and sort. That gives `(product_id, reason, occurred_at)`.
+
+If the query sometimes filters only by product and date, a second index `(product_id, occurred_at)` may be worth it. Add it when `EXPLAIN` shows the first index is not chosen, not preemptively.
+
+<Callout variant="warning" title="A leading wildcard defeats a B-tree">
+  `WHERE name LIKE '%widget%'` cannot use a normal B-tree. It needs a trigram index (`pg_trgm` with GIN) or a different data model. A prefix search `LIKE 'widget%'` can use a B-tree with the right operator class.
+</Callout>
+
+## Partial indexes
+
+A partial index includes only rows that satisfy a predicate. It is smaller, cheaper to maintain and often more selective:
+
+```sql
+CREATE INDEX purchase_orders_pending
+    ON purchase_orders (supplier_id, created_at DESC)
+    WHERE status = 'submitted';
+```
+
+That index serves "submitted orders for a supplier, newest first" and ignores the historical rows that dominate the table. The query must include the same predicate for the planner to use it:
+
+```sql
+SELECT *
+FROM purchase_orders
+WHERE status = 'submitted'
+  AND supplier_id = 7
+ORDER BY created_at DESC;
+```
+
+Partial unique indexes also enforce conditional uniqueness:
+
+```sql
+CREATE UNIQUE INDEX one_active_order_per_supplier
+    ON purchase_orders (supplier_id)
+    WHERE status = 'submitted';
+```
+
+<Callout variant="note" title="Partial indexes document intent">
+  A partial index says "this access path matters for this subset." That is useful even before performance tuning: it records which states the application queries most.
+</Callout>
+
+## Covering indexes and index-only scans
+
+A normal index finds rows, then PostgreSQL fetches each row from the heap. If the index contains every column the query needs, the planner can use an index-only scan and skip the heap.
+
+```sql
+CREATE INDEX products_tenant_sku_name
+    ON products (tenant_id, sku) INCLUDE (name);
+```
+
+`INCLUDE` adds non-key columns to the leaf entries. They are not part of the sort order, so they do not affect traversal, but they make the index larger.
+
+Use covering indexes selectively. They help hot read queries and hurt write throughput and storage. The right time to add one is after `EXPLAIN` shows a heap fetch dominating an otherwise fast index scan.
+
+## Index types beyond B-tree
+
+| Type | Best for | Example |
+| --- | --- | --- |
+| B-tree | Equality, range, ordering | IDs, dates, sorted lists |
+| Hash | Equality only | Large text equality with no range |
+| GIN | Arrays, JSONB, full-text, trigrams | Tags, document search |
+| GiST | Geometric and range types, exclusion | Slots, geo, custom ranges |
+| BRIN | Huge, naturally ordered tables | Time-series append-only data |
+
+GIN example for tags stored as an array:
+
+```sql
+CREATE INDEX products_tags ON products USING gin (tags);
+```
+
+Hash indexes are rarely better than B-tree in modern PostgreSQL; use them only when measurement says so. BRIN is valuable for append-only tables where the physical order correlates with the column, such as `occurred_at` in an events table.
+
+## The cost of an index
+
+Every index is a write amplification:
+
+- Each `INSERT` updates every index on the table.
+- Each `UPDATE` to an indexed column updates that index.
+- Each `DELETE` marks index entries for cleanup.
+- Storage grows, backup time grows, and cache efficiency drops.
+
+A table with ten indexes writes eleven structures per insert. That is not automatically wrong, but it must be justified by read queries that matter. Audit indexes periodically:
+
+```sql
+SELECT
+    indexrelid::regclass AS index,
+    relid::regclass AS table,
+    idx_scan AS scans,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+ORDER BY idx_scan ASC, pg_relation_size(indexrelid) DESC;
+```
+
+Indexes with zero scans over a representative period are candidates for removal. Check for constraints first: a unique index may be enforcing an invariant even if no query uses it.
+
+<Callout variant="danger" title="Do not drop an index because a dashboard says zero">
+  A monthly report may use an index once a month. A constraint index may never be scanned by a query but still prevents duplicates. Check `pg_stat_user_indexes`, query logs and constraint definitions before dropping.
+</Callout>
+
+## Measuring a decision
+
+The only reliable validation is a plan:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, delta, occurred_at
+FROM stock_movements
+WHERE product_id = 42
+  AND reason = 'sale'
+  AND occurred_at >= now() - interval '30 days'
+ORDER BY occurred_at DESC;
+```
+
+Read for:
+
+- **Node type:** `Index Scan`, `Index Only Scan`, `Bitmap Heap Scan`, `Seq Scan`.
+- **Rows removed by filter:** a high number means the index is not selective enough.
+- **Heap fetches:** an index-only scan with many heap fetches means the visibility map is stale or the index is not covering.
+- **Actual time and loops:** total time is per-node time multiplied by loops.
+
+If the planner chooses a sequential scan on a large table, compare estimated and actual rows. A large discrepancy suggests stale statistics; run `ANALYZE` and recheck.
+
+<Hint title="Use the same data shape as production">
+  A plan on a nearly empty development table tells you almost nothing. Use a staging database with production-like row counts and distributions, or generate realistic data. The planner is only as good as its statistics.
+</Hint>
+
+<Steps>
+  <Step title="Collect the real query">
+    Get the exact SQL, parameters and frequency from logs or slow-query stats.
+  </Step>
+  <Step title="Read the current plan">
+    `EXPLAIN (ANALYZE, BUFFERS)` before changing anything. Record node types and timings.
+  </Step>
+  <Step title="Design the index from the predicate">
+    Equality columns first, range next, sort last. Consider a partial index for a hot subset.
+  </Step>
+  <Step title="Add it in a migration">
+    Use `CREATE INDEX CONCURRENTLY` for large tables to avoid blocking writes.
+  </Step>
+  <Step title="Re-read the plan">
+    Confirm the index is used, rows removed by filter drop and time improves.
+  </Step>
+  <Step title="Watch writes and storage">
+    Compare insert latency and index size. Remove indexes that do not earn their cost.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Single-column indexes",
+      strengths: "Simple, useful for many equality lookups",
+      costs: "Planner can use only one; poor for multi-predicate queries",
+      useWhen: "Independent filters on separate queries",
+    },
+    {
+      approach: "Composite B-tree",
+      strengths: "Serves multi-column predicates and ordering",
+      costs: "Column order is rigid; extra indexes for other shapes",
+      useWhen: "Known, repeated query patterns",
+    },
+    {
+      approach: "Partial index",
+      strengths: "Small, fast, documents hot subsets",
+      costs: "Only used when the query matches the predicate",
+      useWhen: "Status or soft-delete filters",
+    },
+    {
+      approach: "Covering index",
+      strengths: "Index-only scans avoid heap fetches",
+      costs: "Larger index; more write amplification",
+      useWhen: "Hot read queries after measurement",
+    },
+    {
+      approach: "GIN/BRIN",
+      strengths: "Specialized access for JSON, arrays and time series",
+      costs: "Slower writes, larger indexes, different operators",
+      useWhen: "The data shape demands it",
+    },
+  ]}
+  caption="Every index is a trade: read speed now for write cost forever. Design from queries and validate with plans."
+/>
+
+## Common mistakes
+
+- **Indexing every column.** Write amplification with little read benefit.
+- **Wrong composite order.** `(reason, product_id)` does not serve a query filtered by `product_id` first.
+- **Expecting a B-tree to serve a leading wildcard.** Use trigrams or a different model.
+- **Partial index without the matching predicate.** The planner cannot use it.
+- **Covering index everywhere.** Storage and write cost for a marginal gain.
+- **Dropping an index with zero scans without checking constraints.** Uniqueness silently disappears.
+- **Testing on an empty table.** The planner chooses a sequential scan and you learn nothing.
+- **Forgetting `CONCURRENTLY` on a large table.** The migration blocks writes.
+
+## Summary
+
+Indexes are access paths designed from queries. A B-tree serves equality, range and ordering, and composite order decides which of those the index can provide. Partial indexes make a hot subset cheap, covering indexes avoid heap fetches, and GIN/BRIN handle shapes a B-tree cannot.
+
+Every index costs writes and storage, so add the ones a plan justifies and remove the ones that never earn their keep. Measure before and after with `EXPLAIN (ANALYZE, BUFFERS)` on realistic data. The next lesson applies that discipline to changing schemas while the application is live.
+
+<KeyTakeaways
+  items={[
+    "Design indexes from queries, not from columns.",
+    "Composite order: equality first, range next, sort last.",
+    "A composite `(a, b, c)` serves `a` and `(a, b)` but not `b` alone.",
+    "Partial indexes are small and fast but require a matching predicate.",
+    "Covering indexes enable index-only scans at the cost of size and writes.",
+    "Use GIN for arrays and JSONB, GiST for ranges, BRIN for large ordered tables.",
+    "Validate every index decision with `EXPLAIN (ANALYZE, BUFFERS)` on realistic data.",
+  ]}
+/>
+
+## Further reading
+
+- PostgreSQL docs: [Indexes](https://www.postgresql.org/docs/current/indexes.html) and [Index types](https://www.postgresql.org/docs/current/indexes-types.html)
+- PostgreSQL docs: [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html)
+- PostgreSQL docs: [pg_stat_user_indexes](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- Use The Index, Luke: [SQL indexing and tuning](https://use-the-index-luke.com/)
+- Laravel docs: [Indexes](https://laravel.com/docs/migrations#indexes)
+- Book: *SQL Performance Explained* by Markus Winand

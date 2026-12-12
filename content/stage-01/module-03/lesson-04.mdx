@@ -1,0 +1,475 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Service providers are where a Laravel application declares its wiring. They are also where most boot-order bugs live. The pattern looks simple — a `register` method and a `boot` method — but the rules around what may happen in each, which providers run when, and how deferred providers change the graph are easy to learn incompletely.
+
+This lesson is about writing providers that are boring in the best sense: they bind services, publish configuration, register commands and hooks, and never depend on a side effect from another provider. Boring providers make the application predictable. Exciting providers produce incidents that only reproduce on one machine.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Separate registration from boot-time side effects without guessing.
+- Predict the order in which providers register and boot.
+- Use deferred providers to keep per-request cost down.
+- Publish configuration, migrations, routes and commands from a package.
+- Debug ordering and configuration-access failures.
+- Test providers as infrastructure.
+
+## The real-world problem: the provider that read config too early
+
+RetailOS has a provider that registers a search client:
+
+```php title="app/Providers/SearchServiceProvider.php (broken)"
+public function register(): void
+{
+    $this->app->singleton(SearchClient::class, function () {
+        return new SearchClient(
+            host: config('search.host'),
+            index: config('search.index'),
+        );
+    });
+}
+```
+
+This looks fine, and it works locally. In production, the search client connects to the wrong index. The reason is subtle: the provider is resolved during the `RegisterProviders` bootstrap step, and another provider's `register()` method calls `app(SearchClient::class)` to build a console command's dependencies. At that moment, configuration is loaded, so `config()` works — but a different provider has not yet merged its package configuration, so `search.index` is still the default.
+
+The fix is not to reorder providers. The fix is to make the closure read configuration at resolution time (it already does) and to ensure the package config is merged before any resolution. The deeper fix is to stop resolving `SearchClient` during registration at all; it should be resolved when the command runs, or when the HTTP handler needs it.
+
+A second bug lives in `boot()`:
+
+```php
+public function boot(): void
+{
+    DB::listen(function ($query) {
+        // ...
+    });
+}
+```
+
+This is fine. But a different provider registers the same listener in `register()`, before the database manager exists, and the listener is silently dropped. The developer sees no profiling output and blames the package.
+
+Both bugs come from one misunderstanding: `register` is for declaring bindings, `boot` is for acting on a fully assembled application.
+
+<Callout variant="insight" title="Register declares, boot acts">
+  `register()` runs while the graph is still being assembled. `boot()` runs after every provider has registered, so every binding and every configuration merge is complete. If your code needs another provider's work, it belongs in `boot()`.
+</Callout>
+
+## The provider lifecycle
+
+<FlowDiagram
+  title="Provider lifecycle during boot"
+  steps={[
+    { title: "Discover providers", detail: "Application providers from bootstrap/providers.php; package providers from installed metadata." },
+    { title: "Register each provider", detail: "All register() calls run in order; bindings are declared but not resolved." },
+    { title: "Boot each provider", detail: "All boot() calls run in order; the container is fully populated." },
+    { title: "Serve the request", detail: "Controllers, jobs and commands resolve services lazily." },
+    { title: "Terminate", detail: "Terminable providers and middleware run after the response or command." },
+  ]}
+  caption="Every provider registers before any provider boots. Within each phase, order is the provider order."
+/>
+
+The ordering guarantee is precise and worth memorising:
+
+```text
+register(P1) register(P2) register(P3)
+boot(P1)     boot(P2)     boot(P3)
+```
+
+It is not:
+
+```text
+register(P1) boot(P1) register(P2) boot(P2)
+```
+
+That distinction is the whole reason `register` cannot assume another provider has booted. A provider that needs another provider's boot-time effect must move that effect into `register`, or into a later phase such as a request middleware or an event listener.
+
+## What belongs in register
+
+`register()` should:
+
+- Bind interfaces to implementations.
+- Register singletons and scoped services.
+- Merge package configuration with `mergeConfigFrom`.
+- Register aliases.
+- Register event subscribers or listeners that only depend on the container.
+- Add container extensions or rebinding callbacks.
+
+`register()` should not:
+
+- Resolve services that depend on other providers' bindings.
+- Touch the database, filesystem, cache or queue.
+- Read request data.
+- Register routes, migrations or commands that require the application to be booted.
+- Perform side effects that should happen once per request.
+
+```php title="app/Providers/DomainServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Providers;
+
+use App\Domain\Inventory\Contracts\Ledger;
+use App\Domain\Inventory\StockLedger;
+use App\Domain\Pricing\Contracts\TaxRates;
+use App\Infrastructure\Pricing\DatabaseTaxRates;
+use Illuminate\Support\ServiceProvider;
+
+final class DomainServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->bind(Ledger::class, StockLedger::class);
+        $this->app->bind(TaxRates::class, DatabaseTaxRates::class);
+    }
+}
+```
+
+That provider is complete. It declares two bindings and does nothing else. It will never be the cause of an ordering bug.
+
+## What belongs in boot
+
+`boot()` should:
+
+- Register routes, migrations, translations, views and commands for a package.
+- Register event listeners that need a booted application.
+- Configure model behaviour (`Model::preventLazyLoading`, `Model::shouldBeStrict`).
+- Register gates and policies if not using discovery.
+- Publish assets and configuration.
+- Register macros and custom validation rules.
+- Attach global query scopes or observers that must exist for every request.
+
+`boot()` should not:
+
+- Perform expensive I/O on every request when it can be deferred.
+- Assume the current request or user exists.
+- Mutate global state that another provider also mutates without coordination.
+- Do work that only one route needs.
+
+```php title="app/Providers/AppServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Providers;
+
+use App\Models\Order;
+use App\Observers\OrderObserver;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\ServiceProvider;
+
+final class AppServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        //
+    }
+
+    public function boot(): void
+    {
+        Model::preventLazyLoading(! $this->app->isProduction());
+        Model::preventSilentlyDiscardingAttributes(! $this->app->isProduction());
+
+        Order::observe(OrderObserver::class);
+
+        Gate::define('view-reports', fn ($user) => $user->hasRole('analyst'));
+    }
+}
+```
+
+`preventLazyLoading` is a good example of boot-time configuration: it must be set once, before any model is used, and it depends on the environment, which is available after configuration loads.
+
+<Callout variant="warning" title="boot() runs on every process boot, including commands and tests">
+  A `boot()` method that queries the database will run during `php artisan migrate`, during `config:cache`, and in every test. That is how a provider becomes the reason a deploy hangs. Defer work to the consumers that need it.
+</Callout>
+
+## Provider ordering
+
+Application providers are listed in `bootstrap/providers.php`:
+
+```php title="bootstrap/providers.php"
+<?php
+
+return [
+    App\Providers\AppServiceProvider::class,
+    App\Providers\DomainServiceProvider::class,
+    App\Providers\IntegrationServiceProvider::class,
+];
+```
+
+Package providers are discovered from `vendor/composer/installed.json` metadata. The effective order is: framework providers, then discovered package providers, then application providers. You can inspect it with `php artisan about` or by logging in a provider.
+
+Ordering rules that prevent surprises:
+
+1. **Do not depend on another provider's boot side effect.** If you must, move the effect to `register()` or to an event fired after boot.
+2. **Bind in `register`, consume in `boot`.** A provider that binds an interface should not require another provider to have booted.
+3. **Keep provider count low.** One provider per concern (domain, integrations, observability) is easier to reason about than twenty tiny providers.
+4. **Do not reorder to fix a bug.** Reordering hides the dependency and breaks when a new provider is added.
+
+<Callout variant="note" title="Package providers can be disabled per package">
+  A consumer can opt out of a package's auto-discovery with `extra.laravel.dont-discover` in its `composer.json`. That is a legitimate escape hatch, but it also means the package's bindings are gone. Document it if you rely on it.
+</Callout>
+
+## Deferred providers
+
+A deferred provider is registered in the manifest but only loaded when one of its bindings is requested. That saves the cost of constructing the provider and running its `register` method on requests that never need it.
+
+```php title="app/Providers/SearchServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Providers;
+
+use App\Services\Search\SearchClient;
+use Illuminate\Contracts\Support\DeferrableProvider;
+use Illuminate\Support\ServiceProvider;
+
+final class SearchServiceProvider extends ServiceProvider implements DeferrableProvider
+{
+    public function register(): void
+    {
+        $this->app->singleton(SearchClient::class, function ($app) {
+            return new SearchClient(
+                host: $app['config']->get('search.host'),
+                index: $app['config']->get('search.index'),
+            );
+        });
+    }
+
+    /** @return array<int, string> */
+    public function provides(): array
+    {
+        return [SearchClient::class];
+    }
+}
+```
+
+`provides()` is the contract: it lists the keys this provider binds. Laravel records those keys in `bootstrap/cache/services.php` and loads the provider only when one is requested. If `provides()` is wrong, the provider may never load and resolution fails.
+
+Deferred providers are valuable for heavy integrations: search clients, payment SDKs, PDF renderers, cloud storage adapters. They are not valuable for providers that must run boot-time code, because deferred providers skip `boot()` unless they are loaded for another reason.
+
+<Hint title="Check the deferred map">
+  After changing a deferred provider, run `php artisan optimize:clear` and inspect `bootstrap/cache/services.php`. If the provider's keys are missing, `provides()` is wrong or the cache is stale.
+</Hint>
+
+## Publishing package resources
+
+A package provider usually publishes configuration, migrations, views and translations so consumers can customize them:
+
+```php title="packages/money/src/MoneyServiceProvider.php"
+public function boot(): void
+{
+    $this->publishes([
+        __DIR__ . '/../config/money.php' => config_path('money.php'),
+    ], 'money-config');
+
+    $this->publishes([
+        __DIR__ . '/../database/migrations' => database_path('migrations'),
+    ], 'money-migrations');
+
+    $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
+    $this->loadTranslationsFrom(__DIR__ . '/../lang', 'money');
+    $this->loadViewsFrom(__DIR__ . '/../resources/views', 'money');
+
+    if ($this->app->runningInConsole()) {
+        $this->commands([ReconcileRatesCommand::class]);
+    }
+}
+```
+
+Two rules keep publishing predictable:
+
+- **Merge safe defaults, publish for override.** `mergeConfigFrom` should make the package work out of the box; publishing is opt-in.
+- **Namespace every asset.** Translation keys, view names and config keys should be prefixed so they cannot collide with the application.
+
+For routes, use `loadRoutesFrom` and prefix the route names and middleware. Never register a global route from a package without a prefix.
+
+## Configuration access in providers
+
+`config()` is available in `register()` only after the `LoadConfiguration` bootstrap step, which runs before providers register. That sounds safe, and it usually is. The trap is `mergeConfigFrom` ordering: if a consumer resolves your service before your `register()` has merged the package config, the closure sees defaults.
+
+The reliable pattern is to read configuration inside the resolution closure, not at registration time:
+
+```php
+// Good: read at resolution time.
+$this->app->singleton(SearchClient::class, function ($app) {
+    return new SearchClient(
+        host: $app['config']->get('search.host'),
+        index: $app['config']->get('search.index'),
+    );
+});
+
+// Fragile: read at registration time.
+$host = config('search.host');
+$this->app->singleton(SearchClient::class, fn () => new SearchClient($host, config('search.index')));
+```
+
+The second version freezes the value before all providers have merged their config. The first version reads the final value when the client is actually needed.
+
+<Callout variant="danger" title="Never call env() in a provider">
+  After `config:cache`, `env()` returns null outside configuration files because the `.env` file is not loaded. Providers that call `env()` work in local development and fail in every cached deployment. Read `config()` inside providers, and put `env()` only in `config/*.php`.
+</Callout>
+
+## Terminable providers
+
+A provider can define `terminate()` to run after the response is sent:
+
+```php title="app/Providers/TelemetryServiceProvider.php"
+public function terminate(): void
+{
+    Metrics::flush();
+}
+```
+
+Terminable providers run in registration order after the response. Use them for flushing buffers and emitting final metrics, not for business effects. The same caveat as terminable middleware applies: the process may exit, and under Octane the provider is not re-constructed per request.
+
+## Testing providers
+
+A provider is infrastructure; test the wiring it declares:
+
+```php title="tests/Unit/SearchServiceProviderTest.php"
+<?php
+
+use App\Providers\SearchServiceProvider;
+use App\Services\Search\SearchClient;
+
+it('registers the search client as a singleton', function () {
+    $this->app->register(SearchServiceProvider::class);
+
+    expect($this->app->make(SearchClient::class))
+        ->toBe($this->app->make(SearchClient::class));
+});
+
+it('reads configuration at resolution time', function () {
+    config(['search.index' => 'products_v2']);
+
+    $this->app->register(SearchServiceProvider::class);
+
+    expect($this->app->make(SearchClient::class)->index())->toBe('products_v2');
+});
+```
+
+The second test is the important one: it proves the provider does not freeze an earlier configuration value.
+
+For a deferred provider, assert that it is actually deferred and that its `provides()` list matches its bindings:
+
+```php
+it('is deferred and provides its bindings', function () {
+    $provider = new SearchServiceProvider($this->app);
+
+    expect($provider)->toBeInstanceOf(DeferrableProvider::class);
+    expect($provider->provides())->toContain(SearchClient::class);
+});
+```
+
+<Steps>
+  <Step title="Bind only in register">
+    Move every `app()`, `config()` read and I/O call out of `register()` unless it is inside a resolution closure.
+  </Step>
+  <Step title="Act only in boot">
+    Put route, migration, view, translation, command and observer registration in `boot()`.
+  </Step>
+  <Step title="Audit ordering assumptions">
+    For each provider, ask what it assumes another provider has done. Move that assumption to `boot()` or remove the dependency.
+  </Step>
+  <Step title="Defer heavy integrations">
+    Implement `DeferrableProvider` and a correct `provides()` list for search, payments, PDF and cloud clients.
+  </Step>
+  <Step title="Test configuration timing">
+    Register the provider after changing config and assert the resolved service sees the new value.
+  </Step>
+  <Step title="Check the caches">
+    Run `php artisan optimize:clear`, rebuild caches, and inspect `bootstrap/cache/services.php` after deferred-provider changes.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Few providers, grouped by concern",
+      strengths: "Easy to reason about order; one place per capability",
+      costs: "Providers can grow large if not split by responsibility",
+      useWhen: "Most applications",
+    },
+    {
+      approach: "Many tiny providers",
+      strengths: "Small files; explicit ownership",
+      costs: "Ordering surface grows; harder to see the whole graph",
+      useWhen: "Large teams with clear module ownership",
+    },
+    {
+      approach: "Deferred providers",
+      strengths: "No cost when the service is unused",
+      costs: "boot() is skipped; provides() must be exact; harder to debug",
+      useWhen: "Heavy optional integrations",
+    },
+    {
+      approach: "Boot-time database access",
+      strengths: "Data is ready early",
+      costs: "Hangs during migrations and cache builds; fails in tests",
+      useWhen: "Never",
+    },
+    {
+      approach: "Package discovery",
+      strengths: "Zero-config installs",
+      costs: "Implicit wiring; harder to audit without `about`",
+      useWhen: "Distributed packages",
+    },
+  ]}
+  caption="Providers are composition roots. The goal is a graph you can read, not the fewest possible lines."
+/>
+
+## Common mistakes
+
+- **Resolving services in `register()`.** Bindings may not all exist, and configuration may not be merged.
+- **Reading `env()` in a provider.** It returns null after `config:cache`.
+- **Assuming all providers have booted during `register()`.** They have not.
+- **Registering routes or commands in `register()`.** They belong in `boot()`.
+- **Doing database work in `boot()`.** It runs during migrations, cache builds and tests.
+- **Forgetting `provides()` on a deferred provider.** The provider may never load.
+- **Reordering `bootstrap/providers.php` to fix a bug.** It hides a real dependency.
+- **Publishing config without merging defaults.** Consumers get a broken package until they publish.
+- **Testing only that the provider class exists.** Test its bindings and configuration timing.
+
+## Summary
+
+Providers are the application's composition root. `register()` declares bindings and merges configuration; `boot()` acts on a fully assembled container. Every provider registers before any provider boots, so boot-time dependencies between providers are a design smell, not an ordering problem to solve by shuffling a list.
+
+Deferred providers keep heavy integrations out of the hot path when their services are unused. Publishing makes packages customizable without requiring edits. The discipline is simple: bind in register, act in boot, read config at resolution time, and never touch the database during boot.
+
+<KeyTakeaways
+  items={[
+    "All providers register before any provider boots; that ordering is the core rule.",
+    "`register()` declares bindings and merges config; `boot()` registers routes, commands, observers and gates.",
+    "Never resolve services or perform I/O in `register()` unless it is inside a resolution closure.",
+    "Read configuration at resolution time, not at registration time.",
+    "Deferred providers save per-request cost but skip `boot()` and require an exact `provides()` list.",
+    "`env()` belongs in config files, never in providers.",
+    "Test bindings, lifetime and configuration timing as infrastructure.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Service providers](https://laravel.com/docs/providers) — register, boot, defer, publish
+- Laravel docs: [Package development](https://laravel.com/docs/packages) — provider responsibilities for packages
+- Laravel docs: [Configuration](https://laravel.com/docs/configuration) — caching and environment handling
+- Laravel source: [`Illuminate\Support\ServiceProvider`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Support/ServiceProvider.php)
+- Laravel source: [`Illuminate\Foundation\ProviderRepository`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/ProviderRepository.php)
+- Book: *Laravel: Up & Running* by Matt Stauffer — providers and package development

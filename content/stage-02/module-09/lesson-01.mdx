@@ -1,0 +1,379 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+The URL is the first part of an API a consumer sees, and often the part they hard-code. Renaming a route is a breaking change; adding a `?status=` filter is not. The difference between those two facts is the whole discipline of resource modeling: choose addresses that describe stable nouns, and keep behaviour in methods and payloads.
+
+This lesson is about the skeleton of RetailOS's API — the resources, the identifiers and the nesting — before any controller exists. Getting it wrong later is expensive, because every client that cached the wrong URL has to be migrated.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Model resources as nouns with stable, opaque identifiers.
+- Decide when to nest routes and when to flatten them.
+- Distinguish an action from a resource, and name it deliberately.
+- Keep database structure out of URL shape.
+- Design for pagination, filtering and versioning from the first endpoint.
+- Audit an existing API for RPC-in-disguise routes.
+
+## The real-world problem: the endpoint named after a screen
+
+RetailOS's first API was built screen by screen. The mobile app needed a product list, so there was `/getProducts`. The web console needed one product, so `/getProductById?id=42`. Finance needed invoice lines, so `/getInvoiceLinesByInvoice?invoice_id=9`. Within a year there were 140 endpoints, each shaped by the screen that requested it.
+
+The consequences were predictable:
+
+- Two clients fetched the same data through different URLs, so caching and rate limiting were inconsistent.
+- `getProductById` returned a different shape than the product inside `getProducts`, so the mobile app had two models for one thing.
+- A rename of "product" to "item" in the UI became a rename of four endpoints, and the old ones stayed forever because a partner had integrated.
+- Nobody could answer "what does this API expose?" without reading 140 controller methods.
+
+The rebuild inverted the question: instead of "what does the screen need?", it asked "what things exist, and what may be done to them?" Products, orders, invoices and stock movements became resources. Screens became compositions of those resources. The endpoint count dropped, the shapes unified, and the partner integration kept working through the same URLs.
+
+<Callout variant="insight" title="Model the domain, not the screen">
+  A resource is a thing with identity that a client can address. If a URL exists only because a screen needed a combined view, it is a presentation shortcut leaking into a public contract — and it will outlive the screen.
+</Callout>
+
+## Nouns, not verbs
+
+REST's core idea is that you address resources with nouns and act on them with HTTP methods:
+
+| Intent | Resource-oriented | RPC-style |
+| --- | --- | --- |
+| List products | `GET /products` | `GET /getProducts` |
+| Read one | `GET /products/42` | `GET /getProductById?id=42` |
+| Create | `POST /products` | `POST /createProduct` |
+| Replace | `PUT /products/42` | `POST /updateProduct` |
+| Partially update | `PATCH /products/42` | `POST /updateProduct` |
+| Delete | `DELETE /products/42` | `POST /deleteProduct` |
+
+The verb is already in the method. Repeating it in the path duplicates information and removes the ability to treat the URL as an identifier. A client that knows a product's URL can `GET`, `PATCH` and `DELETE` it without learning three more endpoints.
+
+<Callout variant="note" title="REST is not a religion">
+  Some operations do not fit CRUD cleanly — a payment capture, a shipment dispatch, a stock recount. Model the *outcome* as a resource where possible (`POST /orders/42/cancellations`), and fall back to a verb sub-resource only when the action genuinely has no noun.
+</Callout>
+
+## Identifiers
+
+The identifier in the path is part of the public contract. Three rules:
+
+- **Opaque and stable.** Use a UUIDv7 or a random slug, not an auto-increment integer that leaks volume and invites enumeration.
+- **Immutable.** An identifier never changes. If the display name changes, the URL does not.
+- **Not the primary key, necessarily.** The API identifier can differ from the database key; map between them at the boundary.
+
+```text
+GET /products/0192f3a1-7c4e-7d3b-9a1e-2f8c6b0d4e11
+GET /organizations/acme-retail/products
+```
+
+Sequential integers are not wrong, but they make enumeration trivial and they couple clients to insert order. If the resource is public, prefer an opaque identifier.
+
+<Callout variant="warning" title="Slugs change; IDs must not">
+  A slug like `/organizations/acme-retail` is readable and good for URLs, but organizations rename. Keep the slug for display and routing, redirect old slugs, and keep the numeric or UUID identifier as the durable key in the payload.
+</Callout>
+
+## Nesting and when to flatten
+
+Nesting expresses ownership: an order line belongs to an order; an order belongs to an organization. But deep nesting multiplies the required context and makes identifiers ambiguous.
+
+```text
+GET /organizations/acme/orders/42/lines/7   # deep: every segment is required
+GET /order-lines/7                          # flat: the line knows its order
+```
+
+Guidelines:
+
+- **Nest at most two levels.** `/parents/{parent}/children` and stop.
+- **Nest when the child cannot exist without the parent** and the client always has the parent context.
+- **Flatten when the child has its own identity** and is fetched independently.
+- **Never nest for filtering.** `GET /orders?organization_id=acme` is a filter, not a hierarchy.
+
+```php title="routes/api.php (excerpt)"
+Route::prefix('v1')->group(function () {
+    Route::apiResource('products', ProductController::class);
+
+    Route::apiResource('organizations.orders', OrderController::class)
+        ->scoped();
+
+    Route::apiResource('order-lines', OrderLineController::class)
+        ->only(['show', 'update', 'destroy']);
+});
+```
+
+The organization-scoped order route says "orders belong to an organization". The flat line route says "a line is addressable on its own, and you can find its order from the payload". Both statements are true; the choice is which context the client always has.
+
+## Actions with no noun
+
+Some operations resist CRUD. Handle them in one of three ways, in order of preference:
+
+1. **A sub-resource that represents the outcome.** `POST /orders/42/cancellations` creates a cancellation record. The client can `GET` it later. This is the cleanest.
+2. **A state transition on the resource.** `PATCH /orders/42` with `{"status": "cancelled"}`, guarded by a policy that only permits valid transitions. Acceptable when the state machine is the contract.
+3. **A verb sub-resource as a last resort.** `POST /orders/42/cancel`. Simple and honest, but it is RPC and should be rare and documented.
+
+<FlowDiagram
+  title="Choosing an action shape"
+  steps={[
+    { title: "Is there an outcome noun?", detail: "A cancellation, shipment, refund or transfer is a record. Model it." },
+    { title: "Is it a state transition?", detail: "If status is the contract, PATCH the resource with a guarded transition." },
+    { title: "Is it genuinely verb-only?", detail: "Use a verb sub-resource, document it, and keep it rare." },
+    { title: "Does it need to be async?", detail: "Return 202 with a job resource the client can poll." },
+  ]}
+  caption="Prefer nouns, then transitions, then verbs. Long-running work becomes a job resource rather than a held-open request."
+/>
+
+Async actions deserve their own resource. A stock recount on 40,000 SKUs cannot complete in a request:
+
+```text
+POST /organizations/acme/stock-recounts      → 202 Accepted
+Location: /stock-recounts/0192f4...          → status: running
+GET  /stock-recounts/0192f4...               → status: completed
+```
+
+The `202` plus a `Location` header is a contract: the client knows the work started and where to check. Polling a resource is simpler and more cacheable than a websocket for most operations.
+
+## Keeping the database out of the URL
+
+Three leaks to avoid:
+
+- **Table names in paths.** `/purchase_order_lines` exposes the schema. `/order-lines` exposes the domain.
+- **Foreign keys as path segments.** `/orders/42/user_id/7` is a query, not a resource. Use a filter.
+- **Implementation-specific verbs.** `/orders/42/runStoredProcedure` couples the contract to the database.
+
+| Leak | Why it hurts | Better |
+| --- | --- | --- |
+| `/purchase_order_lines` | Schema rename breaks clients | `/order-lines` |
+| `/products?category_id=3` | Fine — a filter, not a path | Keep, but document it |
+| `/orders/42/user_id/7` | Confuses identity with relation | `GET /users/7/orders` or a filter |
+| `/reports/run?proc=daily` | Couples to internals | `POST /reports/daily-runs` |
+
+<Callout variant="danger" title="A URL is a promise">
+  Every path you publish is a compatibility obligation. A path that mirrors a table name turns an internal migration into a public breaking change. Name paths after the domain concept, not the storage.
+</Callout>
+
+## Resource graph and the API surface
+
+Before writing endpoints, draw the graph. For RetailOS:
+
+<LayerDiagram
+  title="RetailOS resource graph (excerpt)"
+  layers={[
+    {
+      title: "Tenant",
+      detail: "the boundary",
+      items: ["organization", "membership", "role"],
+    },
+    {
+      title: "Catalog",
+      detail: "what is sold",
+      items: ["product", "variant", "price", "supplier"],
+    },
+    {
+      title: "Procurement",
+      detail: "what is bought",
+      items: ["purchase-order", "order-line", "receipt"],
+    },
+    {
+      title: "Inventory",
+      detail: "what is held",
+      items: ["stock-item", "stock-movement", "recount"],
+    },
+  ]}
+  caption="Each box is a resource with an identifier. Arrows (not shown) are relationships, some of which become nested routes."
+/>
+
+From the graph, the endpoints almost write themselves: one collection and one item route per resource, plus nested routes only where ownership is strict. The graph is also the review artifact — if a proposed endpoint does not map to a box, it is either a missing resource or a verb that needs justification.
+
+## Auditing an existing API
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Endpoints named after screens | Presentation-driven design | Map each to a domain resource |
+| Duplicate shapes for one entity | No shared resource/transformer | One response resource |
+| Verbs in paths everywhere | RPC habit | Convert to method + noun; keep true verbs rare |
+| Deep nesting | Ownership modelled too literally | Flatten to two levels |
+| IDs that are sequential and public | Primary key exposed | Opaque identifiers |
+| Different URLs, same data | Client-specific endpoints | One canonical resource |
+
+<Hint title="Start the audit from the client, not the server">
+  List every URL a client calls, group them by the data they return, and you will find the duplicate resources. The server's route list hides the duplication because each controller looks reasonable in isolation.
+</Hint>
+
+<Steps>
+  <Step title="List the nouns">
+    From the product domain, write every thing with identity: product, order, invoice, stock movement. These are candidate resources.
+  </Step>
+  <Step title="Draw relationships">
+    For each pair, decide ownership: does the child exist without the parent? That decides nesting.
+  </Step>
+  <Step title="Choose identifiers">
+    Opaque, stable and public-safe. Decide the mapping to database keys.
+  </Step>
+  <Step title="Define collections and items">
+    One `GET` collection and one item route per resource. Add methods before adding paths.
+  </Step>
+  <Step title="Place the verbs">
+    Move each verb-only action into the noun → transition → verb hierarchy.
+  </Step>
+  <Step title="Review against the graph">
+    Every route maps to a resource or is documented as an action. Anything else is a leak.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Flat resources",
+      strengths: "Short URLs; independent addressing; easy caching",
+      costs: "Client must know relationships from the payload",
+      useWhen: "Resources with their own identity",
+    },
+    {
+      approach: "Nested resources",
+      strengths: "Ownership is explicit in the URL",
+      costs: "Longer URLs; every segment required; scoping discipline",
+      useWhen: "Strict parent/child ownership, at most two levels",
+    },
+    {
+      approach: "Sub-resource actions",
+      strengths: "Outcome is addressable and auditable",
+      costs: "More resources to model",
+      useWhen: "Cancellations, refunds, shipments, recounts",
+    },
+    {
+      approach: "State transition via PATCH",
+      strengths: "Fewer endpoints; state machine in one place",
+      costs: "Contract depends on valid transitions",
+      useWhen: "The status field is the public contract",
+    },
+    {
+      approach: "Verb sub-resource",
+      strengths: "Obvious and quick",
+      costs: "RPC in a REST API; hard to extend",
+      useWhen: "Genuinely action-only, documented and rare",
+    },
+  ]}
+  caption="Nouns with stable identifiers, nesting only for strict ownership, and actions modelled as outcome resources."
+/>
+
+## Common mistakes
+
+- **Naming endpoints after screens.** The API outlives the UI.
+- **Verbs in every path.** The method already carries the verb.
+- **Exposing sequential primary keys.** Enumeration and volume leakage.
+- **Nesting more than two levels.** Every client must carry the full chain.
+- **Nesting to express a filter.** Use query parameters.
+- **Different shapes for the same entity.** One resource, one transformer.
+- **Table names in paths.** Schema renames become breaking changes.
+- **A `POST /doEverything` endpoint.** Impossible to authorize, cache or document.
+- **Changing an identifier.** Breaks every cached and bookmarked URL.
+- **No resource graph.** The API surface is discovered, not designed.
+
+## Summary
+
+Resources are stable nouns with opaque, immutable identifiers. Address them with collections and items, let HTTP methods carry the verb, and nest only where a child cannot exist without its parent — at most two levels. Model actions as outcome resources first, state transitions second, and verb sub-resources last. Keep the database out of the URL, because every path is a compatibility promise.
+
+Draw the resource graph before writing routes; it is both the design tool and the review artifact. The next lesson takes the resources you just named and decides exactly what each one returns.
+
+<KnowledgeCheck
+  question="Why is `GET /getProductById?id=42` a poor REST endpoint?"
+  options={[
+    "It uses the GET method.",
+    "The verb is in the path and the identifier is a query parameter instead of an addressable resource.",
+    "It returns JSON instead of XML.",
+    "Query parameters are never allowed in REST.",
+  ]}
+  answer={1}
+  explanation="The method already expresses the verb. A resource-oriented form is `GET /products/42`, which lets the same URL support read, update and delete."
+/>
+
+<KnowledgeCheck
+  question="When should a child resource be nested under its parent?"
+  options={[
+    "Whenever the child has a foreign key to the parent.",
+    "When the child cannot exist without the parent and clients always have the parent context.",
+    "When the URL would otherwise be shorter than 40 characters.",
+    "When the parent has more than one child.",
+  ]}
+  answer={1}
+  explanation="Nesting expresses strict ownership. A child with its own identity is better addressed flat, with the relationship visible in the payload."
+/>
+
+<KnowledgeCheck
+  question="What is the preferred way to model an order cancellation?"
+  options={[
+    "`POST /orders/42/cancel` as the only option.",
+    "`POST /orders/42/cancellations`, so the outcome is a retrievable resource.",
+    "`PUT /cancelOrder/42`.",
+    "`GET /orders/42/cancel`.",
+  ]}
+  answer={1}
+  explanation="Outcome resources are addressable, auditable and extensible. A verb sub-resource is a fallback when no noun fits."
+/>
+
+<KnowledgeCheck
+  question="Why prefer an opaque identifier over a public sequential integer?"
+  options={[
+    "Opaque identifiers are shorter.",
+    "Sequential integers leak volume and make enumeration trivial.",
+    "Opaque identifiers sort faster in the database.",
+    "Sequential integers cannot be indexed.",
+  ]}
+  answer={1}
+  explanation="A predictable integer sequence tells an attacker how many records exist and invites scraping. An opaque ID removes that signal."
+/>
+
+## Challenge
+
+<Challenge
+  title="Design the RetailOS resource graph"
+  deliverables={[
+    "A list of resources with identifiers and ownership.",
+    "A nesting decision for each relationship, capped at two levels.",
+    "An action inventory placed in the noun → transition → verb hierarchy.",
+    "A route table showing collections, items and nested routes.",
+  ]}
+>
+  Take three screens from a product you know and derive the API surface from the domain instead. Name the resources, choose identifiers, decide nesting, and place every screen action into a resource shape. Compare the resulting route count with the screen-driven API; explain where the difference comes from.
+</Challenge>
+
+<Exercise title="Flatten the verbs" difficulty="warm-up">
+  Collect ten RPC-style endpoints from an existing API and rewrite each as a resource-oriented method and path. Note which ones have no natural noun and explain how you would model them.
+</Exercise>
+
+<Exercise title="Draw the graph" difficulty="applied">
+  For the procurement domain — purchase orders, lines, receipts and suppliers — draw the resource graph and propose the route table. Mark each nested route and justify the nesting with the ownership rule.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Resources are nouns with stable, opaque, immutable identifiers.",
+    "HTTP methods carry the verb; paths carry the noun.",
+    "Nest only for strict ownership, and never more than two levels.",
+    "Model actions as outcome resources before falling back to verbs.",
+    "Keep table names and foreign keys out of public URLs.",
+    "Every published path is a compatibility promise.",
+    "Draw the resource graph before writing routes.",
+    "Audit from the client side to find duplicate resource shapes.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Resource controllers](https://laravel.com/docs/controllers#resource-controllers)
+- Laravel docs: [Routing](https://laravel.com/docs/routing)
+- RFC 9110: [HTTP semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- Microsoft: [REST API design guidance](https://learn.microsoft.com/en-us/azure/architecture/best-practices/api-design)
+- Google: [API design guide](https://cloud.google.com/apis/design)
+- Book: *RESTful Web APIs* by Leonard Richardson and Mike Amundsen

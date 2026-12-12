@@ -31,8 +31,8 @@ export function RoadmapPage() {
           Course roadmap
         </h1>
         <p className="mt-3 text-[14px] leading-relaxed text-muted-foreground">
-          Six stages, {stats.modules} modules and {stats.lessons} specified lessons. Stage 1 is
-          fully authored; the rest of the curriculum is published as a detailed outline and
+          Six stages, {stats.modules} modules and {stats.lessons} specified lessons. Modules 01–10
+          are fully authored; the rest of the curriculum is published as a detailed outline and
           expands over time. Progress only counts authored lessons, so the numbers stay honest.
         </p>
         <div className="mt-5 flex flex-wrap gap-x-6 gap-y-2 text-[11.5px] text-muted-foreground">
@@ -53,7 +53,7 @@ export function RoadmapPage() {
 
       <div className="surface-card mb-10 grid grid-cols-2 divide-x divide-y divide-border overflow-hidden sm:grid-cols-4 sm:divide-y-0">
         {[
-          ["Fully authored", "Module 01", "6 deep lessons"],
+          ["Fully authored", "Modules 01–10", "54 deep lessons"],
           ["Available lessons", String(stats.availableLessons), "counted in progress"],
           ["Practical labs", String(stats.labs), "independent challenges"],
           ["Reference entries", String(stats.referenceEntries), "across 4 handbooks"],
@@ -190,10 +190,18 @@ export function RoadmapPage() {
       <div className="mt-12 rounded-lg border border-border bg-surface p-5">
         <SectionLabel>Suggested path</SectionLabel>
         <p className="text-[13px] leading-relaxed text-muted-foreground">
-          Start with <span className="font-medium text-foreground">Module 01 — Modern PHP for Laravel Engineers</span>.
-          It is the only module with full lesson bodies in this release and it deliberately builds
-          the mental model every later module depends on. Complete the practical lab and the Stage 1
-          assessment before moving into database engineering.
+          Start with <span className="font-medium text-foreground">Module 01 — Modern PHP for Laravel Engineers</span>,
+          continue into <span className="font-medium text-foreground">Module 02 — Composer and the PHP Ecosystem</span>,
+          then work through <span className="font-medium text-foreground">Module 03 — Laravel Architecture and Internals</span>
+          and <span className="font-medium text-foreground">Module 04 — Laravel Application Fundamentals</span>.
+          Then continue into <span className="font-medium text-foreground">Module 05 — Relational Database Engineering</span>
+          and <span className="font-medium text-foreground">Module 06 — Eloquent ORM and Query Builder</span>.
+          Then continue into <span className="font-medium text-foreground">Module 07 — Authentication and Identity</span>
+          and <span className="font-medium text-foreground">Module 08 — Authorization and Access Control</span>.
+          Then work through <span className="font-medium text-foreground">Module 09 — Professional REST API Design</span>
+          and <span className="font-medium text-foreground">Module 10 — Application and Domain Architecture</span>.
+          Together they build the language, tooling, framework and data mental model every later module depends on.
+          Complete the practical lab and the Stage 1 assessment before moving into database engineering.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <Link
@@ -206,7 +214,61 @@ export function RoadmapPage() {
             to="/learn/foundations/modern-php"
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
           >
-            View module overview
+            View Module 01 overview
+          </Link>
+          <Link
+            to="/learn/foundations/composer-ecosystem"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 02 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/foundations/laravel-architecture"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 03 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/foundations/laravel-fundamentals"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 04 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/database-api/relational-database"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 05 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/database-api/eloquent"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 06 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/database-api/authentication"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 07 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/database-api/authorization"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 08 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/database-api/rest-api-design"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 09 <ArrowRight className="h-3 w-3" />
+          </Link>
+          <Link
+            to="/learn/advanced-architecture/domain-architecture"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-2"
+          >
+            Explore Module 10 <ArrowRight className="h-3 w-3" />
           </Link>
         </div>
       </div>

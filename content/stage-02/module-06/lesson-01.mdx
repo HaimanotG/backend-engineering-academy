@@ -1,0 +1,368 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Eloquent is an active-record ORM: a model instance is both a row and the object you call methods on. That design makes simple things pleasant and complex things subtle. The subtlety is not a flaw, but it is a cost, and the cost compounds in large codebases.
+
+This lesson follows a model through its lifecycle — query, hydration, mutation, save, delete — and looks at the decisions that matter: mass assignment, casts, dirty tracking, events and the boundary between persistence and domain logic.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Trace a model from SQL to hydrated object and back to a write.
+- Set `fillable` or `guarded` deliberately and explain the trade.
+- Use casts to control representation at the boundary.
+- Explain dirty tracking and what `save()` actually compares.
+- Recognise where model events create hidden coupling.
+- Decide which behaviour belongs on the model and which belongs in an action.
+
+## The real-world problem: the event that sent the email twice
+
+RetailOS has an `OrderObserver` that sends a confirmation email on `created`. It works. Then a bulk import uses `Order::insert()` for performance, and no email is sent — Eloquent events do not fire for the query builder. The team adds an explicit email after the import.
+
+Later, a test creates an order with `Order::create()` and the observer sends a real email because the mailer was not faked. A developer adds `Mail::fake()` to one test and forgets it in another.
+
+The deeper issue is that a side effect with a network call lives inside a persistence lifecycle hook. It is invisible at the call site, fires in tests, and behaves differently for bulk operations. The fix is to dispatch a domain event or a job explicitly in the action that creates the order, and keep observers for local, synchronous invariants such as generating a slug.
+
+<Callout variant="insight" title="Events are implicit control flow">
+  A model event fires whenever any code creates, updates or deletes the model. That is convenient for local invariants and dangerous for anything with side effects, because the caller cannot see it in the code they wrote.
+</Callout>
+
+## Query to hydration
+
+<FlowDiagram
+  title="The lifecycle of a model instance"
+  steps={[
+    { title: "Build query", detail: "A model or query builder assembles SQL with bindings." },
+    { title: "Execute", detail: "The connection runs the statement and returns rows." },
+    { title: "Hydrate", detail: "Each row becomes a model instance with original attributes." },
+    { title: "Mutate", detail: "Attribute changes mark the model dirty." },
+    { title: "Save", detail: "Eloquent diffs dirty attributes and issues UPDATE or INSERT." },
+    { title: "Events", detail: "saving, saved, creating, created, updating, updated fire around the write." },
+  ]}
+  caption="Hydration sets the original values. Dirty tracking compares current values to those originals when you save."
+/>
+
+```php title="A query and what it does"
+$product = Product::query()
+    ->where('tenant_id', $tenantId)
+    ->where('sku', 'AB-1234')
+    ->first();
+
+// SQL: select * from products where tenant_id = ? and sku = ? limit 1
+// Result: one Product instance with isDirty() === false
+```
+
+`first()` returns a model or `null`. `find()` looks up by primary key. `firstOrFail()` throws `ModelNotFoundException`, which renders as a 404 in a route. Each has a place; mixing them produces inconsistent error handling.
+
+The instance has two attribute sets: the current values and the original values captured at hydration. `isDirty()` compares them. `getDirty()` returns the changed keys. That is why `save()` can issue an `UPDATE` with only the changed columns.
+
+```php
+$product->name = 'New name';
+
+$product->isDirty();        // true
+$product->getDirty();       // ['name' => 'New name']
+$product->save();           // update products set name = ? where id = ?
+```
+
+<Callout variant="note" title="`save()` on an unchanged model is still work">
+  If nothing is dirty, Eloquent skips the update, but it still runs the `saving`/`saved` event path and may touch timestamps depending on configuration. Do not call `save()` in a loop "just in case."
+</Callout>
+
+## Mass assignment
+
+`create()` and `update()` accept arrays. Mass assignment protection decides which keys are allowed:
+
+```php
+final class Product extends Model
+{
+    protected $fillable = [
+        'sku',
+        'name',
+        'price_minor',
+        'currency',
+        'supplier_id',
+    ];
+}
+```
+
+The alternative is `$guarded = []`, which allows everything and relies on the caller to pass safe input. That is acceptable only when the array is built explicitly from validated data, never from `$request->all()`.
+
+| Setting | Meaning | Risk |
+| --- | --- | --- |
+| `$fillable` | Allow-list | Must update when adding fields |
+| `$guarded = []` | Allow everything | Privilege escalation if request data is passed |
+| `$guarded = ['id']` | Deny a few | Easy to forget a sensitive column |
+
+Prefer `fillable`. The maintenance cost of adding a field is trivial compared with the cost of one mass-assignment vulnerability.
+
+Even with `fillable`, do not pass `$request->all()`. Pass a validated DTO or an explicit array:
+
+```php
+$product = Product::create($request->validated());
+```
+
+`validated()` returns only the keys that had rules, which is a second layer of protection.
+
+## Casts
+
+Casts control how database values become PHP values:
+
+```php
+protected function casts(): array
+{
+    return [
+        'price_minor' => 'integer',
+        'published_at' => 'datetime',
+        'metadata' => 'array',
+        'status' => ProductStatus::class,
+        'is_featured' => 'boolean',
+    ];
+}
+```
+
+Casts are not cosmetic. They:
+
+- Make comparisons type-safe (`===` on an integer, not a string).
+- Convert enums at the boundary, so domain code receives an enum.
+- Serialize arrays and JSON consistently.
+- Control date formatting for JSON responses.
+
+In Laravel 11+, casts can be declared as a method, which is preferred over the `$casts` property because it keeps configuration in one place and supports static analysis better.
+
+A custom cast is appropriate when a value object should be stored in one or more columns:
+
+```php title="app/Casts/MoneyCast.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Casts;
+
+use App\Domain\Finance\Money;
+use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
+use InvalidArgumentException;
+
+/** @implements CastsAttributes<Money, Money> */
+final class MoneyCast implements CastsAttributes
+{
+    public function get($model, string $key, $value, array $attributes): ?Money
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        return Money::ofMinor((int) $value, $attributes['currency'] ?? 'USD');
+    }
+
+    public function set($model, string $key, $value, array $attributes): ?int
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        if (! $value instanceof Money) {
+            throw new InvalidArgumentException('Expected a Money instance.');
+        }
+
+        return $value->minorUnits();
+    }
+}
+```
+
+Then `$product->price` is a `Money`, and `$product->price = Money::ofMinor(1999, 'USD')` stores the integer. The domain object and the database representation stay in sync.
+
+<Callout variant="warning" title="Casts do not validate">
+  A cast converts; it does not reject. Assigning an invalid string to an enum cast throws, which is useful, but assigning an out-of-range integer to an integer cast does not. Validate at the edge and constrain in the database.
+</Callout>
+
+## Timestamps, soft deletes and IDs
+
+Three model settings deserve a deliberate decision:
+
+- **`$timestamps`**: keep `created_at` and `updated_at` unless the table is append-only and does not need them.
+- **`SoftDeletes`**: useful for recovery, but every query must remember to exclude trashed rows, and unique constraints must account for them.
+- **Key type and incrementing**: UUID or ULID keys change index locality and URL shape; decide once per table, not per model.
+
+Soft deletes interact badly with unique indexes. A deleted product with SKU `AB-1` still occupies the unique constraint, so recreating it fails. Options: a partial unique index on non-deleted rows, or a "restore" flow instead of recreate.
+
+```sql
+CREATE UNIQUE INDEX products_tenant_sku_active
+    ON products (tenant_id, sku)
+    WHERE deleted_at IS NULL;
+```
+
+## Model events and observers
+
+Model events fire around persistence:
+
+```php
+protected static function booted(): void
+{
+    static::creating(function (Product $product) {
+        $product->slug ??= Str::slug($product->name);
+    });
+}
+```
+
+That is a good use: a local, synchronous, deterministic invariant.
+
+Bad uses:
+
+- Sending email or HTTP requests.
+- Dispatching jobs without `afterCommit`.
+- Mutating other aggregates.
+- Relying on the authenticated user, which may not exist in a job or command.
+
+```php
+// Wrong: side effect hidden in persistence.
+static::created(function (Order $order) {
+    Mail::to($order->customer)->send(new OrderConfirmation($order));
+});
+
+// Better: explicit in the action, after commit.
+DB::transaction(fn () => $order->markAsSubmitted());
+dispatch(new SendOrderConfirmation($order))->afterCommit();
+```
+
+<Callout variant="danger" title="Bulk operations bypass events">
+  `Model::insert()`, `upsert()` and mass `update()` on a query do not fire per-model events. Code that relies on observers will silently skip those paths. If a side effect must happen for every write, make it explicit in the action or enforce it in the database.
+</Callout>
+
+## Models as domain objects?
+
+Eloquent models are persistence objects. They are not pure domain objects, and treating them as such creates coupling:
+
+- They know about the database connection, timestamps and relationships.
+- They carry framework concerns such as casts and serialization.
+- They are hard to construct in a unit test without a database.
+
+A pragmatic boundary:
+
+- **Model**: persistence mapping, relationships, simple derived attributes, local scopes.
+- **Value objects**: invariants that must hold regardless of storage (`Money`, `Quantity`, `Sku`).
+- **Actions/services**: use cases that span multiple models, transactions and side effects.
+
+You do not need a full hexagonal architecture. You need to keep expensive decisions out of the model's magic methods.
+
+## Testing model behaviour
+
+Test persistence behaviour with a real database, not a mock:
+
+```php title="tests/Feature/ProductModelTest.php"
+<?php
+
+use App\Domain\Finance\Money;
+use App\Models\Product;
+
+it('stores money as minor units through the cast', function () {
+    $product = Product::factory()->create([
+        'price' => Money::ofMinor(1999, 'USD'),
+    ]);
+
+    expect($product->fresh()->price->minorUnits())->toBe(1999);
+    $this->assertDatabaseHas('products', ['price_minor' => 1999]);
+});
+
+it('marks a model dirty only for changed attributes', function () {
+    $product = Product::factory()->create(['name' => 'Widget']);
+
+    $product->name = 'Gadget';
+
+    expect($product->getDirty())->toBe(['name' => 'Gadget']);
+});
+```
+
+The second test documents dirty tracking. The first proves the cast round-trips through the database.
+
+<Hint title="Log the SQL when behaviour surprises you">
+  `DB::listen(fn ($query) => logger($query->sql, $query->bindings));` shows exactly what Eloquent runs. Most "the ORM did something weird" questions are answered by the SQL.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Active record models",
+      strengths: "Fast to write; relationships and persistence in one place",
+      costs: "Persistence and domain concerns mix; harder unit tests",
+      useWhen: "CRUD-heavy application code",
+    },
+    {
+      approach: "Fillable allow-list",
+      strengths: "Prevents mass-assignment escalation",
+      costs: "Must update when adding fields",
+      useWhen: "Any model accepting request data",
+    },
+    {
+      approach: "Custom casts",
+      strengths: "Value objects at the boundary; one storage rule",
+      costs: "An extra class and test",
+      useWhen: "Money, enums, structured metadata",
+    },
+    {
+      approach: "Model observers",
+      strengths: "Invariants run for every model write",
+      costs: "Hidden control flow; skipped by bulk operations",
+      useWhen: "Local, synchronous defaults only",
+    },
+    {
+      approach: "Explicit actions",
+      strengths: "Visible side effects; testable; transaction-aware",
+      costs: "More classes and wiring",
+      useWhen: "Any side effect with external impact",
+    },
+  ]}
+  caption="Use the model for persistence and local invariants. Put orchestration, side effects and cross-aggregate rules in actions."
+/>
+
+## Common mistakes
+
+- **`$guarded = []` with `$request->all()`.** Mass-assignment vulnerability.
+- **Casts mistaken for validation.** They convert, they do not reject.
+- **Side effects in observers.** Emails, HTTP calls and jobs fire invisibly.
+- **Bulk operations that skip events.** Observers silently do nothing.
+- **Soft deletes with a plain unique index.** Recreating a deleted row fails.
+- **Treating models as pure domain objects.** Tests need a database and the framework.
+- **Calling `save()` in loops unnecessarily.** Extra event traffic and timestamps.
+- **Assuming `first()` and `firstOrFail()` behave the same.** They fail differently.
+- **Ignoring `getDirty()` when debugging updates.** It shows what will actually be written.
+
+## Summary
+
+Eloquent maps rows to objects and tracks changes for you. Hydration sets originals, mutation marks attributes dirty, and `save()` writes the diff. Mass assignment, casts and timestamps are the controls that decide what the model accepts and how it represents values.
+
+Keep the model focused on persistence and local invariants. Put side effects, transactions and cross-aggregate rules in actions where they are visible and testable. The next lesson scales that advice to relationships, where the N+1 query is born.
+
+<KeyTakeaways
+  items={[
+    "Hydration stores original attributes; dirty tracking compares current values to them on save.",
+    "Prefer `fillable` and pass validated data, never `$request->all()`.",
+    "Casts control representation and type safety but do not validate.",
+    "Soft deletes need partial unique indexes or a restore flow.",
+    "Model events are implicit control flow; use them only for local synchronous invariants.",
+    "Bulk operations bypass per-model events.",
+    "Keep persistence on the model and side effects in actions.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Eloquent](https://laravel.com/docs/eloquent) — models, casts, mass assignment
+- Laravel docs: [Eloquent — events](https://laravel.com/docs/eloquent#events) and [observers](https://laravel.com/docs/eloquent#observers)
+- Laravel docs: [Soft deletes](https://laravel.com/docs/eloquent#soft-deleting)
+- Laravel docs: [Custom casts](https://laravel.com/docs/eloquent-mutators#custom-casts)
+- Book: *Patterns of Enterprise Application Architecture* by Martin Fowler — active record vs data mapper
+- Article: "Eloquent is not your domain model" — search for writing on persistence boundaries

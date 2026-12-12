@@ -1,0 +1,443 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Validation is the boundary where untrusted input becomes application data. Put it in the controller and it becomes a rules array that drifts between endpoints. Put it in a form request and it becomes a named, testable contract with authorization attached. The difference is not cosmetic: it decides whether invalid input can reach the domain at all.
+
+This lesson is about designing that boundary well. You will learn what a form request owns, when authorization belongs there, how to normalize input without hiding it, how to write custom rules that read clearly, and how to test validation without going through a controller.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Decide what belongs in a form request and what does not.
+- Write `rules()`, `messages()` and `attributes()` that read like documentation.
+- Use `prepareForValidation` to normalize without silently changing meaning.
+- Write custom rules for domain-specific formats.
+- Test validation as a unit and as an HTTP contract.
+- Avoid the common traps: missing authorization, partial updates and array input.
+
+## The real-world problem: the rule that lived in three places
+
+RetailOS accepts product imports from three entry points: an HTTP upload, a console command and a supplier webhook. Each validates the SKU format. The HTTP controller uses `'sku' => 'required|string|max:64'`. The console command uses a regex. The webhook uses neither and relies on the database column length.
+
+A supplier sends a SKU with a trailing space. HTTP accepts it, the command rejects it, the webhook stores it. The same product now exists twice under slightly different keys, and the stock ledger cannot reconcile them.
+
+The root cause is not the regex. It is that the validation rule had no single owner. A form request gives it one, and a custom rule object gives it a name and a test.
+
+A second problem appears when the team adds a partial update endpoint. The `UpdateProductRequest` copies the store rules, including `required`, so a client that sends only `name` fails because `sku` is missing. Partial updates need `sometimes` or `nullable` rules, and that difference deserves its own request class.
+
+<Callout variant="insight" title="Validation is parsing, not just checking">
+  A validator answers "is this input acceptable?" A good form request also answers "what shape is it, and what can the domain rely on?" That second answer is why validation belongs at the edge, before any domain object is built.
+</Callout>
+
+## What a form request owns
+
+A form request is a class that extends `FormRequest`. It owns:
+
+- The rules for one request shape.
+- The authorization decision for that request.
+- Human-readable messages and attribute names.
+- Optional input normalization before validation.
+- Optional hooks after validation passes.
+
+It does not own:
+
+- Business rules that depend on database state beyond a simple existence check.
+- Cross-aggregate invariants that the domain must enforce regardless of input.
+- Transaction management.
+- Response formatting.
+
+```php title="app/Http/Requests/StoreProductRequest.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Requests;
+
+use App\Domain\Catalog\Rules\SkuFormat;
+use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
+
+final class StoreProductRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return $this->user()?->can('create', Product::class) ?? false;
+    }
+
+    /** @return array<string, mixed> */
+    public function rules(): array
+    {
+        return [
+            'sku' => ['required', 'string', 'max:64', new SkuFormat()],
+            'name' => ['required', 'string', 'max:180'],
+            'price_minor' => ['required', 'integer', 'min:1'],
+            'currency' => ['required', 'string', Rule::in(['USD', 'EUR', 'GBP'])],
+            'supplier_id' => ['required', 'integer', 'exists:suppliers,id'],
+            'stock' => ['sometimes', 'integer', 'min:0'],
+        ];
+    }
+
+    /** @return array<string, string> */
+    public function messages(): array
+    {
+        return [
+            'price_minor.min' => 'The price must be at least one minor unit.',
+        ];
+    }
+
+    /** @return array<string, string> */
+    public function attributes(): array
+    {
+        return [
+            'price_minor' => 'price',
+            'supplier_id' => 'supplier',
+        ];
+    }
+}
+```
+
+The controller then receives a validated request and does not repeat any of it:
+
+```php
+public function store(StoreProductRequest $request, CreateProduct $create): JsonResponse
+{
+    $product = $create($request->toData());
+
+    return ProductResource::make($product)->response()->setStatusCode(201);
+}
+```
+
+Laravel resolves the form request before the controller method runs. Validation failure throws `ValidationException`, which the handler renders as a 422 with the errors. The controller never sees invalid input.
+
+## Authorization in the form request
+
+`authorize()` runs before `rules()`. Returning `false` produces a 403. This is the right place for "can this user perform this kind of request at all?", not for model-specific policy checks that depend on a bound route model.
+
+```php
+public function authorize(): bool
+{
+    return $this->user()?->hasRole('catalog-manager') ?? false;
+}
+```
+
+For model-specific authorization, keep the policy call in the controller or a `can:` route middleware. Mixing the two makes the decision hard to find:
+
+```php
+// Controller: specific to this product.
+$this->authorize('update', $product);
+```
+
+<Callout variant="warning" title="authorize() returning false is easy to forget">
+  A form request with `authorize(): bool { return true; }` silently bypasses authorization for a route that assumed the request class handled it. Default to a deny unless the route is genuinely public, and test a forbidden case.
+</Callout>
+
+## Normalizing input
+
+Sometimes input needs shaping before validation. A common case is trimming whitespace or normalizing an empty string to null:
+
+```php
+protected function prepareForValidation(): void
+{
+    $this->merge([
+        'sku' => is_string($this->sku) ? strtoupper(trim($this->sku)) : $this->sku,
+        'email' => is_string($this->email) ? strtolower(trim($this->email)) : $this->email,
+    ]);
+}
+```
+
+Normalization is legitimate when it is unambiguous: case-insensitive identifiers, trimmed whitespace, empty strings that mean "not provided." It is dangerous when it changes meaning: coercing a currency, rounding a price, or inferring a missing field from another. Those are domain decisions and belong in the action, with explicit types.
+
+Document normalization in the request class. If a reviewer cannot see that `sku` is uppercased, the first bug report will read "the SKU changed."
+
+## Custom rules
+
+Laravel's built-in rules cover most cases, but domain formats deserve a named rule:
+
+```php title="app/Domain/Catalog/Rules/SkuFormat.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Catalog\Rules;
+
+use Closure;
+use Illuminate\Contracts\Validation\ValidationRule;
+
+final class SkuFormat implements ValidationRule
+{
+    public function validate(string $attribute, mixed $value, Closure $fail): void
+    {
+        if (! is_string($value) || preg_match('/^[A-Z]{2}-\d{4,8}$/', $value) !== 1) {
+            $fail('The :attribute must look like AB-1234.');
+        }
+    }
+}
+```
+
+A rule object is testable in isolation:
+
+```php title="tests/Unit/Rules/SkuFormatTest.php"
+<?php
+
+use App\Domain\Catalog\Rules\SkuFormat;
+use Illuminate\Support\Facades\Validator;
+
+it('accepts a valid sku', function () {
+    $validator = Validator::make(
+        ['sku' => 'AB-1234'],
+        ['sku' => [new SkuFormat()]],
+    );
+
+    expect($validator->passes())->toBeTrue();
+});
+
+it('rejects a malformed sku', function (string $value) {
+    $validator = Validator::make(
+        ['sku' => $value],
+        ['sku' => [new SkuFormat()]],
+    );
+
+    expect($validator->fails())->toBeTrue();
+})->with(['ab-1234', 'AB1234', 'AB-12', '']);
+```
+
+That dataset is the documentation. Anyone changing the format sees exactly which cases must keep passing.
+
+## Partial updates
+
+A store request and an update request are different shapes. Copying the store rules into update creates false failures. Use `sometimes` for optional fields and `Rule::unique(...)->ignore($product)` for uniqueness:
+
+```php title="app/Http/Requests/UpdateProductRequest.php"
+public function rules(): array
+{
+    return [
+        'sku' => [
+            'sometimes',
+            'string',
+            'max:64',
+            new SkuFormat(),
+            Rule::unique('products', 'sku')->ignore($this->route('product')),
+        ],
+        'name' => ['sometimes', 'string', 'max:180'],
+        'price_minor' => ['sometimes', 'integer', 'min:1'],
+    ];
+}
+```
+
+`sometimes` means "validate only if present." That is correct for PATCH. For PUT, the client is supposed to send the full representation, so `required` is defensible — but then document the difference, because clients often use PUT for partial updates anyway.
+
+A subtle trap: `sometimes` with `nullable` is not the same as `sometimes` alone. `nullable` allows an explicit `null`; `sometimes` only skips absent keys. Decide which the domain accepts and test both.
+
+## Array and nested input
+
+Array input is where validation rules become hard to read. Use dot notation and explicit item rules:
+
+```php
+public function rules(): array
+{
+    return [
+        'lines' => ['required', 'array', 'min:1', 'max:100'],
+        'lines.*.sku' => ['required', 'string', new SkuFormat()],
+        'lines.*.quantity' => ['required', 'integer', 'min:1'],
+        'lines.*.unit_cost_minor' => ['required', 'integer', 'min:0'],
+    ];
+}
+```
+
+If the shape is complex, validate it into a DTO rather than passing arrays inward:
+
+```php title="app/Http/Requests/StorePurchaseOrderRequest.php"
+/** @return list<PurchaseOrderLineData> */
+public function lines(): array
+{
+    return array_map(
+        fn (array $line) => new PurchaseOrderLineData(
+            sku: $line['sku'],
+            quantity: $line['quantity'],
+            unitCostMinor: $line['unit_cost_minor'],
+        ),
+        $this->validated('lines'),
+    );
+}
+```
+
+Now the domain receives typed objects, not a nested array that every caller must interpret.
+
+## Testing validation
+
+Two levels of tests, two different risks:
+
+**Unit-level:** a rule or a request's rules, tested with the validator directly.
+
+**HTTP-level:** the endpoint returns 422 with the expected error keys.
+
+```php title="tests/Feature/StoreProductValidationTest.php"
+<?php
+
+use App\Models\User;
+
+it('rejects a product without a sku', function () {
+    $this->actingAs(User::factory()->create())
+        ->postJson('/api/v1/products', ['name' => 'Widget'])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors(['sku']);
+});
+
+it('accepts a valid product payload', function () {
+    $this->actingAs(User::factory()->create())
+        ->postJson('/api/v1/products', [
+            'sku' => 'AB-1234',
+            'name' => 'Widget',
+            'price_minor' => 1999,
+            'currency' => 'USD',
+            'supplier_id' => Supplier::factory()->create()->id,
+        ])
+        ->assertCreated();
+});
+```
+
+Use `assertJsonValidationErrors` rather than asserting the whole error body. The exact message can change; the key is the contract.
+
+<Hint title="Test the rule, not the message">
+  Message wording changes for UX reasons. Assert the field key and the fact of failure. Assert a message only when the message itself is part of a documented contract.
+</Hint>
+
+## Validation and the domain
+
+Validation at the edge reduces bad input, but it does not replace domain invariants. A price can be a valid integer and still violate a business rule ("discount cannot exceed 40%"). A reservation can have a valid quantity and still exceed available stock.
+
+The rule of thumb:
+
+- **Edge validation** checks syntax, presence, type, format and referential existence.
+- **Domain validation** checks invariants that depend on state and must hold even if the input came from a trusted caller.
+
+```php title="app/Domain/Inventory/Actions/ReserveStock.php"
+public function __invoke(Product $product, int $quantity, User $operator): Reservation
+{
+    if ($quantity <= 0) {
+        throw new InvalidQuantity('Quantity must be positive.');
+    }
+
+    if ($product->available() < $quantity) {
+        throw new InsufficientStock($product, $quantity);
+    }
+
+    // ...
+}
+```
+
+The form request already checked `min:1`, but the action still guards. That is not duplication; it is the difference between "the input looked right" and "the operation is valid right now."
+
+<Callout variant="danger" title="Never trust a validated array in a job or console command">
+  A form request only runs on HTTP. A job or command that calls the same action must perform its own edge checks or construct typed data directly. The action's domain guards are what make that safe.
+</Callout>
+
+<Steps>
+  <Step title="Name the request shape">
+    Store, update and bulk import are different requests. Do not share one class across them.
+  </Step>
+  <Step title="Decide authorization">
+    Put the coarse gate in `authorize()`; keep model-specific policy checks in the controller or `can:` middleware.
+  </Step>
+  <Step title="Write rules as data">
+    Prefer arrays of rule strings and rule objects over long conditionals. Extract domain formats into rule classes.
+  </Step>
+  <Step title="Normalize explicitly">
+    Trim and case-fold only where meaning is unchanged. Document it in the class.
+  </Step>
+  <Step title="Return typed data">
+    Add a `toData()` or `lines()` method that returns a DTO, not a raw array.
+  </Step>
+  <Step title="Test the contract">
+    One HTTP test for failure keys, one for success, and a unit test for each custom rule.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Form requests",
+      strengths: "Named contract, authorization, reusable rules, testable",
+      costs: "More classes; easy to duplicate between store and update",
+      useWhen: "Any non-trivial HTTP input",
+    },
+    {
+      approach: "Inline `$request->validate()`",
+      strengths: "Fast for a one-off endpoint",
+      costs: "Rules drift, no authorization home, hard to reuse",
+      useWhen: "A prototype you will replace",
+    },
+    {
+      approach: "Rule objects",
+      strengths: "Reusable, testable, readable at the call site",
+      costs: "An extra class per format",
+      useWhen: "Domain-specific formats such as SKUs and codes",
+    },
+    {
+      approach: "Normalization in the request",
+      strengths: "One consistent shape reaches the domain",
+      costs: "Can hide meaning changes if undocumented",
+      useWhen: "Trimming and case-folding only",
+    },
+    {
+      approach: "Validation only at the edge",
+      strengths: "Fast feedback for clients",
+      costs: "Domain invariants can still be violated by other callers",
+      useWhen: "Never as the only layer",
+    },
+  ]}
+  caption="Edge validation protects the domain from malformed input; domain guards protect it from invalid operations. You need both."
+/>
+
+## Common mistakes
+
+- **`authorize()` returning true everywhere.** It silently disables route-level authorization assumptions.
+- **Copying store rules into update.** Partial updates fail on missing fields.
+- **Confusing `sometimes` and `nullable`.** One skips absent keys, the other allows explicit null.
+- **Normalizing prices or currencies in `prepareForValidation`.** That is a domain decision.
+- **Validating nested arrays and passing them inward.** Return typed DTOs instead.
+- **Asserting exact validation messages.** Assert keys and failure, not prose.
+- **Treating validation as a domain invariant.** Jobs and commands bypass form requests.
+- **Duplicating rules across HTTP, console and webhooks.** Extract a rule object and share it.
+- **Forgetting `ignore()` on unique updates.** Editing a record conflicts with itself.
+
+## Summary
+
+A form request turns validation into a named boundary with authorization, messages and a typed output. It runs before the controller, so invalid input never reaches application code. Rules should read like documentation, domain formats should be rule objects, and normalization should be explicit and meaning-preserving.
+
+Edge validation is not domain validation. The form request checks that input is well-formed; the action checks that the operation is valid given current state. Both layers exist because callers other than HTTP can reach the same action. The next lesson takes the other half of the boundary: turning outcomes and failures into deliberate responses.
+
+<KeyTakeaways
+  items={[
+    "Form requests own rules, authorization, messages and input normalization for one request shape.",
+    "Store and update are different shapes; use `sometimes` for partial updates.",
+    "`sometimes` skips absent keys; `nullable` allows explicit null.",
+    "Extract domain formats into rule objects and test them with datasets.",
+    "Return typed DTOs from the request rather than raw arrays.",
+    "Edge validation checks form; domain guards check validity against state.",
+    "Test failure keys, not message prose.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Validation](https://laravel.com/docs/validation) — rules, form requests, custom rules
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization) — policies and gates
+- Laravel docs: [Error handling](https://laravel.com/docs/errors) — validation exception rendering
+- Laravel source: [`Illuminate\Foundation\Http\FormRequest`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/Http/FormRequest.php)
+- Article: "Parse, don't validate" by Alexis King — the boundary discipline behind typed DTOs
+- Book: *Laravel: Up & Running* by Matt Stauffer — validation and form requests

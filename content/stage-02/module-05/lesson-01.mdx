@@ -1,0 +1,369 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A schema is the most durable API your application has. Controllers can be rewritten in a week; a table that has been storing production data for three years is expensive to change. That asymmetry is why database modelling deserves more care than the average migration ticket gets.
+
+This lesson is about choosing types and relationships that reflect the domain. We will model RetailOS — tenants, products, suppliers, purchase orders and stock movements — using PostgreSQL types that encode meaning, and we will look at the mistakes that look harmless on day one and become migration projects later.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Choose PostgreSQL types for money, quantities, identifiers and time.
+- Model one-to-many and many-to-many relationships explicitly.
+- Decide when to normalize and when a deliberate denormalization is justified.
+- Avoid the common type traps: floats for money, strings for enums, timestamps for dates.
+- Review a schema proposal for future change cost.
+
+## The real-world problem: the price that drifted
+
+RetailOS stores product prices as `double precision`. It seems fine: prices are numbers, the UI formats them, and tests pass because small values are exact enough. Six months later, finance reports that invoice totals differ by a cent depending on the order of line items. Floating-point addition is not associative, and the application sums prices in different orders in different code paths.
+
+The fix requires a migration that rewrites the column, converts existing values with rounding rules, and reconciles historical invoices. The bug was not in the arithmetic; it was in the type. `numeric(12,2)` or integer minor units would have made the error impossible.
+
+A second problem lives in the same table. `status` is a `varchar(20)` with values `active`, `Active`, `archived`, `discontinued` and `""`. No constraint enforces the set, so a new code path writes `pending` and the reporting query silently excludes it. A `text` column with a `CHECK` constraint, or a lookup table, would have caught it at write time.
+
+The lesson is not "use more constraints." It is that a column type is a promise about what values are valid. Choose the promise deliberately.
+
+<Callout variant="insight" title="Types are constraints">
+  Every column type narrows the set of legal values. `numeric` says "exact decimal"; `double precision` says "approximate"; `text` with a check says "one of these strings." The schema is the first line of validation, and it cannot be bypassed by a new code path.
+</Callout>
+
+## Choosing types
+
+### Money
+
+Never use floating point for money. Two good options:
+
+- **Integer minor units** (`bigint` cents): exact, fast, easy to sum, but the application must format and remember the scale.
+- **`numeric(p,s)`**: exact decimal, self-describing, slightly slower, supported by every driver.
+
+```sql
+CREATE TABLE products (
+    id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id     bigint NOT NULL REFERENCES tenants (id),
+    sku           text NOT NULL,
+    name          text NOT NULL,
+    price_minor   bigint NOT NULL CHECK (price_minor >= 0),
+    currency      char(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+```
+
+If you choose minor units, pick one representation and enforce it everywhere. Mixing minor units in one table and decimal in another is how rounding bugs multiply.
+
+### Quantities
+
+Quantities are usually integers, but not always. RetailOS sells both units and weighed goods. A single `integer` column forces the application to encode kilograms as grams in some rows and units in others, with no field to disambiguate.
+
+```sql
+CREATE TABLE stock_levels (
+    product_id   bigint PRIMARY KEY REFERENCES products (id) ON DELETE CASCADE,
+    quantity     numeric(14,3) NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+    updated_at   timestamptz NOT NULL DEFAULT now()
+);
+```
+
+`numeric(14,3)` supports fractional units with a fixed scale. If the domain is strictly whole units, use `integer` and let the type say so.
+
+### Identifiers
+
+Use `bigint` identity columns for internal primary keys and a separate public identifier when URLs need stability:
+
+```sql
+CREATE TABLE products (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    public_id   uuid NOT NULL DEFAULT gen_random_uuid() UNIQUE,
+    ...
+);
+```
+
+A UUID public identifier hides row counts and decouples URLs from insertion order. It is not free: random UUIDs scatter index inserts. For high-volume tables, `uuidv7()` (PostgreSQL 18) or an application-generated ULID keeps locality while remaining opaque.
+
+### Time
+
+Use `timestamptz`, not `timestamp`. A `timestamp` without a time zone is a wall-clock reading with no anchor; the same value means different instants in different regions. `timestamptz` stores an absolute instant and renders it in the session's zone.
+
+Use `date` for calendar dates that should not shift with time zone: invoice dates, birthdays, business days. Converting a `date` to a timestamp for storage invites off-by-one errors at midnight.
+
+### Text and enums
+
+PostgreSQL `enum` types are real types with ordering, but adding a value requires `ALTER TYPE`, which takes a lock and cannot be rolled back inside a transaction in older versions. For values that change with the business, a `text` column with a `CHECK` constraint or a lookup table is more flexible.
+
+```sql
+status text NOT NULL DEFAULT 'draft'
+    CHECK (status IN ('draft', 'submitted', 'approved', 'cancelled'))
+```
+
+A lookup table is better when the set has attributes (labels, ordering, permissions) or when other tables reference it.
+
+## Relationships
+
+<LayerDiagram
+  title="RetailOS core relationships"
+  layers={[
+    {
+      title: "Tenant",
+      detail: "ownership boundary",
+      items: ["users", "products", "suppliers", "orders"],
+    },
+    {
+      title: "Supplier → Product",
+      detail: "many-to-many with attributes",
+      items: ["supplier_products", "cost", "lead_time"],
+    },
+    {
+      title: "PurchaseOrder → Line",
+      detail: "one-to-many, owned",
+      items: ["purchase_orders", "purchase_order_lines"],
+    },
+    {
+      title: "Product → StockMovement",
+      detail: "append-only ledger",
+      items: ["stock_movements", "quantity_delta", "reason"],
+    },
+  ]}
+  caption="Most relationships are one-to-many. Many-to-many needs a join table with its own attributes, not an array column."
+/>
+
+### One-to-many
+
+The foreign key lives on the "many" side:
+
+```sql
+CREATE TABLE purchase_orders (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id   bigint NOT NULL REFERENCES tenants (id),
+    supplier_id bigint NOT NULL REFERENCES suppliers (id),
+    status      text NOT NULL DEFAULT 'draft'
+                CHECK (status IN ('draft', 'submitted', 'approved', 'cancelled')),
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE purchase_order_lines (
+    id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    purchase_order_id bigint NOT NULL REFERENCES purchase_orders (id) ON DELETE CASCADE,
+    product_id        bigint NOT NULL REFERENCES products (id),
+    quantity          integer NOT NULL CHECK (quantity > 0),
+    unit_cost_minor   bigint NOT NULL CHECK (unit_cost_minor >= 0)
+);
+```
+
+`ON DELETE CASCADE` on lines is defensible because lines have no meaning without their order. It is not defensible for products referenced by historical orders; use `RESTRICT` there and archive instead of deleting.
+
+### Many-to-many with attributes
+
+A join table is not just two foreign keys when the relationship has data:
+
+```sql
+CREATE TABLE supplier_products (
+    supplier_id     bigint NOT NULL REFERENCES suppliers (id) ON DELETE CASCADE,
+    product_id      bigint NOT NULL REFERENCES products (id) ON DELETE CASCADE,
+    supplier_sku    text NOT NULL,
+    unit_cost_minor bigint NOT NULL CHECK (unit_cost_minor >= 0),
+    lead_time_days  integer NOT NULL DEFAULT 0 CHECK (lead_time_days >= 0),
+    PRIMARY KEY (supplier_id, product_id)
+);
+```
+
+The composite primary key enforces uniqueness. Add a surrogate `id` only if other tables need to reference the relationship itself; otherwise the pair is the identity.
+
+<Callout variant="warning" title="Arrays are not relationships">
+  A `product_ids bigint[]` column looks convenient and breaks referential integrity, indexing and joins. Use a join table. Arrays are appropriate for genuinely unordered, denormalized lists that are read whole, not for entity relationships.
+</Callout>
+
+## Normalization and its limits
+
+Third normal form is the default: every non-key column depends on the key, the whole key and nothing but the key. It prevents update anomalies, where changing one fact requires updating many rows.
+
+But normalization is not a religion. Deliberate denormalization is justified when:
+
+- **Read performance is measured and the join is the bottleneck.** A materialized view or a summary table is usually better than duplicated columns.
+- **The value is an immutable historical fact.** An order line stores the price at purchase time, not a foreign key to the current price.
+- **The duplication is enforced by the database.** A generated column or a trigger keeps copies consistent.
+
+The dangerous version is unmanaged duplication: a `supplier_name` copied into `purchase_orders` with no rule for updating it. That is not denormalization; it is drift waiting to happen.
+
+Historical snapshots deserve a note. An invoice line should store the description, unit price and tax rate as they were at issue time. Referencing the current product row would rewrite history when the product changes.
+
+## A worked schema
+
+<Steps>
+  <Step title="Name the aggregate">
+    Decide what owns its lifecycle. A purchase order owns its lines; a product does not own stock movements, which form a ledger.
+  </Step>
+  <Step title="Choose keys">
+    Internal `bigint` identity for joins, a `uuid` public id where URLs need opacity.
+  </Step>
+  <Step title="Choose types">
+    `bigint` minor units for money, `numeric` for fractional quantities, `timestamptz` for instants, `date` for calendar days.
+  </Step>
+  <Step title="Add constraints">
+    `NOT NULL`, `CHECK`, `UNIQUE`, foreign keys with deliberate delete behaviour.
+  </Step>
+  <Step title="Add only necessary indexes">
+    Primary keys and foreign keys first; composite indexes from actual queries later.
+  </Step>
+  <Step title="Document invariants">
+    A short comment on each constraint explains the business rule it protects.
+  </Step>
+</Steps>
+
+```sql title="A compact RetailOS core"
+CREATE TABLE tenants (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    slug       text NOT NULL UNIQUE CHECK (slug ~ '^[a-z0-9-]+$'),
+    name       text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE products (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id   bigint NOT NULL REFERENCES tenants (id),
+    sku         text NOT NULL,
+    name        text NOT NULL,
+    price_minor bigint NOT NULL CHECK (price_minor >= 0),
+    currency    char(3) NOT NULL,
+    status      text NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'archived')),
+    UNIQUE (tenant_id, sku)
+);
+
+CREATE TABLE stock_movements (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    product_id bigint NOT NULL REFERENCES products (id),
+    delta      integer NOT NULL CHECK (delta <> 0),
+    reason     text NOT NULL CHECK (reason IN ('purchase', 'sale', 'adjustment')),
+    occurred_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+The stock ledger is append-only. Current stock is a derived value (`SUM(delta)`), cached in `stock_levels` if read performance requires it. Storing only a mutable `quantity` column loses the audit trail and makes reconciliation impossible.
+
+<Callout variant="note" title="Ledger plus projection">
+  Keep an append-only movement table as the source of truth and a projection table for fast reads. Rebuild the projection when in doubt; never rebuild the ledger from the projection.
+</Callout>
+
+## Testing a schema
+
+Schema tests are cheap and catch real regressions:
+
+```php title="tests/Feature/Schema/ProductSchemaTest.php"
+<?php
+
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+
+it('rejects a negative price', function () {
+    $this->expectException(QueryException::class);
+
+    DB::table('products')->insert([
+        'tenant_id' => tenant()->id,
+        'sku' => 'AB-1',
+        'name' => 'Widget',
+        'price_minor' => -1,
+        'currency' => 'USD',
+    ]);
+});
+
+it('rejects a duplicate sku within a tenant', function () {
+    $tenant = tenant();
+
+    product($tenant, 'AB-1');
+
+    $this->expectException(QueryException::class);
+
+    product($tenant, 'AB-1');
+});
+```
+
+These tests pin the invariants that the application relies on. If someone drops a constraint during a migration, the tests fail before a data-quality incident.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Integer minor units",
+      strengths: "Exact, fast, predictable sums",
+      costs: "Formatting and scale live in the application",
+      useWhen: "Money in high-volume transactional tables",
+    },
+    {
+      approach: "`numeric(p,s)`",
+      strengths: "Self-describing decimal, exact arithmetic",
+      costs: "Slightly slower; driver mapping needs care",
+      useWhen: "Financial reporting and fewer, larger rows",
+    },
+    {
+      approach: "Normalized schema",
+      strengths: "No update anomalies, clear ownership",
+      costs: "More joins; requires query discipline",
+      useWhen: "Default for transactional data",
+    },
+    {
+      approach: "Denormalized snapshot",
+      strengths: "History is preserved; reads are cheap",
+      costs: "Duplication must be deliberate and documented",
+      useWhen: "Invoices, audit records, immutable facts",
+    },
+    {
+      approach: "Join table",
+      strengths: "Referential integrity and attributes",
+      costs: "An extra table and join",
+      useWhen: "Every many-to-many relationship",
+    },
+  ]}
+  caption="Choose the type that makes the invalid state impossible, then add indexes for the queries you actually run."
+/>
+
+## Common mistakes
+
+- **`float` or `double` for money.** Rounding errors that surface in totals and audits.
+- **`timestamp` instead of `timestamptz`.** Ambiguous instants across regions and daylight saving.
+- **`varchar` status with no constraint.** Typos become silent data loss.
+- **Array columns for relationships.** No foreign keys, poor indexing, painful joins.
+- **`ON DELETE CASCADE` on historical references.** Deleting a product erases order history.
+- **Storing only current stock.** No audit trail and no way to reconcile.
+- **Referencing mutable prices in invoice lines.** History changes when the catalog changes.
+- **Over-normalizing lookup values into six tables.** Joins multiply without protecting an invariant.
+- **No schema tests.** Constraints are dropped in a migration and nobody notices.
+
+## Summary
+
+The schema is the longest-lived part of the system. Use types as constraints: integer minor units or `numeric` for money, `timestamptz` for instants, `date` for calendar days, `text` with checks for controlled vocabularies. Model relationships with foreign keys and join tables, and reserve arrays for genuinely unordered lists.
+
+Normalize by default, denormalize deliberately, and keep immutable historical facts in snapshots. Add only the constraints and indexes the domain and queries justify, and test the invariants so a migration cannot quietly remove them.
+
+<KeyTakeaways
+  items={[
+    "Never use floating point for money; use integer minor units or `numeric`.",
+    "Use `timestamptz` for instants and `date` for calendar days.",
+    "Constrain controlled vocabularies with `CHECK` or a lookup table.",
+    "Model many-to-many with a join table that can carry attributes.",
+    "Foreign key delete behaviour is a business decision, not a default.",
+    "Keep append-only ledgers for stock and immutable snapshots for invoices.",
+    "Denormalize only when measured or when the value is a historical fact.",
+    "Test schema invariants so migrations cannot silently drop them.",
+  ]}
+/>
+
+## Further reading
+
+- PostgreSQL docs: [Data types](https://www.postgresql.org/docs/current/datatype.html)
+- PostgreSQL docs: [Constraints](https://www.postgresql.org/docs/current/ddl-constraints.html)
+- PostgreSQL wiki: [Don't use money](https://wiki.postgresql.org/wiki/Don%27t_Do_This#Don.27t_use_money)
+- Laravel docs: [Migrations](https://laravel.com/docs/migrations) and [Schema builder](https://laravel.com/docs/migrations#columns)
+- Book: *Designing Data-Intensive Applications* by Martin Kleppmann — data models and schema evolution
+- Book: *SQL Antipatterns* by Bill Karwin — type and relationship mistakes

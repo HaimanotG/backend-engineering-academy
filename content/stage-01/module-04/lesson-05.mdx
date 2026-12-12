@@ -1,0 +1,330 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Route model binding is one of Laravel's most useful conveniences. A route placeholder and a type-hinted model turn `/products/42` into a `Product` instance before the controller runs. Used well, it removes boilerplate and makes controllers read like sentences. Used carelessly, it becomes an invisible lookup that ignores tenancy, soft deletes and authorization context.
+
+This lesson is about using binding as a deliberate lookup: choosing the key, scoping it to the parent, understanding what happens when it fails, and knowing when a plain query is the clearer choice.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Compare implicit, explicit and scoped binding.
+- Choose a binding key without breaking existing URLs.
+- Prevent cross-tenant leaks with scoped bindings and global scopes.
+- Customize the not-found behaviour deliberately.
+- Recognize when binding hides a decision that should be explicit.
+- Test binding behaviour as part of the route contract.
+
+## The real-world problem: the product from another tenant
+
+RetailOS serves multiple tenants from one database. A product route is defined as:
+
+```php
+Route::get('/products/{product}', [ProductController::class, 'show']);
+```
+
+The controller type-hints `Product`, so Laravel resolves by primary key. Tenant A can request `/products/99` and receive tenant B's product, because the binding never considered tenancy. Authorization might catch it — if the policy checks the tenant — but the data has already been loaded, and one missing policy check is a breach.
+
+The team's first fix is to add a tenant check inside every controller. That works until a new endpoint forgets it. The second fix is a global scope on the model:
+
+```php
+protected static function booted(): void
+{
+    static::addGlobalScope('tenant', function (Builder $query) {
+        $query->where('tenant_id', app(TenantContext::class)->id());
+    });
+}
+```
+
+Now the binding itself is scoped: querying product 99 for tenant A returns nothing, and the route 404s. The protection moved from "remember to check" to "cannot resolve across tenants."
+
+A second incident is unrelated but shares a cause. A soft-deleted product still resolves through implicit binding because the default query includes trashed rows only when `withTrashed()` is used — actually the opposite: implicit binding respects the soft-delete scope, so trashed products 404. A developer who needs to restore a trashed product must add `withTrashed()` explicitly. That is correct, but it surprises teams who assumed binding fetches everything.
+
+<Callout variant="insight" title="Binding is a query you did not write">
+  Implicit binding runs a query with the model's global scopes, the route key and no extra conditions unless you add them. Everything you rely on for security must be in a scope, a scoped binding or an explicit lookup.
+</Callout>
+
+## Three kinds of binding
+
+<LayerDiagram
+  title="Binding options"
+  layers={[
+    {
+      title: "Implicit",
+      detail: "type-hint + placeholder name",
+      items: ["Product $product", "{product}", "primary key by default"],
+    },
+    {
+      title: "Explicit",
+      detail: "Route::bind callback",
+      items: ["custom query", "multiple keys", "custom not-found"],
+    },
+    {
+      title: "Scoped",
+      detail: "nested resource",
+      items: ["parent relationship", "tenant or parent isolation", "->scoped()"],
+    },
+    {
+      title: "Custom key",
+      detail: "getRouteKeyName or {product:slug}",
+      items: ["slug", "uuid", "ULID"],
+    },
+  ]}
+  caption="Start with implicit binding, add scoping for nested resources, and reach for explicit binding only when the lookup is genuinely custom."
+/>
+
+### Implicit binding
+
+Implicit binding matches the route parameter name to the controller parameter name and type:
+
+```php
+Route::get('/products/{product}', [ProductController::class, 'show']);
+
+public function show(Product $product): ProductResource
+{
+    return ProductResource::make($product);
+}
+```
+
+The placeholder `{product}` and the variable `$product` must match. Rename one and the binding silently stops working: Laravel injects the raw string, and PHP throws a type error. A feature test catches this immediately.
+
+### Custom keys
+
+By default the key is the primary key. To bind by slug:
+
+```php
+// Per route:
+Route::get('/products/{product:slug}', [ProductController::class, 'show']);
+
+// Or globally for the model:
+public function getRouteKeyName(): string
+{
+    return 'slug';
+}
+```
+
+Use `getRouteKeyName()` when every URL should use the same key. Use the per-route syntax when only some endpoints do. Whichever you choose, add a unique index on the column; binding by a non-unique key returns the first match and hides a data problem.
+
+<Callout variant="warning" title="Changing the route key breaks existing URLs">
+  Switching from `id` to `slug` invalidates every stored link, bookmark and client integration. Add the new route alongside the old one during a transition, or version the API. Do not change the key in place.
+</Callout>
+
+### Explicit binding
+
+Explicit binding is for lookups that need logic:
+
+```php title="app/Providers/RouteServiceProvider.php or a dedicated provider"
+public function boot(): void
+{
+    Route::bind('product', function (string $value) {
+        return Product::query()
+            ->where('tenant_id', app(TenantContext::class)->id())
+            ->where(fn ($query) => $query
+                ->where('id', $value)
+                ->orWhere('sku', $value))
+            ->firstOrFail();
+    });
+}
+```
+
+Explicit bindings are powerful and easy to overuse. Prefer implicit plus a global scope. Reach for explicit binding when the lookup spans more than one column, needs a join, or must apply a policy before returning.
+
+### Scoped binding
+
+For nested resources, `scoped()` constrains the child to the parent relationship:
+
+```php
+Route::apiResource('suppliers.products', SupplierProductController::class)
+    ->scoped();
+```
+
+With this route, `/suppliers/7/products/99` resolves product 99 only if it belongs to supplier 7. That is the correct default for any nested resource. Without it, the child resolves independently and the parent becomes decorative.
+
+<Callout variant="danger" title="Nested routes without scoping are a data leak">
+  If a child resource is addressable through a parent, scope it. Authorization may still be required, but scoping removes an entire class of cross-parent access before the policy runs.
+</Callout>
+
+## What happens when binding fails
+
+Implicit binding throws `ModelNotFoundException`, which Laravel renders as a 404. That is usually right. Two variations matter:
+
+- **Soft-deleted models** are excluded by the soft-delete scope, so they 404. To include them, use `withTrashed()` in an explicit binding or a route constraint.
+- **Custom not-found behaviour** can be defined per model with `resolveRouteBindingQuery` or globally with a renderer.
+
+```php
+public function resolveRouteBindingQuery($query, $value, $field = null)
+{
+    return $query->where($field ?? $this->getRouteKeyName(), $value);
+}
+```
+
+If a missing resource should return a domain-specific error rather than a generic 404, render `ModelNotFoundException` in the exception handler. Do not return 200 with null.
+
+## Binding and authorization
+
+Binding resolves the model; it does not authorize access. Those are separate decisions:
+
+1. **Resolution** answers "does this record exist and is it addressable in this context?"
+2. **Authorization** answers "may this user act on it?"
+
+Keep both. A scoped binding reduces the addressable set, but a policy still decides whether the user may read or modify the record. A route that relies on binding alone for security is one refactor away from a breach.
+
+```php
+Route::put('/products/{product}', [ProductController::class, 'update'])
+    ->middleware('can:update,product');
+```
+
+The `can` middleware receives the bound model and consults the policy. Binding and authorization compose cleanly when each does its job.
+
+## When binding is the wrong abstraction
+
+Binding is not always clearer. It is the wrong choice when:
+
+- **The lookup needs input beyond the URL.** A report filtered by date range is a query, not a bound resource.
+- **The resource is a projection, not a model.** Binding a read model or a DTO needs explicit logic and often a different failure mode.
+- **The route addresses a collection operation.** `/products/bulk-archive` is an action, not a `{product}`.
+- **The key is ambiguous.** A path segment that could be an ID or a slug needs an explicit decision, not a magic fallback.
+- **The lookup must be auditable.** Some domains require an explicit query with logging, not an implicit one.
+
+```php
+// Clearer as an explicit action than as a bound resource.
+Route::post('/products/bulk-archive', BulkArchiveProductsController::class);
+```
+
+<Callout variant="note" title="Binding is syntax for a lookup, not a replacement for design">
+  If you cannot explain the query in one sentence, write it explicitly. A controller that receives a model it did not clearly ask for is harder to review than one that runs a named query.
+</Callout>
+
+## Testing binding
+
+Binding is part of the route contract, so test it through HTTP:
+
+```php title="tests/Feature/RouteBindingTest.php"
+<?php
+
+use App\Models\Product;
+use App\Models\Supplier;
+use App\Models\User;
+
+it('resolves a product by route key', function () {
+    $product = Product::factory()->create(['slug' => 'widget']);
+
+    $this->actingAs(User::factory()->create())
+        ->getJson('/api/v1/products/widget')
+        ->assertOk()
+        ->assertJsonPath('data.id', $product->id);
+});
+
+it('does not resolve a product from another supplier', function () {
+    $supplier = Supplier::factory()->create();
+    $other = Supplier::factory()->create();
+    $product = Product::factory()->for($other)->create();
+
+    $this->actingAs(User::factory()->create())
+        ->getJson("/api/v1/suppliers/{$supplier->id}/products/{$product->id}")
+        ->assertNotFound();
+});
+
+it('returns 404 for a soft-deleted product', function () {
+    $product = Product::factory()->create();
+    $product->delete();
+
+    $this->actingAs(User::factory()->create())
+        ->getJson("/api/v1/products/{$product->id}")
+        ->assertNotFound();
+});
+```
+
+The cross-parent test is the important one. It fails if someone removes `scoped()` during a refactor, which is exactly the regression you want to catch.
+
+<Hint title="Binding bugs look like type errors">
+  If a controller receives a string where a model is expected, the placeholder and variable names probably diverged. Check `{product}` against `Product $product`, and confirm the model's route key exists.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Implicit binding",
+      strengths: "No boilerplate; controller reads clearly",
+      costs: "Hides the query; relies on scopes for safety",
+      useWhen: "Simple, single-key resources",
+    },
+    {
+      approach: "Scoped binding",
+      strengths: "Parent isolation before authorization",
+      costs: "Requires nested route structure to be honest",
+      useWhen: "Every nested resource",
+    },
+    {
+      approach: "Explicit binding",
+      strengths: "Full control of the query and failure",
+      costs: "Global callback; harder to trace from the route",
+      useWhen: "Multi-column or policy-aware lookups",
+    },
+    {
+      approach: "Custom route key",
+      strengths: "Readable, stable public identifiers",
+      costs: "Must be unique; changing it breaks old URLs",
+      useWhen: "Slugs, UUIDs and ULIDs",
+    },
+    {
+      approach: "Explicit query in the controller",
+      strengths: "Obvious, auditable, easy to test",
+      costs: "More code per endpoint",
+      useWhen: "Projections, filters and ambiguous lookups",
+    },
+  ]}
+  caption="Binding removes boilerplate. Scoping and scopes remove risk. Use explicit queries when the lookup itself is a design decision."
+/>
+
+## Common mistakes
+
+- **Mismatched placeholder and parameter names.** Binding silently falls back to a string.
+- **Nested routes without `scoped()`.** The parent is decorative and cross-parent access is possible.
+- **Relying on binding for authorization.** Resolution is not permission.
+- **Binding by a non-unique column.** The first match wins and the bug is invisible.
+- **Changing the route key in place.** Every existing URL breaks.
+- **Forgetting that soft deletes affect binding.** Trashed models 404 by default.
+- **Using implicit binding for projections or filtered queries.** The lookup is not a resource.
+- **Not testing the cross-tenant path.** The regression you care about is the one that removes scoping.
+
+## Summary
+
+Route model binding is a query expressed by a type-hint and a placeholder. Implicit binding is the default and the clearest option for simple resources; scoped binding closes cross-parent access for nested routes; explicit binding handles lookups that need custom logic. In every case, the model's global scopes and the route's scoping decide what is addressable.
+
+Resolution is not authorization. Bind to find the record; use policies to decide access. Test the cross-parent and soft-delete paths, because those are the behaviours a refactor is most likely to break. The final lesson in this module returns to configuration and environment, where the same principle applies: make the safe path explicit.
+
+<KeyTakeaways
+  items={[
+    "Implicit binding resolves by the model's route key using its global scopes.",
+    "Scoped binding constrains a nested child to its parent relationship.",
+    "Explicit binding is for multi-column or policy-aware lookups; use it sparingly.",
+    "Binding resolves; authorization decides. Keep both.",
+    "Changing the route key breaks existing URLs; transition rather than replace.",
+    "Soft-deleted models 404 unless the binding includes trashed rows.",
+    "Test cross-parent, custom-key and soft-delete behaviour as route contracts.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Routing — route model binding](https://laravel.com/docs/routing#route-model-binding)
+- Laravel docs: [Eloquent — global scopes](https://laravel.com/docs/eloquent#global-scopes)
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization) — policies and `can` middleware
+- Laravel docs: [Soft deletes](https://laravel.com/docs/eloquent#soft-deleting)
+- Laravel source: [`Illuminate\Routing\ImplicitRouteBinding`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Routing/ImplicitRouteBinding.php)
+- Article: "Secure by default with scoped bindings" — search for writing on multi-tenant Laravel routing

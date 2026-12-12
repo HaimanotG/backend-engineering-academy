@@ -1,0 +1,502 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Bearer tokens trade the browser's cookie protections for portability. A mobile app, a CLI and a partner integration cannot use a session cookie safely, so they carry a credential on every request. That credential is a password with a narrower scope and a shorter life — if you design it that way.
+
+Laravel Sanctum provides two distinct modes that are easy to confuse: first-party SPA authentication using cookies, and API tokens using the `Authorization` header. This lesson is about the token mode: issuing, scoping, expiring and revoking credentials so that a leak is contained rather than catastrophic.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Distinguish Sanctum's SPA cookie mode from its API token mode.
+- Issue tokens with the minimum abilities and an expiry.
+- Enforce abilities in middleware and policies.
+- Rotate and revoke tokens without logging users out everywhere.
+- Scope tokens to a tenant or device.
+- Detect and respond to token leakage.
+
+## The real-world problem: the integration token that read everything
+
+RetailOS onboards a logistics partner. To avoid a week of permission work, an engineer issues one token with `['*']` abilities and no expiry. It is pasted into the partner's staging configuration and, eventually, into a support ticket screenshot.
+
+Eight months later, a scanner finds the token in a public repository. The attacker uses it to read every tenant's orders. There is no expiry to stop them, no ability that limits them to the partner's own data, and no audit trail that distinguishes the partner's calls from the attacker's.
+
+The postmortem produces four rules:
+
+1. No wildcard abilities. A token gets the operations its client performs and nothing else.
+2. Every token expires. Integrations rotate on a schedule.
+3. Tokens are scoped to a tenant or a partner identity, not to the whole platform.
+4. Tokens are never pasted into tickets, logs or repositories; the support process uses a redacted value.
+
+<Callout variant="insight" title="A token is a password with a scope">
+  Treat every token as a credential that will eventually leak. The design question is not whether it leaks but how much it can do and for how long. Abilities and expiry are the two dials.
+</Callout>
+
+## Two modes, one package
+
+<LayerDiagram
+  title="Sanctum's two modes"
+  layers={[
+    {
+      title: "SPA cookie mode",
+      detail: "first-party browser",
+      items: ["stateful domains", "session cookie", "CSRF token", "no bearer token"],
+    },
+    {
+      title: "API token mode",
+      detail: "mobile, CLI, partners",
+      items: ["personal access token", "Authorization header", "abilities", "expiry"],
+    },
+    {
+      title: "Shared guard",
+      detail: "auth:sanctum",
+      items: ["resolves cookie or token", "same user contract", "different threat model"],
+    },
+  ]}
+  caption="The guard name is the same, but the credential and its protections are different. Configure and test them separately."
+/>
+
+SPA mode requires the SPA's domain in `stateful`, the session cookie, and a CSRF request before login. Token mode requires the client to send `Authorization: Bearer <token>` and no cookie at all. An endpoint that accepts both must apply CSRF to the cookie path and not require it for the token path — which is why mixing them casually is a mistake.
+
+## Issuing a token
+
+```php title="app/Http/Controllers/Api/TokenController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Api;
+
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+
+final class TokenController
+{
+    public function store(Request $request): JsonResponse
+    {
+        $request->validate([
+            'device_name' => ['required', 'string', 'max:100'],
+            'abilities' => ['sometimes', 'array'],
+            'abilities.*' => ['string', 'in:orders:read,orders:write,stock:read'],
+        ]);
+
+        $token = $request->user()->createToken(
+            name: $request->string('device_name')->toString(),
+            abilities: $request->input('abilities', ['orders:read']),
+            expiresAt: Carbon::now()->addDays(30),
+        );
+
+        return response()->json([
+            'token' => $token->plainTextToken,
+            'expires_at' => $token->accessToken->expires_at?->toIso8601String(),
+        ], 201);
+    }
+}
+```
+
+Three details matter:
+
+- **The plaintext token is returned once.** Sanctum stores a SHA-256 hash in `personal_access_tokens.token`. You cannot retrieve the value later; the client must store it.
+- **The default ability set is minimal.** If the request omits abilities, it gets read access, not wildcard.
+- **Expiry is explicit.** A token without an expiry is a permanent credential; make that an exception, not the default.
+
+### Abilities
+
+Abilities are strings checked by middleware or by `tokenCan`:
+
+```php
+Route::middleware(['auth:sanctum', 'ability:orders:read'])->group(function () {
+    Route::get('/orders', [OrderController::class, 'index']);
+});
+
+Route::middleware(['auth:sanctum', 'abilities:orders:read,orders:write'])->group(function () {
+    Route::post('/orders', [OrderController::class, 'store']);
+});
+```
+
+- `ability:orders:read` requires that ability.
+- `abilities:orders:read,orders:write` requires all listed abilities.
+- `ability:orders:read,orders:write` requires at least one.
+
+Inside a controller or policy, check explicitly:
+
+```php
+if (! $request->user()->tokenCan('orders:write')) {
+    abort(403);
+}
+```
+
+<Callout variant="warning" title="Wildcard abilities defeat the point">
+  `['*']` means every current and future ability, including ones you add next year. It is the token equivalent of `$guarded = []`. Reserve it for local development and never issue it to an external client.
+</Callout>
+
+## Expiry and rotation
+
+Sanctum supports expiry per token and a global default via config:
+
+```php title="config/sanctum.php (excerpt)"
+'expiration' => 60 * 24 * 30, // 30 days, in minutes
+```
+
+A global default applies when a token is created without an explicit `expiresAt`. Expired tokens fail authentication automatically.
+
+Rotation is a policy decision:
+
+| Client | Suggested lifetime | Rotation |
+| --- | --- | --- |
+| Mobile app | 30–90 days | Silent re-auth on launch; revoke on logout |
+| Partner integration | 30 days | Scheduled replacement with overlap |
+| CLI / developer | 7–30 days | Re-issue on use; never shared |
+| CI job | Hours or per-run | Issue at start, revoke at end |
+
+Rotation needs an overlap window, or the integration breaks at midnight. Issue the new token before revoking the old one, and record both so a failure can roll back.
+
+```php title="app/Console/Commands/RotatePartnerToken.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Console\Commands;
+
+use App\Models\User;
+use Illuminate\Console\Command;
+use Illuminate\Support\Carbon;
+
+final class RotatePartnerToken extends Command
+{
+    protected $signature = 'partners:rotate-token {user} {--days=30}';
+
+    public function handle(): int
+    {
+        $user = User::findOrFail($this->argument('user'));
+
+        $new = $user->createToken(
+            name: 'partner-rotation',
+            abilities: ['orders:read', 'stock:read'],
+            expiresAt: Carbon::now()->addDays((int) $this->option('days')),
+        );
+
+        $this->line($new->plainTextToken);
+
+        // Revoke the previous token only after the partner confirms the new one works.
+        return self::SUCCESS;
+    }
+}
+```
+
+<Callout variant="danger" title="Do not rotate by deleting first">
+  Revoking before the client has the replacement causes an outage and encourages teams to disable expiry. Issue, deploy, verify, then revoke. Keep a short overlap and an audit entry for both tokens.
+</Callout>
+
+## Revocation and compromise response
+
+```php
+// Current request's token only.
+$request->user()->currentAccessToken()->delete();
+
+// All tokens for an account.
+$request->user()->tokens()->delete();
+```
+
+Revoke all tokens when:
+
+- The password changes.
+- The account is disabled or a membership is removed.
+- A device is reported lost.
+- A leak is suspected.
+
+```php title="app/Http/Controllers/Auth/PasswordController.php (excerpt)"
+public function update(Request $request): RedirectResponse
+{
+    $request->validate([
+        'current_password' => ['required', 'current_password'],
+        'password' => ['required', 'confirmed', Password::defaults()],
+    ]);
+
+    $request->user()->update([
+        'password' => Hash::make($request->string('password')),
+    ]);
+
+    $request->user()->tokens()->delete();
+    $request->session()->regenerate();
+
+    return back()->with('status', 'password-updated');
+}
+```
+
+Keep `last_used_at` updated (Sanctum does this) so you can identify dormant tokens. A token unused for 90 days is a candidate for revocation, not a reason to extend its life.
+
+<FlowDiagram
+  title="Compromise response"
+  steps={[
+    { title: "Detect", detail: "Leak report, anomalous usage or impossible travel." },
+    { title: "Contain", detail: "Revoke the affected tokens; keep a hash for audit." },
+    { title: "Assess", detail: "Read the audit log for what the token accessed." },
+    { title: "Rotate", detail: "Issue replacements to legitimate clients out of band." },
+    { title: "Prevent", detail: "Add abilities, shorten expiry, add scanning to CI." },
+  ]}
+  caption="Revocation is fast and cheap. Keep the token record long enough to investigate, then prune."
+/>
+
+## Scoping tokens to a tenant
+
+A token created by a user who belongs to several organizations needs a context. Two approaches:
+
+**Encode the tenant in abilities.** `tenant:42:orders:read` is explicit and works with the `ability` middleware, but ability strings proliferate.
+
+**Store the tenant on the token and resolve it in middleware.** Add a `tenant_id` column to `personal_access_tokens` (a custom migration) and check it against membership:
+
+```php title="app/Http/Middleware/ResolveTokenTenant.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Middleware;
+
+use App\Support\TenantContext;
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+final class ResolveTokenTenant
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $token = $request->user()?->currentAccessToken();
+        $organizationId = $token?->tenant_id;
+
+        abort_unless($organizationId, 403, 'Token is not scoped to an organization.');
+
+        $membership = $request->user()
+            ->memberships()
+            ->where('organization_id', $organizationId)
+            ->first();
+
+        abort_unless($membership, 403);
+
+        app(TenantContext::class)->set($organizationId, $membership);
+
+        return $next($request);
+    }
+}
+```
+
+The membership check is not optional. A token issued before a user was removed from an organization must stop working when the membership disappears.
+
+## SPA mode, briefly
+
+For a first-party SPA, Sanctum uses the session cookie:
+
+```php title="config/sanctum.php (excerpt)"
+'stateful' => explode(',', env('SANCTUM_STATEFUL_DOMAINS', 'localhost,localhost:5173')),
+```
+
+The SPA must:
+
+1. Request `/sanctum/csrf-cookie` to receive the CSRF cookie.
+2. Send credentials with `withCredentials: true`.
+3. Include the `X-XSRF-TOKEN` header on state-changing requests.
+4. Use the same top-level site or a configured stateful domain.
+
+If these are misconfigured, login appears to succeed and subsequent requests are anonymous. That is a configuration bug, not an authentication bug.
+
+<Hint title="Token mode should not send cookies">
+  If a mobile or partner client is sending session cookies, something is wrong with the HTTP client or the guard configuration. Bearer clients should have no cookie jar and no CSRF flow.
+</Hint>
+
+## Testing tokens
+
+```php title="tests/Feature/Api/TokenAuthTest.php"
+<?php
+
+use App\Models\User;
+use Laravel\Sanctum\Sanctum;
+
+it('rejects a token without the required ability', function () {
+    $user = User::factory()->create();
+    Sanctum::actingAs($user, ['orders:read']);
+
+    $this->postJson('/api/v1/orders', [])
+        ->assertForbidden();
+});
+
+it('accepts a token with the required ability', function () {
+    $user = User::factory()->create();
+    Sanctum::actingAs($user, ['orders:read', 'orders:write']);
+
+    $this->postJson('/api/v1/orders', payload())
+        ->assertCreated();
+});
+
+it('rejects an expired token', function () {
+    $user = User::factory()->create();
+    $token = $user->createToken('test', ['orders:read'], now()->subMinute());
+
+    $this->withHeader('Authorization', "Bearer {$token->plainTextToken}")
+        ->getJson('/api/v1/orders')
+        ->assertUnauthorized();
+});
+```
+
+`Sanctum::actingAs` bypasses the database token lookup, which is useful for ability tests. The expired-token test uses the real guard path, because expiry is a property of the stored token.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "SPA cookie mode",
+      strengths: "HttpOnly cookie; server-side revocation; no token in JS",
+      costs: "CSRF and CORS configuration; same-site constraint",
+      useWhen: "First-party browser clients",
+    },
+    {
+      approach: "Token with narrow abilities",
+      strengths: "Portable, revocable, least privilege",
+      costs: "Client must store it securely; rotation needed",
+      useWhen: "Mobile, CLI and partner integrations",
+    },
+    {
+      approach: "Long-lived token",
+      strengths: "Fewer re-auth flows",
+      costs: "A leak is valid for a long time",
+      useWhen: "Only with rotation and monitoring",
+    },
+    {
+      approach: "Wildcard abilities",
+      strengths: "No permission work up front",
+      costs: "Every future ability is granted; a leak is total",
+      useWhen: "Local development only",
+    },
+    {
+      approach: "Tenant-scoped token",
+      strengths: "Limits blast radius to one organization",
+      costs: "Extra column and middleware; re-issue on switch",
+      useWhen: "Multi-organization accounts",
+    },
+  ]}
+  caption="Issue the smallest credential that does the job, expire it, and know how to revoke it in one call."
+/>
+
+## Common mistakes
+
+- **Wildcard abilities for external clients.** A leak becomes full platform access.
+- **No expiry.** The token outlives the integration and the engineer.
+- **Logging the plaintext token.** Request logs and error trackers capture headers.
+- **Putting tokens in URLs.** Logs, history and `Referer` leak them.
+- **One token shared by a team.** No attribution and no per-client revocation.
+- **Not revoking on password change or membership removal.** Old credentials keep working.
+- **Revoking before the replacement is live.** Outage, then expiry gets disabled.
+- **Assuming SPA mode protects token endpoints.** The modes have different threats.
+- **Testing only the happy path.** Missing abilities and expiry are the behaviours that matter.
+
+## Summary
+
+Sanctum's token mode is a bearer credential, not a session. Issue it with the abilities the client actually uses and an expiry that matches its lifecycle. Store it hashed (Sanctum does), return the plaintext once, and treat it as leaked from the day it is created. Enforce abilities in middleware and policies, scope tokens to a tenant when accounts span organizations, and revoke on password change, membership removal and suspected compromise.
+
+SPA cookie mode is a different design with different protections: CSRF, same-site cookies and server-side revocation. Configure and test the two modes separately. The next lesson goes below the token to the credential itself: how passwords are stored, verified and defended against guessing.
+
+<KnowledgeCheck
+  question="What does Sanctum store in the `personal_access_tokens` table?"
+  options={[
+    "The plaintext token, encrypted with `APP_KEY`.",
+    "A SHA-256 hash of the token, with the plaintext returned only once.",
+    "The token's abilities only; the secret is derived from the user ID.",
+    "A session ID that points to the token in Redis.",
+  ]}
+  answer={1}
+  explanation="Sanctum hashes the token for storage. The plaintext is shown at creation and cannot be recovered, which is why clients must store it securely."
+/>
+
+<KnowledgeCheck
+  question="Which middleware requires every listed ability?"
+  options={[
+    "`ability:orders:read,orders:write`",
+    "`abilities:orders:read,orders:write`",
+    "`can:orders:read`",
+    "`auth:sanctum`",
+  ]}
+  answer={1}
+  explanation="`abilities` requires all listed abilities; `ability` requires at least one. The names are easy to swap by accident, so test the difference."
+/>
+
+<KnowledgeCheck
+  question="A token issued to a user who is later removed from an organization should…"
+  options={[
+    "Continue working until it expires.",
+    "Stop working immediately because tenant middleware re-checks membership.",
+    "Be converted to a SPA session.",
+    "Keep working but with read-only access.",
+  ]}
+  answer={1}
+  explanation="Membership is the authority, not the token's tenant claim. Resolving the tenant must verify current membership on every request."
+/>
+
+<KnowledgeCheck
+  question="What is the safest rotation sequence for a partner token?"
+  options={[
+    "Revoke the old token, then issue a new one.",
+    "Issue the new token, let the partner deploy it, verify, then revoke the old one.",
+    "Extend the old token's expiry and never rotate.",
+    "Share one token between old and new deployments indefinitely.",
+  ]}
+  answer={1}
+  explanation="An overlap avoids an outage, and verifying before revocation avoids leaving the partner with no working credential."
+/>
+
+## Challenge
+
+<Challenge
+  title="Design a least-privilege token program"
+  deliverables={[
+    "An ability catalog mapped to client operations.",
+    "A lifetime and rotation policy per client type.",
+    "A revocation runbook with detection, containment and audit steps.",
+    "Tests for missing ability, expiry and tenant scoping.",
+  ]}
+>
+  RetailOS has three API clients: a mobile app, a logistics partner and an internal CLI. Define the abilities each needs, the lifetime and rotation policy, and the exact revocation procedure for a leak. Include the tenant scoping rule for users who belong to multiple organizations, and the audit data you would keep.
+</Challenge>
+
+<Exercise title="Narrow a wildcard" difficulty="warm-up">
+  Find a token issued with `['*']`. List the routes that token can reach, then replace the wildcard with the exact abilities those routes require. Add a test that a token missing one ability receives a 403.
+</Exercise>
+
+<Exercise title="Prove expiry" difficulty="applied">
+  Create a token with a one-minute expiry in a test, travel past the expiry, and assert the API returns 401. Then confirm that revoking the current token from the client returns 401 on the next request while other tokens for the same user keep working.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Sanctum has two modes: SPA cookie auth and API bearer tokens.",
+    "Tokens are stored hashed; the plaintext is returned only once.",
+    "Issue the minimum abilities and never use `*` for external clients.",
+    "Every token should expire; rotation needs an overlap window.",
+    "Revoke on password change, membership removal and suspected compromise.",
+    "Scope tokens to a tenant and re-check membership on every request.",
+    "Test missing abilities, expiry and tenant boundaries.",
+    "Bearer clients should not send session cookies.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Sanctum](https://laravel.com/docs/sanctum) — SPA authentication and API tokens
+- Laravel docs: [Token abilities](https://laravel.com/docs/sanctum#token-abilities)
+- Laravel docs: [Token expiration](https://laravel.com/docs/sanctum#token-expiration)
+- OWASP: [Credential stuffing prevention](https://cheatsheetseries.owasp.org/cheatsheets/Credential_Stuffing_Prevention_Cheat_Sheet.html)
+- RFC 6750: [Bearer token usage](https://www.rfc-editor.org/rfc/rfc6750)
+- Book: *API Security in Depth* by Neil Madden — tokens and scopes

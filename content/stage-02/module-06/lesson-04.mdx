@@ -1,0 +1,512 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Every large Eloquent codebase accumulates the same problem: a rule that started in one controller spreads into twelve. Prices are formatted in three places, "active" means something slightly different in each report, and a `status` string is compared against five spellings. Casts, accessors and scopes exist to move those rules to one place — but each has a blast radius, and the largest belongs to the global scope.
+
+This lesson covers the three tools together because they are usually reached for in the same situation: a recurring representation or filter that should not be repeated. The goal is to encode behavior once without creating invisible behavior everywhere.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Use accessors and mutators to control representation at the boundary.
+- Build custom casts that map a value object to one or more columns.
+- Compose local scopes without hiding expensive queries.
+- Decide whether a rule belongs in a global scope.
+- Recognise how global scopes change reports, jobs and relationships.
+- Test casts and scopes as behavior, not implementation.
+
+## The real-world problem: the scope that hid archived stock
+
+RetailOS has a `Product` model with a local scope:
+
+```php
+public function scopeActive(Builder $query): Builder
+{
+    return $query->where('status', 'active');
+}
+```
+
+It is used on the storefront. Then a developer notices that most queries filter to active products and promotes it to a global scope so nobody has to remember:
+
+```php
+protected static function booted(): void
+{
+    static::addGlobalScope('active', function (Builder $query) {
+        $query->where('status', 'active');
+    });
+}
+```
+
+The storefront is fine. Three weeks later, finance reports that inventory value no longer matches the warehouse count. The nightly reconciliation job iterates `Product::all()` and compares against physical stock. Archived products are excluded by the global scope, so their stock is never reconciled, and their value quietly disappears from the report.
+
+Worse, historical stock-movement reports join `products`; the global scope now filters those joins too, so movements for archived products vanish from history. Removing the scope means finding every place that relied on it, adding `withoutGlobalScope('active')`, and re-testing. The convenience saved a few characters and cost a month of reconciliation.
+
+The correct home for "active" was a local scope, applied explicitly where the business question is "show active products." Archived products still exist, still have stock, and still belong in history.
+
+<Callout variant="insight" title="Global scopes answer 'always', not 'usually'">
+  Add a global scope only when every query in the system must see the same subset — tenancy and soft deletes are the canonical cases. If a legitimate query needs the excluded rows, the rule is a local scope, not a global one.
+</Callout>
+
+## Accessors and mutators
+
+Accessors transform a value on read; mutators transform it on write. In modern Laravel both are declared with the `Attribute` class:
+
+```php title="app/Models/Product.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
+
+final class Product extends Model
+{
+    protected function displayName(): Attribute
+    {
+        return Attribute::get(
+            fn (): string => "{$this->sku} — {$this->name}",
+        );
+    }
+
+    protected function name(): Attribute
+    {
+        return Attribute::make(
+            get: fn (string $value): string => trim($value),
+            set: fn (string $value): string => trim($value),
+        );
+    }
+}
+```
+
+Use accessors for presentation-neutral derivations (`displayName`), not for formatting that belongs to the client. Use mutators for normalization that must hold regardless of caller, such as trimming whitespace or lowercasing an email.
+
+Two cautions:
+
+- **Accessors run on serialization.** If a model is converted to an array or JSON, appended accessors run. An accessor that queries the database turns every list response into an N+1.
+- **Accessors are not validation.** A mutator that "fixes" invalid input hides a bug. Reject bad input at the boundary.
+
+Append accessors explicitly:
+
+```php
+protected $appends = ['display_name'];
+```
+
+Do not append by default on models that are serialized in lists. Append at the resource layer where the field is actually needed.
+
+## Casts
+
+Casts map between the stored representation and the PHP value. Built-in casts cover the common cases:
+
+```php
+protected function casts(): array
+{
+    return [
+        'price_minor' => 'integer',
+        'is_featured' => 'boolean',
+        'published_at' => 'datetime',
+        'metadata' => 'array',
+        'status' => ProductStatus::class,
+        'secret' => 'encrypted',
+    ];
+}
+```
+
+### Enum casts
+
+An enum cast converts a database string to a PHP enum and back:
+
+```php
+enum ProductStatus: string
+{
+    case Active = 'active';
+    case Archived = 'archived';
+}
+```
+
+Now `$product->status` is a `ProductStatus`, and comparisons are exhaustive. Assigning an unknown string throws, which is the correct behavior at a boundary. Add a `CHECK` constraint in the database so the invalid value cannot be written by another path.
+
+### Custom casts and value objects
+
+A custom cast is the right tool when a concept spans more than one column or deserves its own type. Money is the canonical example:
+
+```php title="app/Domain/Finance/Money.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Finance;
+
+use InvalidArgumentException;
+
+final readonly class Money
+{
+    private function __construct(
+        public int $minor,
+        public string $currency,
+    ) {
+    }
+
+    public static function ofMinor(int $minor, string $currency): self
+    {
+        if ($minor < 0) {
+            throw new InvalidArgumentException('Money cannot be negative.');
+        }
+
+        return new self($minor, strtoupper($currency));
+    }
+
+    public function add(self $other): self
+    {
+        $this->assertSameCurrency($other);
+
+        return new self($this->minor + $other->minor, $this->currency);
+    }
+
+    public function format(): string
+    {
+        return number_format($this->minor / 100, 2) . ' ' . $this->currency;
+    }
+
+    private function assertSameCurrency(self $other): void
+    {
+        if ($this->currency !== $other->currency) {
+            throw new InvalidArgumentException('Cannot combine different currencies.');
+        }
+    }
+}
+```
+
+```php title="app/Casts/MoneyCast.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Casts;
+
+use App\Domain\Finance\Money;
+use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
+use InvalidArgumentException;
+
+/** @implements CastsAttributes<Money, Money> */
+final class MoneyCast implements CastsAttributes
+{
+    public function get($model, string $key, $value, array $attributes): ?Money
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        return Money::ofMinor((int) $value, $attributes['currency'] ?? 'USD');
+    }
+
+    public function set($model, string $key, $value, array $attributes): ?int
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        if (! $value instanceof Money) {
+            throw new InvalidArgumentException('Expected a Money instance.');
+        }
+
+        return $value->minor;
+    }
+}
+```
+
+```php
+protected function casts(): array
+{
+    return [
+        'price_minor' => MoneyCast::class,
+    ];
+}
+```
+
+The model now stores an integer but exposes a `Money`. Arithmetic and invariants live in one class instead of being re-derived at every call site.
+
+<Callout variant="warning" title="A cast is not a validator">
+  `Money::ofMinor()` rejects negative values, but that throw happens in application code. The database still needs `CHECK (price_minor >= 0)` so another writer cannot bypass it. Casts protect the boundary; constraints protect the data.
+</Callout>
+
+## Local scopes
+
+A local scope is a named, composable query fragment:
+
+```php
+use Illuminate\Database\Eloquent\Builder;
+
+public function scopeActive(Builder $query): Builder
+{
+    return $query->where('status', ProductStatus::Active);
+}
+
+public function scopeForTenant(Builder $query, int $tenantId): Builder
+{
+    return $query->where('tenant_id', $tenantId);
+}
+```
+
+```php
+Product::query()->active()->forTenant($tenantId)->get();
+```
+
+Rules that keep local scopes healthy:
+
+- **Name them for the business question**, not the SQL: `active()`, `publishedSince()`, `inStock()`.
+- **Return the builder** so they compose.
+- **Do not hide expensive work.** A scope named `withSales()` that triggers three subqueries belongs in a report class with a visible query.
+- **Type the parameters.** Scopes are API; loose parameters become bugs.
+- **Avoid scopes that mutate.** A scope should filter or shape, not write.
+
+In Laravel 11+, scopes can also be marked with the `#[Scope]` attribute as methods, which makes them easier to discover and static-analyze. Whichever syntax you use, keep the scope small and composable.
+
+## Global scopes
+
+A global scope applies to every query on the model, including relationships, unless explicitly removed. That is exactly what tenancy and soft deletes need:
+
+```php
+protected static function booted(): void
+{
+    static::addGlobalScope('tenant', function (Builder $query) {
+        if (app()->bound(TenantContext::class)) {
+            $query->where('tenant_id', app(TenantContext::class)->id());
+        }
+    });
+}
+```
+
+The `bound()` check matters: console commands, migrations and jobs may run without a tenant. A global scope that throws when no tenant is set makes every command fail. A scope that silently applies no filter in that case is a leak. Choose deliberately, and make the failure mode explicit.
+
+### The costs
+
+| Cost | Consequence |
+| --- | --- |
+| Applies to relationships | A join to the model silently filters history |
+| Invisible at the call site | Reviewers cannot see why rows are missing |
+| Requires opt-out | `withoutGlobalScope()` spreads through reports and jobs |
+| Interacts with aggregates | `withCount` counts only unscope-d rows |
+| Bypassed by `DB::table()` | The rule vanishes when you drop a level |
+| Ordering surprises | Multiple scopes compose in registration order |
+
+### Removing a global scope
+
+When a legitimate query needs all rows, remove the scope explicitly and locally:
+
+```php
+Product::withoutGlobalScope('active')->get();
+Product::withoutGlobalScopes()->get(); // all of them
+```
+
+Prefer the named removal. `withoutGlobalScopes()` also removes tenancy, which is rarely what a report wants.
+
+<Callout variant="danger" title="Global scopes do not apply to the query builder">
+  `DB::table('products')` sees every row. If tenancy is enforced only by a global scope, every raw query is a potential cross-tenant leak. Enforce tenancy in the database as well — row-level security or a mandatory repository — when the stakes justify it.
+</Callout>
+
+## Choosing between local and global
+
+<FlowDiagram
+  title="A decision procedure"
+  steps={[
+    { title: "Is it a security or lifecycle boundary?", detail: "Tenancy, soft deletes: global scope." },
+    { title: "Does every query need it?", detail: "If a report legitimately needs excluded rows, it is not global." },
+    { title: "Can it be expressed as a constraint?", detail: "Unique or check constraints beat both." },
+    { title: "Is it a business default?", detail: "Local scope, applied where the question is asked." },
+    { title: "Is it expensive?", detail: "A report class with visible SQL, not a scope." },
+  ]}
+  caption="Global scopes are for invariants. Local scopes are for questions. Expensive shaping belongs in a query object."
+/>
+
+## Testing casts and scopes
+
+```php title="tests/Feature/ProductCastsTest.php"
+<?php
+
+use App\Domain\Finance\Money;
+use App\Models\Product;
+
+it('round-trips money through the cast', function () {
+    $product = Product::factory()->create([
+        'price_minor' => Money::ofMinor(1999, 'USD'),
+    ]);
+
+    expect($product->fresh()->price_minor->minor)->toBe(1999)
+        ->and($product->fresh()->price_minor->currency)->toBe('USD');
+});
+
+it('excludes archived products from the active scope only', function () {
+    Product::factory()->create(['status' => 'active']);
+    Product::factory()->create(['status' => 'archived']);
+
+    expect(Product::query()->active()->count())->toBe(1)
+        ->and(Product::query()->count())->toBe(2);
+});
+```
+
+The second test is a guard against promotion. If someone turns `active()` into a global scope, `Product::query()->count()` returns 1 and the test fails, which is precisely the conversation you want to have before the reconciliation job notices.
+
+<Hint title="Test the negative case">
+  Casts and scopes are easy to test on the happy path. Add a test for the value that should be rejected, the row that should be excluded, and the query that should see everything. Those are the behaviors that regress.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Accessors and mutators",
+      strengths: "One representation rule; normalized writes",
+      costs: "Run on serialization; can hide validation mistakes",
+      useWhen: "Derived display values and input normalization",
+    },
+    {
+      approach: "Built-in casts",
+      strengths: "Type safety with no extra code",
+      costs: "Convert only; do not enforce domain rules",
+      useWhen: "Integers, booleans, dates, enums, JSON",
+    },
+    {
+      approach: "Custom casts",
+      strengths: "Value objects at the boundary; one mapping",
+      costs: "A class and a test per concept",
+      useWhen: "Money, identifiers, multi-column values",
+    },
+    {
+      approach: "Local scopes",
+      strengths: "Composable, explicit, discoverable",
+      costs: "Caller must remember to apply them",
+      useWhen: "Business filters asked for by name",
+    },
+    {
+      approach: "Global scopes",
+      strengths: "Cannot be forgotten; protects every query",
+      costs: "Invisible, affects reports and joins, needs opt-out",
+      useWhen: "Tenancy and soft deletes only",
+    },
+  ]}
+  caption="Encode behavior where the caller can see it. Reserve invisible behavior for boundaries that must never be crossed."
+/>
+
+## Common mistakes
+
+- **Promoting a business filter to a global scope.** Reports and jobs silently lose rows.
+- **Appending querying accessors.** Every serialized list becomes an N+1.
+- **Using an accessor to sanitize invalid input.** Reject it instead.
+- **Putting validation only in a cast.** Another writer bypasses it.
+- **Naming a scope after SQL.** `whereStatusActive` does not explain the business question.
+- **Scopes that perform writes.** They break composition and surprise callers.
+- **Using `withoutGlobalScopes()` to fix one report.** It also removes tenancy.
+- **Forgetting that `DB::table()` bypasses every scope.** Raw queries need explicit filters.
+- **Testing only that the scope returns rows.** Test what it excludes.
+
+## Summary
+
+Casts, accessors and scopes move recurring behavior to one place. Accessors control representation and can hide queries on serialization; casts map stored values to typed PHP values but do not validate; local scopes compose filters and should read like business questions.
+
+Global scopes are the powerful, dangerous variant. They are correct for tenancy and soft deletes because those are boundaries no query should cross, and they are wrong for "usually active" because legitimate queries need the excluded rows. When you add one, document the opt-out, test the negative case, and remember that the query builder ignores it entirely. The next lesson confronts the performance bug these conveniences most often hide: N+1.
+
+<KnowledgeCheck
+  question="When is a global scope the right choice?"
+  options={[
+    "When most queries filter on the same status.",
+    "When every query must respect a security or lifecycle boundary, such as tenancy or soft deletes.",
+    "When the filter improves query performance.",
+    "When the scope is only used by one controller.",
+  ]}
+  answer={1}
+  explanation="Global scopes are for invariants that must apply everywhere. 'Most queries' is not 'every query', and legitimate reports need the excluded rows."
+/>
+
+<KnowledgeCheck
+  question="What happens when an appended accessor runs a database query?"
+  options={[
+    "Laravel caches it per request, so there is no cost.",
+    "Every model serialized in a list triggers that query, creating an N+1.",
+    "The accessor is skipped during serialization.",
+    "The query runs once for the whole collection.",
+  ]}
+  answer={1}
+  explanation="Appended accessors execute during `toArray()`/JSON serialization for each model. A query inside one multiplies with the collection size."
+/>
+
+<KnowledgeCheck
+  question="Why is a cast not sufficient to enforce `price_minor >= 0`?"
+  options={[
+    "Casts run only on read, never on write.",
+    "Another writer, such as an import or raw query, can bypass the cast entirely.",
+    "Casts cannot throw exceptions.",
+    "The database overwrites cast values on save.",
+  ]}
+  answer={1}
+  explanation="The cast protects the Eloquent write path. A `CHECK` constraint protects the table regardless of which code path writes to it."
+/>
+
+<KnowledgeCheck
+  question="You need one report to include soft-deleted rows. What is the safest change?"
+  options={[
+    "Remove the `SoftDeletes` trait from the model.",
+    "Call `withoutGlobalScopes()` on the report query.",
+    "Call `withoutGlobalScope('soft_delete')` or `withTrashed()` on that query only.",
+    "Use `DB::table()` and rewrite the report.",
+  ]}
+  answer={2}
+  explanation="Remove only the scope you need, in the query that needs it. Removing all scopes also drops tenancy, and changing the model affects every caller."
+/>
+
+## Challenge
+
+<Challenge
+  title="Audit the scopes on a real model"
+  deliverables={[
+    "A table of every scope on the model: local or global, what it filters, who relies on it.",
+    "A proposed promotion or demotion for each, with the failure mode it prevents or creates.",
+    "Tests for the excluded rows, not just the included ones.",
+  ]}
+>
+  Choose a model with at least two global scopes. For each, find every query that would behave differently if the scope were removed, and every query that currently needs an opt-out. Decide whether it is truly an invariant or a business default. If it is a default, demote it to a local scope and update the call sites.
+</Challenge>
+
+<Exercise title="Cast a value object" difficulty="applied">
+  Implement a `Sku` value object with a format rule and a `SkuCast`. Store it in a single text column. Add tests for a valid SKU, an invalid SKU and a round-trip through the database. Note which rule belongs in the cast and which belongs in a `CHECK` constraint.
+</Exercise>
+
+<Exercise title="Demote a scope" difficulty="stretch">
+  Take a global scope that filters a business status and demote it to a local scope. Update every caller, add the filter explicitly where it is required, and write a regression test that proves a report can now see the previously excluded rows.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Accessors control representation; mutators normalize writes; neither validates.",
+    "Casts map stored values to typed PHP values and can wrap value objects.",
+    "Custom casts are for concepts such as money that deserve a type.",
+    "Local scopes are composable business filters and stay visible at the call site.",
+    "Global scopes are for invariants such as tenancy and soft deletes.",
+    "A global scope changes reports, relationships and aggregates silently.",
+    "The query builder bypasses every global scope; re-add filters explicitly.",
+    "Test what a scope excludes, because that is where regressions hide.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Eloquent mutators and casts](https://laravel.com/docs/eloquent-mutators)
+- Laravel docs: [Local scopes](https://laravel.com/docs/eloquent#local-scopes) and [global scopes](https://laravel.com/docs/eloquent#global-scopes)
+- Laravel docs: [Serialization](https://laravel.com/docs/eloquent-serialization) — appends and hidden attributes
+- Laravel source: [`Illuminate\Database\Eloquent\Builder`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Database/Eloquent/Builder.php)
+- Book: *Implementing Domain-Driven Design* by Vaughn Vernon — value objects
+- Article: "Global scopes considered harmful" — search for writing on Laravel scope design

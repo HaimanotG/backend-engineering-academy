@@ -1,0 +1,482 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Password handling is the part of authentication most likely to be done from memory, and memory is unreliable. Teams remember "use bcrypt," then pick a cost factor from a 2014 tutorial, add a "password strength" regex, and log the login payload for debugging. Each choice is individually defensible and collectively a breach.
+
+This lesson is about the primitives: what a password hash is, which algorithm and parameters to use, how to verify without leaking, and how to migrate a legacy hash without forcing every user to reset. It is deliberately unglamorous. The goal is to be boring in the right places.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain why passwords are hashed, never encrypted or encoded.
+- Choose Argon2id or bcrypt with sensible parameters.
+- Rehash on login when parameters change.
+- Design a password policy that resists guessing without punishing users.
+- Avoid enumeration, timing and logging leaks.
+- Add throttling and breached-password checks.
+- Test credential handling without testing the hash algorithm.
+
+## The real-world problem: the MD5 migration that stayed
+
+RetailOS migrated from a legacy PHP application. To avoid forcing a password reset for 200,000 users, the team kept the old hashes and added a fallback:
+
+```php
+if (strlen($user->password) === 32 && md5($password) === $user->password) {
+    Auth::login($user);
+    $user->update(['password' => Hash::make($password)]); // opportunistic upgrade
+}
+```
+
+It worked. Users upgraded silently as they logged in, and after a year about 60% had. The other 40% were dormant accounts — and when a database backup leaked, those MD5 hashes were cracked in hours. The migration had converted a temporary compatibility shim into a permanent weakness for exactly the accounts nobody was watching.
+
+A second problem lived in the login endpoint. It returned `"No account with that email"` for unknown users and `"Incorrect password"` for known ones. That is a free account-enumeration oracle, and combined with no rate limit it made credential stuffing efficient. The team had built a password checker that also told attackers which passwords were worth trying.
+
+<Callout variant="insight" title="Legacy hashes are a deadline, not a state">
+  A compatibility fallback is acceptable only with an expiry: a date, a coverage target and a forced reset for the remainder. Without that, the weakest hash in the database sets the security of the whole table.
+</Callout>
+
+## Hash, do not encrypt
+
+| Operation | Reversible | Correct for passwords |
+| --- | --- | --- |
+| Encoding (base64) | Yes, trivially | No |
+| Encryption (AES) | Yes, with the key | No |
+| Hashing (bcrypt, Argon2) | No, by design | Yes |
+
+A password hash is deliberately slow and one-way. You never need the original password; you only need to verify a candidate. If an attacker steals the database, they must guess and hash each candidate, which is where cost parameters do their work.
+
+```php
+$hash = Hash::make('correct horse battery staple');
+// $2y$12$... or $argon2id$v=19$...
+
+Hash::check('correct horse battery staple', $hash); // true
+Hash::check('wrong', $hash);                        // false
+```
+
+Laravel's `Hash` facade selects the driver from `config/hashing.php`. Do not call `password_hash()` directly in application code; the facade gives you rehashing, algorithm migration and consistent configuration.
+
+<Callout variant="danger" title="Encrypting passwords is a common and serious mistake">
+  Reversible storage means anyone with the key — an admin, a backup, a misconfigured log — can read every password. Users reuse passwords, so the blast radius extends beyond your application.
+</Callout>
+
+## Choosing the algorithm
+
+| Algorithm | Strengths | Costs | Use when |
+| --- | --- | --- | --- |
+| Argon2id | Memory-hard; strong against GPU cracking | Memory per hash; availability varies | Default on modern PHP |
+| bcrypt | Widely supported; well understood | 72-byte input limit; GPU-friendly relative to Argon2 | Compatibility or low-memory hosts |
+| scrypt | Memory-hard | Less common in PHP deployments | Specific platform requirements |
+| PBKDF2 | FIPS contexts | Weaker against GPUs at practical iteration counts | Compliance constraints |
+
+Argon2id is the modern default. It combines data-independent and data-dependent memory access, which resists both side-channel and GPU attacks. Laravel supports it when the PHP build includes it:
+
+```php title="config/hashing.php (excerpt)"
+return [
+    'driver' => env('HASH_DRIVER', 'argon2id'),
+
+    'bcrypt' => [
+        'rounds' => (int) env('BCRYPT_ROUNDS', 12),
+        'verify' => true,
+    ],
+
+    'argon' => [
+        'memory' => (int) env('ARGON_MEMORY', 65536), // KiB = 64 MiB
+        'threads' => (int) env('ARGON_THREADS', 1),
+        'time' => (int) env('ARGON_TIME', 4),
+    ],
+];
+```
+
+Parameters are a balance between attacker cost and your own capacity. Measure: a login should take roughly 100–300 ms on production hardware. If it takes 20 ms, the cost is too low; if it takes two seconds, a login flood becomes a denial of service.
+
+<Callout variant="warning" title="Cost parameters are hardware-dependent">
+  A cost that is slow on a laptop may be fast on a server with a better CPU, and a memory setting that fits in a container may not fit in a smaller one. Benchmark on the hardware that serves traffic, and leave headroom for concurrent logins.
+</Callout>
+
+## Rehashing on login
+
+When parameters change, old hashes remain valid but weak. Rehash opportunistically after a successful check:
+
+```php title="app/Actions/AuthenticateUser.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Actions;
+
+use App\Models\User;
+use Illuminate\Support\Facades\Hash;
+
+final class AuthenticateUser
+{
+    public function __invoke(string $email, string $password): ?User
+    {
+        $user = User::query()->where('email', $email)->first();
+
+        if (! $user || ! Hash::check($password, $user->password)) {
+            return null;
+        }
+
+        if (Hash::needsRehash($user->password)) {
+            $user->forceFill(['password' => Hash::make($password)])->save();
+        }
+
+        return $user;
+    }
+}
+```
+
+`needsRehash()` compares the stored hash's algorithm and parameters with the current configuration. It does not compare the password, so it is safe to call after a successful check.
+
+For a legacy algorithm, the upgrade path needs a deadline:
+
+1. Add the fallback and rehash on successful login.
+2. Measure coverage weekly.
+3. At the deadline, force a reset for accounts that have not logged in.
+4. Remove the fallback code in the same release.
+
+<Callout variant="note" title="Never rehash on a failed check">
+  Rehashing requires the plaintext password. Doing it before verifying means you might store a hash of the wrong password, locking the user out. Verify first, rehash second.
+</Callout>
+
+## Password policy that helps
+
+Composition rules ("one uppercase, one symbol, no dictionary word") produce predictable passwords and frustrate users. Better controls:
+
+- **Minimum length.** Twelve characters is a reasonable floor; length beats composition.
+- **Breached-password check.** Reject passwords found in known breach corpora, using a k-anonymity API so the password never leaves your server.
+- **No maximum length below 64.** Truncating long passphrases reduces entropy and breaks password managers.
+- **Allow paste and managers.** Blocking paste pushes users toward weak, memorable passwords.
+- **No periodic forced rotation.** It produces incremental variants; rotate on compromise instead.
+
+Laravel's password rule builder covers most of this:
+
+```php
+use Illuminate\Validation\Rules\Password;
+
+$request->validate([
+    'password' => [
+        'required',
+        'confirmed',
+        Password::min(12)
+            ->letters()
+            ->mixedCase()
+            ->numbers()
+            ->uncompromised(),
+    ],
+]);
+```
+
+`uncompromised()` uses the Have I Been Pwned range API. It sends a prefix of the SHA-1 hash, never the password itself. It requires outbound HTTP, so make sure the request has a short timeout and a sensible failure mode: fail open with a warning or fail closed with a retry, but decide deliberately.
+
+<Hint title="Do not cap password length at 20">
+  A 20-character cap silently truncates passphrases and password-manager output. If you must cap, use 64 or more, and hash the full value. bcrypt's 72-byte limit is a reason to prefer Argon2id, not to truncate silently.
+</Hint>
+
+## Enumeration, timing and logging
+
+Three leaks to close:
+
+**Response differences.** Unknown account and wrong password must produce the same response and status:
+
+```php
+throw ValidationException::withMessages([
+    'email' => 'These credentials do not match our records.',
+]);
+```
+
+**Timing differences.** If an unknown account skips hashing entirely, it responds faster. An attacker can measure that. Verify against a dummy hash when the user is missing:
+
+```php
+$user = User::query()->where('email', $email)->first();
+
+$hash = $user?->password ?? '$2y$12$abcdefghijklmnopqrstuv';
+
+if (! Hash::check($password, $hash) || $user === null) {
+    return null;
+}
+```
+
+This is not perfect constant-time behaviour, but it removes the obvious signal.
+
+**Logging.** Never log passwords, tokens or full request bodies for auth routes. Laravel's `$dontFlash` list excludes sensitive fields from session flashing; extend it for any new credential field.
+
+```php title="app/Http/Middleware/TrimStrings.php (excerpt)"
+protected $except = [
+    'password',
+    'password_confirmation',
+    'current_password',
+    'token',
+];
+```
+
+Also configure your error tracker to scrub `Authorization`, `Cookie` and form bodies for `/login`, `/register` and `/reset-password`.
+
+## Throttling and lockout
+
+Rate limiting is the primary defence against credential stuffing. Without a new credential per attempt, an attacker can try millions of passwords across accounts.
+
+```php title="app/Providers/AppServiceProvider.php (excerpt)"
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Support\Facades\RateLimiter;
+
+public function boot(): void
+{
+    RateLimiter::for('login', function (Request $request) {
+        $key = Str::lower($request->input('email')) . '|' . $request->ip();
+
+        return [
+            Limit::perMinute(5)->by($key),
+            Limit::perMinute(20)->by($request->ip()),
+        ];
+    });
+}
+```
+
+Apply it to the login route and return `429` with `Retry-After`. Prefer progressive delays and IP plus account keys over hard lockout, which lets an attacker deny access to a known account by guessing wrong repeatedly.
+
+<Callout variant="warning" title="Lockout is a denial-of-service tool">
+  A permanent account lock after five failures lets anyone lock any user they can name. Use throttling with a short window, notify the account owner of repeated failures, and reserve hard lockout for high-value accounts with a recovery path.
+</Callout>
+
+## Session and token invalidation
+
+A password change must invalidate every credential minted with the old password:
+
+```php
+$user->forceFill(['password' => Hash::make($newPassword)])->save();
+
+$user->tokens()->delete();
+$request->session()->regenerate();
+```
+
+For other active sessions, Laravel's `AuthenticateSession` middleware invalidates sessions whose password hash no longer matches. Enable it on authenticated routes if the application has multiple devices.
+
+```php
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->web(append: [
+        \Illuminate\Session\Middleware\AuthenticateSession::class,
+    ]);
+})
+```
+
+## Testing credential handling
+
+```php title="tests/Feature/Auth/PasswordTest.php"
+<?php
+
+use App\Models\User;
+use Illuminate\Support\Facades\Hash;
+
+it('rehashes the password when parameters change', function () {
+    $user = User::factory()->create([
+        'password' => Hash::make('secret', ['rounds' => 4]),
+    ]);
+
+    $this->post('/login', ['email' => $user->email, 'password' => 'secret'])
+        ->assertRedirect('/dashboard');
+
+    expect(Hash::needsRehash($user->fresh()->password))->toBeFalse();
+});
+
+it('returns the same error for unknown and known accounts', function () {
+    $user = User::factory()->create(['password' => Hash::make('secret')]);
+
+    $unknown = $this->post('/login', ['email' => 'nobody@example.com', 'password' => 'x']);
+    $wrong = $this->post('/login', ['email' => $user->email, 'password' => 'x']);
+
+    expect($unknown->json('errors.email'))->toBe($wrong->json('errors.email'));
+});
+
+it('throttles repeated login attempts', function () {
+    foreach (range(1, 6) as $attempt) {
+        $response = $this->post('/login', ['email' => 'a@b.test', 'password' => 'wrong']);
+    }
+
+    $response->assertStatus(429);
+});
+```
+
+These tests pin behaviour, not implementation. They keep passing if you switch from bcrypt to Argon2id, which is exactly what you want.
+
+<Steps>
+  <Step title="Inventory the hash types">
+    Query for hashes that do not match the current prefix. Count them and identify the legacy algorithm.
+  </Step>
+  <Step title="Set the current parameters">
+    Choose Argon2id or bcrypt, benchmark on production hardware, and record the target login time.
+  </Step>
+  <Step title="Rehash on successful login">
+    Verify first, then `needsRehash()` and `Hash::make()` with the plaintext.
+  </Step>
+  <Step title="Set a deadline for legacy accounts">
+    Force a reset for accounts that have not upgraded by the date, then delete the fallback.
+  </Step>
+  <Step title="Close enumeration and timing">
+    One error message, a dummy hash for unknown accounts, and no credential logging.
+  </Step>
+  <Step title="Throttle and monitor">
+    Per-account and per-IP limits, alerts on spikes, and a notification for repeated failures.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Argon2id",
+      strengths: "Memory-hard; strong GPU resistance",
+      costs: "Memory per hash; PHP build support",
+      useWhen: "Default for new applications",
+    },
+    {
+      approach: "bcrypt",
+      strengths: "Mature, widely supported, predictable",
+      costs: "72-byte limit; weaker against GPUs than Argon2",
+      useWhen: "Compatibility or constrained hosts",
+    },
+    {
+      approach: "Opportunistic rehash",
+      strengths: "No forced reset; gradual upgrade",
+      costs: "Dormant accounts stay weak until a deadline",
+      useWhen: "With an explicit migration deadline",
+    },
+    {
+      approach: "Composition rules",
+      strengths: "Familiar to users and auditors",
+      costs: "Predictable passwords; frustration",
+      useWhen: "Only alongside length and breach checks",
+    },
+    {
+      approach: "Hard lockout",
+      strengths: "Stops repeated guessing on one account",
+      costs: "Denial of service against known accounts",
+      useWhen: "High-value accounts with recovery",
+    },
+  ]}
+  caption="Hash with a current algorithm, rehash on login, and put the effort into throttling and breach checks rather than composition rules."
+/>
+
+## Common mistakes
+
+- **MD5, SHA-1 or unsalted hashes.** Crackable in hours or minutes.
+- **Encrypting passwords.** Reversible storage with a key that can leak.
+- **A legacy fallback with no deadline.** The weakest hash sets the table's security.
+- **Rehashing before verification.** Store a hash of the wrong password.
+- **Different errors for unknown and known accounts.** Enumeration oracle.
+- **Skipping hashing for missing users.** Timing oracle.
+- **Logging request bodies or headers on auth routes.** Credentials in logs and trackers.
+- **No throttling.** Credential stuffing succeeds at scale.
+- **Permanent lockout.** Anyone can deny access to a known account.
+- **Truncating long passwords.** Reduces entropy and breaks managers.
+
+## Summary
+
+Passwords are hashed with a deliberately slow, memory-hard algorithm and verified with a constant-time comparison. Use Argon2id or bcrypt with parameters benchmarked on production hardware, rehash on successful login, and give legacy hashes a deadline rather than a permanent fallback.
+
+Close the side channels: one error message, a dummy hash for unknown accounts, no credential logging. Add per-account and per-IP throttling with progressive delays, check new passwords against breach corpora, and invalidate sessions and tokens when a password changes. The next lesson applies the same care to the flows around the password: verification, reset and invitations.
+
+<KnowledgeCheck
+  question="Why must passwords be hashed rather than encrypted?"
+  options={[
+    "Hashing is faster than encryption.",
+    "Hashing is one-way, so a stolen database does not reveal the original passwords.",
+    "Encryption cannot handle long strings.",
+    "Hashing uses less storage than encryption.",
+  ]}
+  answer={1}
+  explanation="Encryption is reversible with the key; a leaked key or backup exposes every password. Hashes are one-way, so attackers must guess and hash each candidate."
+/>
+
+<KnowledgeCheck
+  question="When should `Hash::needsRehash()` be checked?"
+  options={[
+    "Before verifying the password, to choose the algorithm.",
+    "After a successful `Hash::check()`, using the plaintext to rehash.",
+    "On every request, regardless of authentication.",
+    "Only during registration.",
+  ]}
+  answer={1}
+  explanation="Rehashing needs the plaintext and must only happen after the password is proven correct, or you risk storing a hash of the wrong value."
+/>
+
+<KnowledgeCheck
+  question="Why is a permanent lockout after five failures risky?"
+  options={[
+    "It makes the hash too expensive.",
+    "An attacker can lock any account they can name, denying access to the real user.",
+    "It disables Argon2id.",
+    "It bypasses CSRF protection.",
+  ]}
+  answer={1}
+  explanation="Hard lockout is a denial-of-service primitive when the identifier is public. Use throttling with a short window and notify the owner."
+/>
+
+<KnowledgeCheck
+  question="Which pair best reduces credential stuffing without punishing users?"
+  options={[
+    "Composition rules and a 90-day rotation.",
+    "Per-account and per-IP rate limits plus a breached-password check.",
+    "A 20-character maximum and no paste.",
+    "MD5 with a salt and a CAPTCHA.",
+  ]}
+  answer={1}
+  explanation="Throttling limits attempts, and breach checks reject passwords already known to attackers. Composition rules and rotation add friction without equivalent benefit."
+/>
+
+## Challenge
+
+<Challenge
+  title="Migrate a legacy password store"
+  deliverables={[
+    "An inventory of hash types and counts.",
+    "A rehash-on-login implementation with a deadline and forced reset for the remainder.",
+    "Enumeration and timing tests.",
+    "A throttling policy with alerting.",
+  ]}
+>
+  A legacy application stores unsalted MD5 hashes. Design the migration to Argon2id without locking out active users. Include the fallback code, the coverage measurement, the deadline for dormant accounts, the forced-reset flow, and the removal of the fallback. Prove with tests that unknown and known accounts are indistinguishable and that repeated failures are throttled.
+</Challenge>
+
+<Exercise title="Benchmark the cost" difficulty="warm-up">
+  Hash the same password 20 times with the current configuration and measure the average duration on your machine. Compare it with the production hardware if you can. State whether the cost is too low, appropriate or a denial-of-service risk.
+</Exercise>
+
+<Exercise title="Close the timing gap" difficulty="applied">
+  Write a login action that verifies against a dummy hash when the user does not exist. Measure the response time for known and unknown accounts over 100 requests. Explain why the remaining difference is acceptable and what else could leak account existence.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Passwords are hashed, never encrypted or encoded.",
+    "Argon2id is the modern default; bcrypt is acceptable with current cost.",
+    "Benchmark cost parameters on production hardware, not a laptop.",
+    "Rehash after a successful check when parameters change.",
+    "Give legacy hashes a deadline, not a permanent fallback.",
+    "Use one error message and a dummy hash to prevent enumeration and timing leaks.",
+    "Throttle per account and per IP; avoid permanent lockout.",
+    "Invalidate sessions and tokens when a password changes.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Hashing](https://laravel.com/docs/hashing) — drivers, rehashing, verification
+- Laravel docs: [Validation — password rules](https://laravel.com/docs/validation#rule-password)
+- OWASP: [Password storage cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+- OWASP: [Authentication cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)
+- NIST SP 800-63B: [Digital identity guidelines](https://pages.nist.gov/800-63-4/)
+- RFC 9106: [Argon2](https://www.rfc-editor.org/rfc/rfc9106)

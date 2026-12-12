@@ -1,0 +1,540 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Account recovery is authentication for people who cannot authenticate. That makes it the softest target in the system: if the reset flow is weaker than the login, attackers use the reset flow. If it is stricter, users get locked out and support becomes the bypass.
+
+This lesson covers verification, password reset and invitations as one family of problems: a signed, time-limited, single-use proof that something is true. The patterns are similar; the failure modes are specific.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Implement email verification with signed, expiring links.
+- Build a reset flow that is single-use and abuse-resistant.
+- Avoid account enumeration in recovery endpoints.
+- Prevent host-header poisoning of absolute links.
+- Design organization invitations with roles and expiry.
+- Test the expiry, reuse and cross-account cases.
+
+## The real-world problem: the reset link that pointed at the attacker
+
+RetailOS builds password-reset URLs from the incoming request host:
+
+```php
+$url = url("/reset-password/{$token}");
+```
+
+An attacker sends a reset request for a victim's email with a forged `Host: evil.example` header. The application emails the victim a link to `evil.example`. The victim clicks it, the attacker's server receives the token, and the attacker uses it against the real application. Account takeover, no malware required.
+
+A second issue lurks in the same flow: the reset token is not invalidated after use, so a leaked email — forwarded, archived, backed up — remains a working credential for its full lifetime. A third: the endpoint responds `"Email not found"` for unknown addresses, turning recovery into an enumeration oracle.
+
+The fixes are small and permanent:
+
+- Build absolute URLs from a configured base, not the request host.
+- Hash reset tokens at rest, expire them quickly, and delete on use.
+- Return the same response whether or not the account exists.
+- Invalidate all sessions and tokens when the password changes.
+
+<Callout variant="insight" title="Recovery is an authentication mechanism">
+  A reset token is a temporary password delivered by email. Treat it with the same care: single use, short expiry, hashed storage, no logging, and full credential invalidation after use.
+</Callout>
+
+## The shared shape
+
+<FlowDiagram
+  title="A safe recovery flow"
+  steps={[
+    { title: "Request", detail: "Accept an identifier; always respond the same way." },
+    { title: "Issue", detail: "Generate a high-entropy token; store a hash with an expiry." },
+    { title: "Deliver", detail: "Email an absolute link built from the configured base URL." },
+    { title: "Verify", detail: "Look up the hash, check expiry, and confirm the account." },
+    { title: "Consume", detail: "Delete the token in the same transaction as the change." },
+    { title: "Invalidate", detail: "Revoke sessions and tokens; notify the account owner." },
+  ]}
+  caption="Every step is a place to leak the token or the account's existence. The response contract is identical for known and unknown accounts."
+/>
+
+## Email verification
+
+Verification proves the user controls the address. Laravel's `MustVerifyEmail` contract and `verified` middleware provide the shape; the link should be signed and expiring.
+
+```php title="app/Models/User.php (excerpt)"
+use Illuminate\Contracts\Auth\MustVerifyEmail;
+
+final class User extends Authenticatable implements MustVerifyEmail
+{
+    // ...
+}
+```
+
+```php
+Route::middleware(['auth', 'verified'])->group(function () {
+    Route::get('/dashboard', DashboardController::class);
+});
+```
+
+A signed URL is appropriate when the link only needs to prove integrity and recency:
+
+```php title="app/Notifications/VerifyEmail.php (excerpt)"
+public function toMail(object $notifiable): MailMessage
+{
+    $url = URL::temporarySignedRoute(
+        'verification.verify',
+        now()->addHours(24),
+        ['id' => $notifiable->getKey(), 'hash' => sha1($notifiable->email)],
+    );
+
+    return (new MailMessage)
+        ->subject('Verify your email address')
+        ->line('Confirm your address to finish setting up your account.')
+        ->action('Verify email', $url)
+        ->line('This link expires in 24 hours.');
+}
+```
+
+The route validates the signature and the hash:
+
+```php
+Route::get('/email/verify/{id}/{hash}', function (Request $request, string $id, string $hash) {
+    $user = User::findOrFail($id);
+
+    abort_unless(hash_equals(sha1($user->email), $hash), 403);
+
+    if (! $user->hasVerifiedEmail()) {
+        $user->markEmailAsVerified();
+    }
+
+    return redirect('/dashboard');
+})->middleware(['auth', 'signed'])->name('verification.verify');
+```
+
+The `hash` binds the link to the current address. If the user changes their email, old links stop working, which is the behaviour you want.
+
+<Callout variant="warning" title="Signatures prove integrity, not authorization">
+  A signed link can still be forwarded. For verification that is usually acceptable; for a reset or invitation, combine the token with a server-side record, an expiry and single-use consumption.
+</Callout>
+
+## Password reset
+
+Laravel's password broker handles token generation, hashing, expiry and throttling. The default implementation stores a hash in `password_reset_tokens` and deletes it on use.
+
+```php title="app/Http/Controllers/Auth/ForgotPasswordController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Auth;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Password;
+
+final class ForgotPasswordController
+{
+    public function store(Request $request): RedirectResponse
+    {
+        $request->validate(['email' => ['required', 'email']]);
+
+        // Always the same response, whether or not the account exists.
+        Password::sendResetLink($request->only('email'));
+
+        return back()->with(
+            'status',
+            'If an account exists for that address, a reset link has been sent.',
+        );
+    }
+}
+```
+
+```php title="app/Http/Controllers/Auth/ResetPasswordController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Auth;
+
+use Illuminate\Auth\Events\PasswordReset;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Password;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rules\Password as PasswordRule;
+
+final class ResetPasswordController
+{
+    public function store(Request $request): RedirectResponse
+    {
+        $request->validate([
+            'token' => ['required'],
+            'email' => ['required', 'email'],
+            'password' => ['required', 'confirmed', PasswordRule::defaults()],
+        ]);
+
+        $status = Password::reset(
+            $request->only('email', 'password', 'password_confirmation', 'token'),
+            function ($user, string $password) {
+                $user->forceFill([
+                    'password' => Hash::make($password),
+                    'remember_token' => Str::random(60),
+                ])->save();
+
+                $user->tokens()->delete();
+
+                event(new PasswordReset($user));
+            },
+        );
+
+        return $status === Password::PASSWORD_RESET
+            ? redirect('/login')->with('status', 'Password reset.')
+            : back()->withErrors(['email' => __($status)]);
+    }
+}
+```
+
+The important details are in the broker configuration:
+
+```php title="config/auth.php (excerpt)"
+'passwords' => [
+    'users' => [
+        'provider' => 'users',
+        'table' => 'password_reset_tokens',
+        'expire' => 60,   // minutes
+        'throttle' => 60, // seconds between requests
+    ],
+],
+```
+
+- **Expiry is short.** Sixty minutes is typical. A reset link is not a permanent credential.
+- **Tokens are hashed at rest.** A database read does not yield a usable token.
+- **Consumption is atomic.** The broker deletes the token as part of the reset. A second use fails.
+- **Throttle is per account.** It prevents a reset-email flood without revealing whether the account exists.
+
+<Callout variant="danger" title="Do not build your own reset token">
+  A random string in a column with a timestamp looks easy. Getting hashing, expiry, single use, throttling, constant-time comparison and invalidation right is not. Use the broker or a reviewed library, and customize only the parts you understand.
+</Callout>
+
+## Absolute URLs and host headers
+
+Any email link is an absolute URL. If it is built from the request, the request controls where the victim is sent.
+
+```php
+// Vulnerable: trusts the incoming Host header.
+$url = url('/reset-password/' . $token);
+
+// Safer: use the configured application URL.
+$url = rtrim(config('app.url'), '/') . '/reset-password/' . $token;
+```
+
+Laravel's `url()` uses the request root, which is why a forged `Host` is dangerous. Either force the root URL in a trusted proxy configuration:
+
+```php
+URL::forceRootUrl(config('app.url'));
+```
+
+or ensure the web server and framework only accept an allow-listed host. Laravel 11+ provides trusted host validation in `bootstrap/app.php`:
+
+```php
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->trustHosts(at: ['retailos.example', '*.retailos.example']);
+})
+```
+
+Also configure `TrustProxies` correctly. If the application is behind a load balancer, the forwarded host can be attacker-controlled unless proxies are trusted explicitly.
+
+<Callout variant="warning" title="Password reset emails are a phishing template">
+  Users are trained to click reset links. A link that points at an attacker's domain, or a lookalike template, is highly effective. Use a dedicated sending domain, consistent branding, and never include the token in a subject line or a tracking parameter.
+</Callout>
+
+## Organization invitations
+
+An invitation is a recovery-like token that grants membership. The same rules apply, plus role assignment and revocation.
+
+```sql
+CREATE TABLE invitations (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    organization_id bigint NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    email           text NOT NULL,
+    role            text NOT NULL DEFAULT 'member'
+                    CHECK (role IN ('admin', 'member', 'viewer')),
+    token_hash      text NOT NULL UNIQUE,
+    invited_by      bigint NOT NULL REFERENCES users (id),
+    expires_at      timestamptz NOT NULL,
+    accepted_at     timestamptz,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (organization_id, email)
+);
+```
+
+The accept flow:
+
+```php title="app/Http/Controllers/Invitations/AcceptInvitationController.php (excerpt)"
+public function store(Request $request, string $token): RedirectResponse
+{
+    $invitation = Invitation::query()
+        ->where('token_hash', hash('sha256', $token))
+        ->whereNull('accepted_at')
+        ->where('expires_at', '>', now())
+        ->firstOrFail();
+
+    $user = User::query()->firstOrCreate(
+        ['email' => $invitation->email],
+        ['password' => Hash::make(Str::random(40))],
+    );
+
+    DB::transaction(function () use ($invitation, $user) {
+        Membership::query()->firstOrCreate(
+            ['user_id' => $user->id, 'organization_id' => $invitation->organization_id],
+            ['role' => $invitation->role],
+        );
+
+        $invitation->forceFill(['accepted_at' => now()])->save();
+    });
+
+    Auth::login($user);
+    $request->session()->regenerate();
+
+    return redirect('/dashboard');
+}
+```
+
+Four rules for invitations:
+
+- **Bind to the email.** Accepting with a different address should require a verified change, not silently grant access.
+- **Expire.** Seven days is typical; a stale invitation is a dormant credential.
+- **Single use.** Mark accepted inside the transaction that creates the membership.
+- **Role is explicit.** Do not let the invitation payload choose an arbitrary role; validate against the inviter's permissions.
+
+<Hint title="Invitations and existing accounts">
+  If the invited email already belongs to a user, do not create a second account. Add the membership to the existing user and require them to authenticate. Silently logging them in from an email link bypasses the password and any MFA.
+</Hint>
+
+## Testing recovery
+
+```php title="tests/Feature/Auth/PasswordResetTest.php"
+<?php
+
+use App\Models\User;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Notification;
+use Illuminate\Auth\Notifications\ResetPassword;
+
+it('returns the same response for known and unknown accounts', function () {
+    Notification::fake();
+    User::factory()->create(['email' => 'known@example.com']);
+
+    $known = $this->post('/forgot-password', ['email' => 'known@example.com']);
+    $unknown = $this->post('/forgot-password', ['email' => 'unknown@example.com']);
+
+    expect($known->getSession('status'))->toBe($unknown->getSession('status'));
+});
+
+it('consumes the reset token once', function () {
+    Notification::fake();
+    $user = User::factory()->create(['email' => 'known@example.com']);
+
+    $this->post('/forgot-password', ['email' => $user->email]);
+
+    $token = null;
+    Notification::assertSentTo($user, ResetPassword::class, function ($notification) use (&$token) {
+        $token = $notification->token;
+
+        return true;
+    });
+
+    $payload = [
+        'token' => $token,
+        'email' => $user->email,
+        'password' => 'new-password-123',
+        'password_confirmation' => 'new-password-123',
+    ];
+
+    $this->post('/reset-password', $payload)->assertRedirect('/login');
+    $this->post('/reset-password', $payload)->assertSessionHasErrors('email');
+
+    expect(Hash::check('new-password-123', $user->fresh()->password))->toBeTrue();
+});
+```
+
+The reuse test is the one teams skip. It fails if the token is not consumed, which is exactly the bug that turns an old email into a permanent credential.
+
+<Steps>
+  <Step title="Use the framework broker">
+    Keep hashing, expiry and single use in one reviewed place.
+  </Step>
+  <Step title="Make responses identical">
+    Known and unknown accounts get the same message and status.
+  </Step>
+  <Step title="Build links from configuration">
+    Force the root URL and validate trusted hosts.
+  </Step>
+  <Step title="Expire and consume">
+    Short expiry, delete on use, mark invitations accepted in the transaction.
+  </Step>
+  <Step title="Invalidate credentials">
+    Revoke tokens, rotate the remember token and regenerate the session after reset.
+  </Step>
+  <Step title="Notify the owner">
+    Send a "your password changed" email so a takeover is visible.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Signed URL only",
+      strengths: "No storage; integrity and expiry built in",
+      costs: "Cannot be revoked individually; forwarded links work",
+      useWhen: "Email verification",
+    },
+    {
+      approach: "Hashed token in the database",
+      strengths: "Single use, revocable, auditable",
+      costs: "Storage and cleanup; must hash and compare safely",
+      useWhen: "Password reset and invitations",
+    },
+    {
+      approach: "Short expiry",
+      strengths: "Limits the window for a leaked email",
+      costs: "Users who wait must request again",
+      useWhen: "All recovery flows",
+    },
+    {
+      approach: "Long expiry",
+      strengths: "Fewer support requests",
+      costs: "Dormant credentials in inboxes and backups",
+      useWhen: "Rarely; document the risk",
+    },
+    {
+      approach: "Uniform response",
+      strengths: "No enumeration oracle",
+      costs: "Users cannot tell if they typo'd their email",
+      useWhen: "Every public recovery endpoint",
+    },
+  ]}
+  caption="Use the framework broker, short expiry, hashed storage and a uniform response. Notify the owner after every change."
+/>
+
+## Common mistakes
+
+- **Building reset links from the request host.** Host-header poisoning.
+- **Storing reset tokens in plaintext.** A database read yields working credentials.
+- **No single-use consumption.** Old emails stay valid.
+- **Long expiry.** The token outlives the incident that leaked it.
+- **Different responses for known and unknown accounts.** Enumeration.
+- **Not invalidating sessions and tokens after reset.** The attacker's session survives.
+- **Logging reset links or tokens.** They end up in trackers and support tools.
+- **Invitations bound to nothing.** Anyone with the link can join.
+- **Auto-login from an invitation for an existing account.** Bypasses password and MFA.
+- **No "password changed" notification.** Takeover is invisible to the owner.
+
+## Summary
+
+Verification, reset and invitations are the same primitive: a signed, expiring, single-use proof delivered out of band. Use the framework's broker for reset, signed URLs for verification, and a hashed token with an expiry and an accepted marker for invitations. Return a uniform response, build absolute links from configuration, and never trust the request host.
+
+Consume tokens in the same transaction as the change, invalidate every credential minted before it, and notify the account owner. The final lesson in this module zooms out: how authentication, identity and tenancy fit together in a multi-organization platform.
+
+<KnowledgeCheck
+  question="Why is building a reset URL with `url()` from the request dangerous?"
+  options={[
+    "`url()` does not include the scheme.",
+    "The incoming Host header can be forged, so the emailed link can point at an attacker's domain.",
+    "`url()` strips the token.",
+    "It always uses HTTPS.",
+  ]}
+  answer={1}
+  explanation="`url()` uses the request root. A forged `Host` produces a link to the attacker, who receives the token when the victim clicks it."
+/>
+
+<KnowledgeCheck
+  question="What makes a reset token single-use?"
+  options={[
+    "A short expiry time.",
+    "A signature on the URL.",
+    "Deleting or marking the stored token inside the transaction that changes the password.",
+    "Hashing the token before storage.",
+  ]}
+  answer={2}
+  explanation="Expiry and hashing do not prevent reuse while the token is valid. Consumption must happen atomically with the password change."
+/>
+
+<KnowledgeCheck
+  question="Why should recovery endpoints return the same response for unknown accounts?"
+  options={[
+    "To reduce database load.",
+    "To avoid revealing which email addresses have accounts.",
+    "To satisfy CSRF requirements.",
+    "To make the token shorter.",
+  ]}
+  answer={1}
+  explanation="Different responses let an attacker enumerate valid accounts, which is valuable for phishing and credential stuffing."
+/>
+
+<KnowledgeCheck
+  question="An invitation arrives for an email that already has an account. What should happen?"
+  options={[
+    "Create a second account for the invitation.",
+    "Log the user in automatically from the link.",
+    "Add the membership to the existing account and require normal authentication.",
+    "Reject the invitation permanently.",
+  ]}
+  answer={2}
+  explanation="Auto-login from an email link bypasses the password and MFA. Add the membership and let the user authenticate normally."
+/>
+
+## Challenge
+
+<Challenge
+  title="Harden the recovery surface"
+  deliverables={[
+    "A reset flow that is uniform, single-use and short-lived.",
+    "Trusted-host configuration and absolute links built from `app.url`.",
+    "An invitation flow bound to email, with role, expiry and revocation.",
+    "Tests for reuse, expiry, cross-account acceptance and response equality.",
+  ]}
+>
+  Audit an existing recovery surface. For each endpoint, list what it reveals about account existence, how the token is stored and consumed, how long it lives, and what credentials it invalidates. Fix the gaps and add a test for each failure mode: reuse, expiry, host poisoning and accepting another user's invitation.
+</Challenge>
+
+<Exercise title="Force the root URL" difficulty="warm-up">
+  Send a forgot-password request with a forged `Host` header to a local application and inspect the generated link. Then apply `URL::forceRootUrl()` or trusted-host validation and confirm the link uses the configured domain.
+</Exercise>
+
+<Exercise title="Prove single use" difficulty="applied">
+  Write a test that requests a reset, captures the token, resets the password once and then attempts the same token again. Assert the second attempt fails and the password is unchanged by it. Then remove the consumption step and watch the test fail.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Recovery is authentication with a temporary, out-of-band credential.",
+    "Use the framework's password broker for hashing, expiry and single use.",
+    "Verification links should be signed and bound to the current email.",
+    "Build absolute URLs from configuration, not the request host.",
+    "Return the same response for known and unknown accounts.",
+    "Consume tokens atomically and invalidate sessions and tokens after use.",
+    "Invitations bind to an email, expire, are single-use and carry a validated role.",
+    "Notify the account owner after every credential change.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Password reset](https://laravel.com/docs/passwords)
+- Laravel docs: [Email verification](https://laravel.com/docs/verification)
+- Laravel docs: [Signed URLs](https://laravel.com/docs/urls#signed-urls)
+- Laravel docs: [Trusted hosts](https://laravel.com/docs/requests#trusted-hosts)
+- OWASP: [Forgot password cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html)
+- OWASP: [Account enumeration](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/03-Identity_Management_Testing/04-Testing_for_Account_Enumeration_and_Guessable_User_Account)

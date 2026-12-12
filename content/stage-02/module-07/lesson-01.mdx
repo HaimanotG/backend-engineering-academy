@@ -1,0 +1,473 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Authentication is the answer to one question: who is making this request? Everything else — what they may do, which organization they belong to, which data they can see — depends on that answer being correct and not spoofable.
+
+Most authentication bugs are not cryptographic. They are state bugs: a session that survives a logout, a cookie scoped to the wrong domain, a tenant chosen from a field the client controls. This lesson builds the mental model before the tools: what a session is, where identity lives, and how stateful and stateless authentication differ.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain the relationship between cookies, sessions and CSRF tokens.
+- Choose stateful or stateless authentication per client type.
+- Design session lifecycle: creation, rotation, invalidation.
+- Model users, organizations and memberships separately.
+- Decide where tenant context is established.
+- Test the session behaviours that attackers probe.
+
+## The real-world problem: the session that never ended
+
+RetailOS adds a supplier portal as a separate SPA on `suppliers.retailos.example`. The team reuses the existing web session guard so suppliers can log in with the same flow. The cookie is set on `.retailos.example` so both apps can read it.
+
+Three problems follow:
+
+- A supplier who logs out of the portal still has a valid session on the main app, because logout only cleared the portal's client-side state.
+- The cookie is sent on every request to every subdomain, including a marketing site with a third-party script that reads `document.cookie`; `HttpOnly` was off.
+- The API endpoints accept the session cookie but do not enforce CSRF, so a malicious page can trigger state changes on behalf of a logged-in supplier.
+
+None of this is exotic. It is the default outcome when session scope and lifecycle are not designed.
+
+A second incident is quieter. Login does not regenerate the session ID. An attacker who can set a session cookie before login — through a shared computer or a subdomain — keeps the same ID after the victim authenticates. That is session fixation, and it turns a stolen pre-auth cookie into an authenticated session.
+
+<Callout variant="insight" title="A session is server-side state referenced by a cookie">
+  The cookie is only an identifier. The authority is the server-side record it points to. Rotating the identifier on login, expiring the record, and invalidating it on logout are what make a session safe.
+</Callout>
+
+## Three concepts, often conflated
+
+<LayerDiagram
+  title="Identity layers"
+  layers={[
+    {
+      title: "Authentication",
+      detail: "who is acting",
+      items: ["credentials", "session or token", "MFA"],
+    },
+    {
+      title: "Identity",
+      detail: "the durable account",
+      items: ["user record", "email", "profile"],
+    },
+    {
+      title: "Tenancy",
+      detail: "the context of the request",
+      items: ["organization", "membership", "role"],
+    },
+    {
+      title: "Authorization",
+      detail: "what is allowed",
+      items: ["policies", "gates", "abilities"],
+    },
+  ]}
+  caption="A user can belong to several organizations. Authentication proves the person; membership decides the context; authorization decides the action."
+/>
+
+The mistake to avoid is collapsing these into one column. `users.organization_id` looks convenient until a user joins a second organization, or an admin needs to switch context without logging in again.
+
+## Cookies, sessions and CSRF
+
+A session cookie carries an opaque identifier. The server looks it up, loads the session data, and resolves the authenticated user.
+
+```php title="config/session.php (excerpt)"
+return [
+    'driver' => env('SESSION_DRIVER', 'redis'),
+    'lifetime' => (int) env('SESSION_LIFETIME', 120),
+    'expire_on_close' => false,
+    'encrypt' => true,
+    'path' => '/',
+    'domain' => env('SESSION_DOMAIN'),
+    'secure' => env('SESSION_SECURE_COOKIE', true),
+    'http_only' => true,
+    'same_site' => 'lax',
+];
+```
+
+Every setting is a security decision:
+
+| Setting | Purpose | Failure mode |
+| --- | --- | --- |
+| `secure` | HTTPS only | Cookie sent over plain HTTP |
+| `http_only` | Hide from JavaScript | XSS can steal the session |
+| `same_site=lax` | Block most cross-site sends | CSRF on state-changing GETs |
+| `domain` | Scope to a host or parent | Shared across unrelated subdomains |
+| `encrypt` | Encrypt session payload | Tampering if the store is exposed |
+| `lifetime` | Idle expiry | Stale sessions on shared devices |
+
+`same_site=lax` is a strong default but not a complete CSRF defence: top-level form POSTs from another site are still sent in some browser configurations. Laravel's CSRF token remains required for state-changing web routes.
+
+### Session lifecycle
+
+<FlowDiagram
+  title="Login, rotate, logout"
+  steps={[
+    { title: "Pre-auth", detail: "Anonymous session with a CSRF token." },
+    { title: "Authenticate", detail: "Verify credentials and optional MFA." },
+    { title: "Regenerate", detail: "New session ID; old ID is invalidated." },
+    { title: "Use", detail: "Each request resolves the user from the session store." },
+    { title: "Logout", detail: "Invalidate the server record and expire the cookie." },
+    { title: "Sensitive change", detail: "Regenerate again after password or role changes." },
+  ]}
+  caption="Rotation on privilege change is the defence against fixation. Logout must destroy server state, not only client state."
+/>
+
+```php title="app/Http/Controllers/Auth/LoginController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Auth;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
+
+final class LoginController
+{
+    public function store(Request $request): RedirectResponse
+    {
+        $credentials = $request->validate([
+            'email' => ['required', 'email'],
+            'password' => ['required', 'string'],
+        ]);
+
+        if (! Auth::attempt($credentials, remember: false)) {
+            throw ValidationException::withMessages([
+                'email' => 'These credentials do not match our records.',
+            ]);
+        }
+
+        $request->session()->regenerate();
+
+        return redirect()->intended('/dashboard');
+    }
+
+    public function destroy(Request $request): RedirectResponse
+    {
+        Auth::guard('web')->logout();
+
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect('/');
+    }
+}
+```
+
+`regenerate()` issues a new ID and keeps the data; `invalidate()` destroys the data and the ID; `regenerateToken()` rotates the CSRF token. Logout needs all three effects, in that order.
+
+<Callout variant="danger" title="Logout that only clears the client is not logout">
+  Deleting a cookie in the browser leaves the server-side session valid until it expires. If an attacker copied the cookie, they remain authenticated. Always invalidate the server record.
+</Callout>
+
+## Stateful versus stateless
+
+| Mode | State lives | Best for | Main risk |
+| --- | --- | --- | --- |
+| Session cookie | Server store | Server-rendered apps, same-site SPA | CSRF, fixation, shared domains |
+| First-party SPA cookie | Server store | Sanctum SPA mode | CSRF and CORS misconfiguration |
+| API token | Client | Mobile apps, integrations, CLIs | Token theft, over-broad abilities |
+| Signed request | None | Service-to-service, webhooks | Replay without nonce/timestamp |
+
+The decision is about the client, not fashion:
+
+- **A browser on your own origin** can use a session cookie with CSRF protection. It is simple and revocable.
+- **A mobile app or third-party integration** cannot safely keep a session cookie; it needs a bearer token with explicit abilities and expiry.
+- **A server-to-server call** needs a credential the server can hold, plus replay protection: a signature over a timestamp and a nonce.
+
+Mixing modes on one endpoint is where trouble starts. An API that accepts both a session cookie and a bearer token must enforce CSRF for the cookie path and not for the token path, and must not let a token inherit session-only privileges.
+
+<Callout variant="warning" title="Do not put tokens in URLs">
+  Query strings end up in access logs, browser history, proxy caches and `Referer` headers. Bearer tokens belong in the `Authorization` header, and session identifiers belong in `HttpOnly` cookies.
+</Callout>
+
+## Users, organizations and memberships
+
+RetailOS has people who belong to more than one organization. The schema should say so:
+
+```sql
+CREATE TABLE organizations (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    slug       text NOT NULL UNIQUE,
+    name       text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE memberships (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id         bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    organization_id bigint NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    role            text NOT NULL DEFAULT 'member'
+                    CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, organization_id)
+);
+```
+
+The user record holds identity: email, password hash, verification timestamp. The membership holds context: which organization and which role. Authorization reads the membership for the current request, not a column on the user.
+
+```php title="app/Models/User.php (excerpt)"
+public function memberships(): HasMany
+{
+    return $this->hasMany(Membership::class);
+}
+
+public function organizations(): BelongsToMany
+{
+    return $this->belongsToMany(Organization::class, 'memberships')
+        ->withPivot('role')
+        ->withTimestamps();
+}
+```
+
+### Where tenant context lives
+
+Tenant context is per request, not per user. Three common sources:
+
+1. **The URL**: `/organizations/{organization}/products` or a subdomain. Explicit, cacheable, easy to authorize.
+2. **A session value**: the "active organization" chosen at login. Convenient, but it must be validated against membership on every request.
+3. **A token claim or header**: `X-Organization` or a token ability scoped to an organization. Common for APIs.
+
+Whichever you choose, resolve it in middleware and verify membership before setting it:
+
+```php title="app/Http/Middleware/ResolveTenant.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Middleware;
+
+use App\Support\TenantContext;
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+final class ResolveTenant
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $organization = $request->route('organization');
+
+        $membership = $request->user()
+            ?->memberships()
+            ->where('organization_id', $organization?->id)
+            ->first();
+
+        abort_unless($membership, 403);
+
+        app(TenantContext::class)->set($organization, $membership);
+
+        return $next($request);
+    }
+}
+```
+
+The middleware ordering matters: authentication must run before tenancy resolution, and tenancy before anything that queries tenant-scoped data.
+
+<Callout variant="note" title="Tenant context must not leak into background work">
+  A queued job does not have a session. Serialize the organization ID into the job payload and resolve it explicitly in the worker. Reading `session('organization_id')` in a job silently uses the wrong context or none.
+</Callout>
+
+## Testing session behaviour
+
+```php title="tests/Feature/Auth/SessionTest.php"
+<?php
+
+use App\Models\User;
+
+it('regenerates the session id on login', function () {
+    $user = User::factory()->create(['password' => bcrypt('secret')]);
+
+    $this->get('/login');
+    $before = session()->getId();
+
+    $this->post('/login', ['email' => $user->email, 'password' => 'secret'])
+        ->assertRedirect('/dashboard');
+
+    expect(session()->getId())->not->toBe($before);
+});
+
+it('invalidates the session on logout', function () {
+    $this->actingAs(User::factory()->create());
+
+    $this->post('/logout');
+
+    $this->assertGuest();
+    $this->get('/dashboard')->assertRedirect('/login');
+});
+
+it('rejects a user without membership in the organization', function () {
+    $user = User::factory()->create();
+    $organization = organization();
+
+    $this->actingAs($user)
+        ->get("/organizations/{$organization->slug}/products")
+        ->assertForbidden();
+});
+```
+
+The first two tests pin the lifecycle. The third pins the tenancy boundary, which is the one that fails open if the middleware is removed.
+
+<Hint title="Test the negative session cases">
+  Logout, fixation, expired session and wrong-tenant access are easy to break during refactors and hard to notice in manual testing. They deserve feature tests, not just happy-path login tests.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Session cookie",
+      strengths: "Server-side revocation; simple for browsers",
+      costs: "CSRF protection; shared-domain mistakes",
+      useWhen: "Server-rendered apps and same-site SPAs",
+    },
+    {
+      approach: "First-party SPA cookie (Sanctum)",
+      strengths: "HttpOnly cookie; no token in JavaScript",
+      costs: "CSRF and CORS configuration; same-site constraint",
+      useWhen: "A SPA on a trusted origin",
+    },
+    {
+      approach: "Bearer token",
+      strengths: "Works for mobile and third parties",
+      costs: "Theft grants access until expiry; must scope abilities",
+      useWhen: "Native apps, CLIs, integrations",
+    },
+    {
+      approach: "Signed request",
+      strengths: "No stored secret on the wire; replay-resistant with nonce",
+      costs: "Key management and clock skew handling",
+      useWhen: "Service-to-service and webhooks",
+    },
+    {
+      approach: "User-column tenancy",
+      strengths: "Simple queries",
+      costs: "Breaks for multi-organization users",
+      useWhen: "Never for a platform with shared accounts",
+    },
+  ]}
+  caption="Choose the mode per client, keep identity and tenancy separate, and treat logout as a server-side operation."
+/>
+
+## Common mistakes
+
+- **Not regenerating the session on login.** Session fixation.
+- **Clearing the cookie without invalidating server state.** Logout is cosmetic.
+- **A session cookie scoped to a parent domain with third-party scripts.** The cookie is readable or sendable where it should not be.
+- **Missing CSRF protection on state-changing web routes.** Cross-site request forgery.
+- **Storing tokens in URLs or logs.** Leakage through history, proxies and `Referer`.
+- **Putting `organization_id` on the user.** Breaks multi-organization membership.
+- **Trusting a client-supplied tenant header without checking membership.** Cross-tenant access.
+- **Reading session context in queued jobs.** The wrong tenant or none.
+- **Accepting both cookie and token on one endpoint without differentiating.** CSRF and privilege confusion.
+
+## Summary
+
+A session is server-side state behind an opaque cookie. Secure it with `Secure`, `HttpOnly`, `SameSite`, rotation on privilege change and real invalidation on logout. Choose stateful authentication for browsers on your origin and bearer tokens for mobile and third parties, and never mix the protections of one mode into the other.
+
+Keep authentication, identity and tenancy separate. Users have accounts; memberships connect accounts to organizations; tenant context is resolved per request and verified against membership. The next lesson implements the token mode with Sanctum, where abilities and expiry are the controls that limit the damage of a stolen credential.
+
+<KnowledgeCheck
+  question="What does regenerating the session ID on login prevent?"
+  options={[
+    "CSRF attacks on the login form.",
+    "Session fixation, where an attacker-supplied session ID becomes authenticated.",
+    "Password reuse across accounts.",
+    "Cookie theft through JavaScript.",
+  ]}
+  answer={1}
+  explanation="Fixation works by making the victim use an ID the attacker knows. Rotating the ID on authentication invalidates the pre-auth value."
+/>
+
+<KnowledgeCheck
+  question="Why is `same_site=lax` not a complete CSRF defence?"
+  options={[
+    "It only applies to subdomains.",
+    "Some cross-site top-level requests can still carry the cookie, so a CSRF token is still required.",
+    "It disables `HttpOnly`.",
+    "It expires the session on every navigation.",
+  ]}
+  answer={1}
+  explanation="`SameSite` reduces cross-site sending but is not a guarantee across browsers and request types. CSRF tokens remain the explicit control for state-changing routes."
+/>
+
+<KnowledgeCheck
+  question="A user belongs to two organizations. Where should the active organization be stored?"
+  options={[
+    "A column on the users table.",
+    "In the password hash metadata.",
+    "Per request, resolved from the URL, session or token and verified against membership.",
+    "In the CSRF token.",
+  ]}
+  answer={2}
+  explanation="Tenant context is per request. It must be resolved from a source the server can verify against the user's memberships, not assumed from a user column."
+/>
+
+<KnowledgeCheck
+  question="Which client is the best fit for a bearer token rather than a session cookie?"
+  options={[
+    "A server-rendered admin panel on the same origin.",
+    "A native mobile app that calls the API directly.",
+    "A Blade form that posts to the same domain.",
+    "A same-site SPA using Sanctum cookie mode.",
+  ]}
+  answer={1}
+  explanation="Native apps cannot rely on browser cookie scoping and CSRF protections. A bearer token with explicit abilities and expiry fits the client."
+/>
+
+## Challenge
+
+<Challenge
+  title="Design the identity model for a multi-organization platform"
+  deliverables={[
+    "A schema for users, organizations and memberships with constraints.",
+    "A request flow showing where authentication, tenant resolution and authorization run.",
+    "Session or token lifecycle rules, including rotation and revocation.",
+    "Tests for fixation, logout and cross-tenant access.",
+  ]}
+>
+  RetailOS needs users who can belong to several organizations, switch context without re-authenticating, and use both a web app and a mobile client. Design the identity model and the per-request flow. Decide which client uses sessions and which uses tokens, and document the exact points where tenant context is established and verified.
+</Challenge>
+
+<Exercise title="Harden the cookie" difficulty="warm-up">
+  Review a `config/session.php` in a project you know. For each of `secure`, `http_only`, `same_site`, `domain` and `lifetime`, state the current value, the threat it addresses, and whether the value is appropriate for the deployment. Change one and describe what breaks.
+</Exercise>
+
+<Exercise title="Break fixation" difficulty="applied">
+  Write a test that captures the session ID before login and asserts it changes after login. Remove the `regenerate()` call and confirm the test fails. Then add a second test that proves the old ID cannot access an authenticated route after logout.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "A session is server-side state referenced by an opaque cookie.",
+    "Set `Secure`, `HttpOnly`, `SameSite` and a scoped `domain` deliberately.",
+    "Regenerate the session ID on login and on privilege changes.",
+    "Logout must invalidate the server record, not just the cookie.",
+    "Choose session cookies for browsers and bearer tokens for mobile and third parties.",
+    "Model users, organizations and memberships separately.",
+    "Resolve tenant context per request and verify membership.",
+    "Never read session context in queued jobs; pass the tenant explicitly.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Authentication](https://laravel.com/docs/authentication) — guards, providers, sessions
+- Laravel docs: [Session](https://laravel.com/docs/session) — configuration and lifecycle
+- Laravel docs: [CSRF protection](https://laravel.com/docs/csrf)
+- OWASP: [Session management cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+- OWASP: [Cross-site request forgery prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+- Book: *Web Application Security* by Andrew Hoffman — session and cookie attacks

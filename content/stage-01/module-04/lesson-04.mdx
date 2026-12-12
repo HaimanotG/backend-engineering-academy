@@ -1,0 +1,400 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+An API is only as good as its failure responses. Success paths are easy to make consistent; failures are where implementations diverge. One endpoint returns a stack trace in debug mode, another returns an empty 500, a third returns a 200 with `{"success": false}`. Clients cannot build reliable behaviour on that.
+
+This lesson is about making every outcome deliberate. You will map exceptions to HTTP semantics, design a stable error payload, use API resources for success responses, and keep internals out of what the client sees.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Map domain and infrastructure failures to the right HTTP status codes.
+- Design a single error contract that clients can rely on.
+- Use API resources for success and reject accidental data leaks.
+- Render exceptions deliberately in `bootstrap/app.php`.
+- Separate debugging detail from client-facing messages.
+- Test the error contract as a first-class behaviour.
+
+## The real-world problem: three shapes for the same failure
+
+RetailOS has a reservation endpoint. When stock is insufficient:
+
+- The v1 controller throws `InsufficientStock`, which the handler renders as a 500 with a stack trace because no renderer is registered.
+- The v2 controller catches it and returns `{"error": "not enough stock"}` with a 200.
+- The mobile client's older endpoint returns `{"success": false, "message": "Insufficient"}` with a 400.
+
+The client team writes three parsers. Then a supplier integration starts retrying on any 5xx, and the 500 path triggers a retry storm for a business condition that will never succeed.
+
+The fix is a small, documented contract:
+
+```json
+{
+  "error": "insufficient_stock",
+  "message": "Only 3 units are available.",
+  "details": { "available": 3, "requested": 5 },
+  "request_id": "01J..."
+}
+```
+
+with `409 Conflict` for the business condition, `422` for validation, `404` for missing resources, and `500` reserved for genuine faults. Once that exists, clients can branch on `error` and stop guessing.
+
+<Callout variant="insight" title="Status codes are semantics, not decoration">
+  A business rule violation is not a server error. If retrying will never help, the status should say so. `409`, `422`, `402` and `403` exist to keep retries and alerts honest.
+</Callout>
+
+## Mapping failures to HTTP
+
+A useful default map for a RetailOS-style API:
+
+| Failure | Status | Error code | Retryable |
+| --- | --- | --- | --- |
+| Validation failed | 422 | `validation_failed` | No |
+| Unauthenticated | 401 | `unauthenticated` | After auth |
+| Forbidden | 403 | `forbidden` | No |
+| Missing resource | 404 | `not_found` | No |
+| Business rule conflict | 409 | `insufficient_stock` etc. | No |
+| Subscription inactive | 402 | `subscription_inactive` | After payment |
+| Rate limited | 429 | `rate_limited` | Yes, later |
+| Upstream unavailable | 503 | `upstream_unavailable` | Yes, later |
+| Unexpected fault | 500 | `server_error` | Maybe, alert |
+
+The status is for generic clients and infrastructure; the `error` code is for your clients. Both should be stable.
+
+## API resources for success
+
+Laravel's API resources are the cleanest way to shape a success response and prevent accidental column exposure:
+
+```php title="app/Http/Resources/ProductResource.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Resources;
+
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+/** @mixin \App\Models\Product */
+final class ProductResource extends JsonResource
+{
+    /** @return array<string, mixed> */
+    public function toArray(Request $request): array
+    {
+        return [
+            'id' => $this->id,
+            'sku' => $this->sku,
+            'name' => $this->name,
+            'price' => [
+                'minor' => $this->price_minor,
+                'currency' => $this->currency,
+            ],
+            'stock' => $this->whenLoaded('stockLevel', fn () => $this->stockLevel->quantity),
+            'created_at' => $this->created_at?->toIso8601String(),
+        ];
+    }
+}
+```
+
+Three properties make resources valuable:
+
+- **Allow-list.** Only listed fields appear. A new database column cannot leak by default.
+- **Shape control.** Nested structures and computed values are explicit.
+- **Conditional loading.** `whenLoaded` avoids N+1 surprises and makes the contract clear about what is optional.
+
+Return them from controllers:
+
+```php
+return ProductResource::make($product);
+return ProductResource::collection($products);
+```
+
+For a custom status, use `->response()->setStatusCode(201)`.
+
+<Callout variant="warning" title="Never return an Eloquent model directly">
+  `return $product;` serializes every loaded attribute, including hidden ones only if `$hidden` is set. A migration that adds a column changes the public response. Resources make the contract independent of the schema.
+</Callout>
+
+## The error contract
+
+Design one error payload and use it everywhere:
+
+```php title="app/Http/Responses/ApiError.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Responses;
+
+use Illuminate\Http\JsonResponse;
+
+final readonly class ApiError
+{
+    /** @param array<string, mixed> $details */
+    public static function make(
+        string $code,
+        string $message,
+        int $status,
+        array $details = [],
+    ): JsonResponse {
+        return response()->json([
+            'error' => $code,
+            'message' => $message,
+            'details' => $details ?: null,
+            'request_id' => request()->attributes->get('request_id'),
+        ], $status);
+    }
+}
+```
+
+The fields are deliberate:
+
+- `error` is a machine-readable, stable identifier.
+- `message` is human-readable and safe to display.
+- `details` carries structured context such as field errors or limits.
+- `request_id` lets support correlate a client report with a log line.
+
+Validation errors already have a shape from Laravel. You can either accept it or normalize it in the exception renderer. Whatever you choose, document it and test it.
+
+## Rendering exceptions
+
+In Laravel 11/12, exception rendering is configured in `bootstrap/app.php`:
+
+```php title="bootstrap/app.php (excerpt)"
+->withExceptions(function (Exceptions $exceptions) {
+    $exceptions->shouldRenderJsonWhen(
+        fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
+    );
+
+    $exceptions->render(function (InsufficientStock $e, Request $request) {
+        return ApiError::make(
+            code: 'insufficient_stock',
+            message: "Only {$e->available} units are available.",
+            status: 409,
+            details: ['available' => $e->available, 'requested' => $e->requested],
+        );
+    });
+
+    $exceptions->render(function (SubscriptionInactive $e) {
+        return ApiError::make('subscription_inactive', 'This workspace has no active subscription.', 402);
+    });
+
+    $exceptions->render(function (ModelNotFoundException $e, Request $request) {
+        if ($request->is('api/*')) {
+            return ApiError::make('not_found', 'The requested resource does not exist.', 404);
+        }
+
+        return null; // fall back to the default renderer
+    });
+
+    $exceptions->dontReport([InvalidSignature::class]);
+})
+```
+
+Returning `null` from a renderer means "not handled." That is useful when the same exception needs different treatment for HTML and JSON.
+
+<Callout variant="danger" title="Do not render exceptions in the controller">
+  A controller that catches a domain exception and builds a response duplicates the exception handler and makes the contract inconsistent. Throw a meaningful exception and let the renderer own the mapping. Controllers should catch only what they can meaningfully recover from.
+</Callout>
+
+## Debug detail versus client message
+
+Two audiences, two messages. The client gets a safe, actionable sentence. The developer gets a log entry with the exception, context and request ID.
+
+```php title="app/Domain/Inventory/Exceptions/InsufficientStock.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Inventory\Exceptions;
+
+use RuntimeException;
+
+final class InsufficientStock extends RuntimeException
+{
+    public function __construct(
+        public readonly int $available,
+        public readonly int $requested,
+    ) {
+        parent::__construct(
+            "Insufficient stock: requested {$requested}, available {$available}.",
+        );
+    }
+}
+```
+
+The exception message is for logs. The renderer decides what the client sees. Never let `$e->getMessage()` flow directly to a client unless you have reviewed every place that message is constructed.
+
+In debug mode, Laravel includes traces and environment detail. That belongs in local development only. `APP_DEBUG=false` in production is not optional; it is a security control.
+
+<Callout variant="note" title="Log once, at the boundary">
+  Report the exception in the handler, not in the controller and the action as well. A single report with context is more useful than three fragments, and duplicate reports inflate alerts.
+</Callout>
+
+## Response status and location headers
+
+Some responses carry semantics beyond the body:
+
+- **201 Created** should include a `Location` header pointing at the new resource.
+- **204 No Content** must not include a body.
+- **202 Accepted** is for work that continues asynchronously.
+- **429** should include `Retry-After` when known.
+- **304 Not Modified** belongs with ETags and conditional requests.
+
+```php
+return ProductResource::make($product)
+    ->response()
+    ->setStatusCode(201)
+    ->header('Location', route('api.v1.products.show', $product));
+```
+
+A client that follows `Location` should not have to guess the URL pattern.
+
+## Pagination and collections
+
+Collections should have a stable envelope. Laravel's resource collections produce `data` and `links`/`meta` by default; decide whether to keep it or normalize it:
+
+```json
+{
+  "data": [ ... ],
+  "meta": { "current_page": 1, "per_page": 25, "total": 140 },
+  "links": { "next": "...", "prev": null }
+}
+```
+
+Two rules keep pagination predictable:
+
+- **Cap `per_page`.** A client should not be able to request 100,000 rows.
+- **Document the default and the cap.** A test should assert that a request above the cap is clamped or rejected.
+
+```php
+$perPage = min(max((int) $request->query('per_page', 25), 1), 100);
+```
+
+## Testing the error contract
+
+Error tests deserve the same rigor as success tests:
+
+```php title="tests/Feature/ErrorContractTest.php"
+<?php
+
+use App\Models\Product;
+use App\Models\User;
+
+it('returns a conflict when stock is insufficient', function () {
+    $product = Product::factory()->withStock(2)->create();
+
+    $this->actingAs(User::factory()->create())
+        ->postJson("/api/v1/products/{$product->id}/reservations", ['quantity' => 5])
+        ->assertStatus(409)
+        ->assertJsonPath('error', 'insufficient_stock')
+        ->assertJsonPath('details.available', 2)
+        ->assertJsonPath('details.requested', 5);
+});
+
+it('does not leak internals when an unexpected error occurs', function () {
+    $this->mock(PriceCalculator::class)
+        ->shouldReceive('calculate')
+        ->andThrow(new RuntimeException('secret internal detail'));
+
+    $this->actingAs(User::factory()->create())
+        ->getJson('/api/v1/products/1')
+        ->assertStatus(500)
+        ->assertJsonPath('error', 'server_error')
+        ->assertJsonMissing(['secret internal detail']);
+});
+```
+
+The second test is the one teams forget. It asserts that the contract holds and internals do not leak when something genuinely breaks.
+
+<Hint title="Test with APP_DEBUG=false">
+  A test environment that runs with debug enabled can pass while production leaks stack traces. Add a test run with `APP_DEBUG=false` in CI, or assert explicitly that debug detail is absent.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "One error contract everywhere",
+      strengths: "Clients parse once; support correlates by request ID",
+      costs: "Requires discipline and a renderer for every exception family",
+      useWhen: "Any API with external consumers",
+    },
+    {
+      approach: "Laravel default validation errors",
+      strengths: "Zero work; familiar to Laravel clients",
+      costs: "Different shape from your other errors",
+      useWhen: "Internal tools where the default is acceptable",
+    },
+    {
+      approach: "Resources for success",
+      strengths: "Allow-list, shape control, no schema leaks",
+      costs: "Extra classes and indirection",
+      useWhen: "All public responses",
+    },
+    {
+      approach: "Controller-level catch and render",
+      strengths: "Local control",
+      costs: "Inconsistent contract; duplicated mapping",
+      useWhen: "Never for domain exceptions",
+    },
+    {
+      approach: "Debug detail in production",
+      strengths: "Faster incident diagnosis",
+      costs: "Leaks paths, queries and secrets to clients",
+      useWhen: "Never",
+    },
+  ]}
+  caption="An error contract is part of the API. Design it once, render it centrally, and test it like any other endpoint."
+/>
+
+## Common mistakes
+
+- **Returning 200 with `{success: false}`.** It breaks HTTP semantics and retry logic.
+- **Returning 500 for business conditions.** It triggers retries and pages on-call for expected outcomes.
+- **Returning models directly.** Schema changes become API changes.
+- **Leaking exception messages.** They often contain paths, SQL and internal identifiers.
+- **Handling the same exception in several controllers.** The contract drifts.
+- **Forgetting `Location` on 201.** Clients must guess the resource URL.
+- **Unbounded pagination.** One request can exhaust memory and the database.
+- **No request ID in errors.** Support cannot correlate a report with logs.
+- **Testing only success responses.** The error contract is the part clients struggle with.
+
+## Summary
+
+Responses are part of the API, and failures are the part clients depend on most. Map each failure to a meaningful status, render exceptions centrally, and return one error shape with a stable code, a safe message, structured details and a request ID. Use resources for success so the contract does not follow the database schema.
+
+Keep debug detail out of production, log once at the boundary, and test the error paths with the same care as the happy path. The next lesson goes deeper into the mechanism that often decides whether a response is even reachable: route model binding.
+
+<KeyTakeaways
+  items={[
+    "Map failures to HTTP semantics: 422 validation, 403 forbidden, 409 conflict, 500 only for faults.",
+    "Return one error payload with a stable code, safe message, details and request ID.",
+    "Render exceptions centrally in `bootstrap/app.php`, not in controllers.",
+    "Use API resources to allow-list fields and decouple responses from the schema.",
+    "Keep exception messages in logs and client messages in the renderer.",
+    "Include `Location` on 201 and `Retry-After` on 429 when known.",
+    "Test error responses, including that internals do not leak with debug disabled.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Errors](https://laravel.com/docs/errors) — reporting, rendering and custom responses
+- Laravel docs: [API resources](https://laravel.com/docs/eloquent-resources) — conditional fields and pagination
+- Laravel docs: [Responses](https://laravel.com/docs/responses) — status codes and headers
+- RFC 9457: [Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
+- MDN: [HTTP response status codes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status)
+- Book: *API Design Patterns* by JJ Geewax — error contracts and pagination

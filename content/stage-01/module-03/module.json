@@ -8,7 +8,7 @@
   "description": "This module removes the magic. You will follow the bootstrap sequence, inspect bindings and resolution, write providers, understand facade resolution and see where configuration and environment handling fit into the request lifecycle.",
   "level": "intermediate",
   "estimatedHours": 8,
-  "status": "outline",
+  "status": "available",
   "prerequisites": [
     "Module 01 — Modern PHP for Laravel Engineers",
     "Module 02 — Composer and the PHP Ecosystem"
@@ -37,12 +37,38 @@
       "title": "Laravel Application Anatomy",
       "summary": "Map the directories, kernels, providers and bootstrap files to the responsibilities they actually own.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Identify which files participate in every request.",
         "Distinguish framework, application and package responsibilities.",
         "Navigate a large Laravel codebase by intent rather than directory name."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "front controller",
+        "bootstrap/app.php",
+        "providers",
+        "bootstrap cache",
+        "directory layout"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Application structure",
+          "url": "https://laravel.com/docs/structure"
+        },
+        {
+          "label": "Laravel — Lifecycle",
+          "url": "https://laravel.com/docs/lifecycle"
+        },
+        {
+          "label": "Laravel — Configuration",
+          "url": "https://laravel.com/docs/configuration"
+        },
+        {
+          "label": "Laravel — Deployment",
+          "url": "https://laravel.com/docs/deployment"
+        }
       ]
     },
     {
@@ -51,12 +77,38 @@
       "title": "The Request Lifecycle",
       "summary": "Follow a request through index.php, the kernel, providers, middleware, routing and response handling.",
       "durationMinutes": 50,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Trace the full request path with concrete breakpoints.",
         "Explain where exceptions, middleware and terminators intervene.",
         "Compare HTTP, console and queue entry points."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "HTTP kernel",
+        "middleware pipeline",
+        "route model binding",
+        "exception rendering",
+        "queue worker"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Lifecycle",
+          "url": "https://laravel.com/docs/lifecycle"
+        },
+        {
+          "label": "Laravel — Middleware",
+          "url": "https://laravel.com/docs/middleware"
+        },
+        {
+          "label": "Laravel — Routing",
+          "url": "https://laravel.com/docs/routing"
+        },
+        {
+          "label": "Laravel — Errors and logging",
+          "url": "https://laravel.com/docs/errors"
+        }
       ]
     },
     {
@@ -65,12 +117,38 @@
       "title": "The Service Container",
       "summary": "Dependency injection as a resolution algorithm, including the edge cases that cause production surprises.",
       "durationMinutes": 50,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Explain autowiring and constructor resolution.",
         "Use interfaces, contextual bindings and tagged services correctly.",
         "Recognise singleton state leakage under Octane and workers."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "autowiring",
+        "singleton",
+        "scoped bindings",
+        "contextual binding",
+        "service locator"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Service container",
+          "url": "https://laravel.com/docs/container"
+        },
+        {
+          "label": "Laravel — Octane",
+          "url": "https://laravel.com/docs/octane"
+        },
+        {
+          "label": "Laravel — Queues",
+          "url": "https://laravel.com/docs/queues"
+        },
+        {
+          "label": "Laravel source — Container",
+          "url": "https://github.com/laravel/framework/blob/12.x/src/Illuminate/Container/Container.php"
+        }
       ]
     },
     {
@@ -79,12 +157,38 @@
       "title": "Service Providers and Bootstrapping",
       "summary": "Register, boot and defer without creating invisible coupling or ordering bugs.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Separate registration from boot-time side effects.",
         "Use deferred providers to reduce per-request cost.",
         "Debug provider ordering and configuration access."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "register",
+        "boot",
+        "deferred providers",
+        "package discovery",
+        "publishing"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Service providers",
+          "url": "https://laravel.com/docs/providers"
+        },
+        {
+          "label": "Laravel — Package development",
+          "url": "https://laravel.com/docs/packages"
+        },
+        {
+          "label": "Laravel source — ServiceProvider",
+          "url": "https://github.com/laravel/framework/blob/12.x/src/Illuminate/Support/ServiceProvider.php"
+        },
+        {
+          "label": "Laravel source — ProviderRepository",
+          "url": "https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/ProviderRepository.php"
+        }
       ]
     },
     {
@@ -93,12 +197,38 @@
       "title": "Facades, Configuration and Environment",
       "summary": "Understand what facades resolve, what config caching changes and where environment access belongs.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Explain facade root resolution and testability trade-offs.",
         "Structure configuration for cacheability and deploy safety.",
         "Keep environment access out of domain code."
+      ],
+      "file": "lesson-05.mdx",
+      "relatedConcepts": [
+        "facade accessor",
+        "real-time facades",
+        "config cache",
+        "environment variables",
+        "secrets"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Facades",
+          "url": "https://laravel.com/docs/facades"
+        },
+        {
+          "label": "Laravel — Configuration",
+          "url": "https://laravel.com/docs/configuration"
+        },
+        {
+          "label": "Laravel — Deployment",
+          "url": "https://laravel.com/docs/deployment"
+        },
+        {
+          "label": "The Twelve-Factor App",
+          "url": "https://12factor.net/"
+        }
       ]
     }
   ],

@@ -1,0 +1,442 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Clean and hexagonal architecture are usually presented as diagrams with concentric rings and arrows pointing inward. The diagram is the least important part. The point is one rule: **the code that expresses what the business does should not depend on the code that talks to the outside world.** Framework, database, HTTP and message broker are details; the domain decides.
+
+In a Laravel application the temptation is to make everything depend on Laravel, because Laravel is pleasant and always present. This lesson is about where that is fine, where it costs you, and how to draw the line without reimplementing the framework.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Map ports and adapters onto Laravel components.
+- Decide which layers may reference which.
+- Keep domain logic free of HTTP, Eloquent and the container.
+- Test domain rules without booting the framework.
+- Use interfaces as ports only where they protect a real boundary.
+- Avoid the mapping tax that makes clean architecture expensive.
+
+## The real-world problem: the rule that needed a database to test
+
+RetailOS has a return-eligibility rule: an item can be returned within 30 days of delivery if it is not final sale and has not been used. The rule lived in a service that injected an `OrderRepository`, a `Carbon` clock, a `Config` repository and the `Request`. To test it, the team needed a database, a booted application and an HTTP request.
+
+The rule took two minutes to state and twenty minutes to test. As a result it was tested twice, both times through a full feature test that asserted a controller response. When the rule changed — final sale items became returnable if unused — the test still passed because the fixture happened not to be final sale.
+
+The problem was not the rule. It was that the rule could not be reached without the entire application. It depended on everything, so proving it required everything.
+
+The fix moved the rule into a class that takes domain values:
+
+```php title="app/Domain/Returns/ReturnEligibility.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Returns;
+
+final readonly class ReturnEligibility
+{
+    public function __construct(private int $windowDays)
+    {
+    }
+
+    public function check(
+        DeliveredItem $item,
+        \DateTimeImmutable $now,
+    ): EligibilityResult {
+        if ($item->isFinalSale && ! $item->isUnused) {
+            return EligibilityResult::ineligible('Final sale items must be unused.');
+        }
+
+        $deadline = $item->deliveredAt->modify("+{$this->windowDays} days");
+
+        if ($now > $deadline) {
+            return EligibilityResult::ineligible('The return window has closed.');
+        }
+
+        return EligibilityResult::eligible();
+    }
+}
+```
+
+Now the test is a few lines and no database.
+
+<Callout variant="insight" title="The test is the proof of the boundary">
+  If a domain rule can only be tested through HTTP and a database, it depends on HTTP and a database. The inability to test it directly is the symptom; the dependency is the disease.
+</Callout>
+
+## Ports and adapters
+
+A **port** is an interface the domain owns, describing what it needs. An **adapter** is an implementation that talks to the outside world. The dependency arrow points from adapter to port to domain; the domain never imports the adapter.
+
+| Port (domain owns) | Adapter (framework owns) |
+| --- | --- |
+| `PaymentGateway` | `StripeGateway`, `FakeGateway` |
+| `Clock` | `SystemClock`, `FixedClock` |
+| `StockReservation` | `DatabaseStockReservation` |
+| `ReceiptStorage` | `S3ReceiptStorage` |
+| `OrderNumberGenerator` | `DatabaseSequenceGenerator` |
+
+```php title="app/Domain/Returns/Clock.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Returns;
+
+interface Clock
+{
+    public function now(): \DateTimeImmutable;
+}
+```
+
+```php title="app/Infrastructure/Time/SystemClock.php"
+final readonly class SystemClock implements Clock
+{
+    public function now(): \DateTimeImmutable
+    {
+        return new \DateTimeImmutable('now', new \DateTimeZone('UTC'));
+    }
+}
+```
+
+The application service depends on `Clock`, not on `Carbon::now()`. A test binds `FixedClock` and controls time without `sleep` or `travelTo` side effects.
+
+<Callout variant="warning" title="Not every class needs a port">
+  A port protects a boundary that can vary: an external provider, time, storage, messaging. A repository for a table that will never move is usually not a boundary; it is a wrapper around Eloquent that adds code without protecting anything.
+</Callout>
+
+## Layers and dependency direction
+
+<LayerDiagram
+  title="Dependency direction"
+  layers={[
+    {
+      title: "Domain",
+      detail: "entities, value objects, domain services",
+      items: ["Order", "Money", "ReturnEligibility"],
+    },
+    {
+      title: "Application",
+      detail: "use cases that coordinate",
+      items: ["PlaceOrder", "RefundPayment", "Clock port"],
+    },
+    {
+      title: "Infrastructure",
+      detail: "adapters to the outside",
+      items: ["Eloquent repositories", "StripeGateway", "Queue", "HTTP"],
+    },
+    {
+      title: "Interface",
+      detail: "delivery mechanisms",
+      items: ["Controllers", "Console", "Jobs", "Listeners"],
+    },
+  ]}
+  caption="Dependencies point inward: interface → application → domain, with infrastructure implementing application-owned ports."
+/>
+
+The rules that make the diagram real:
+
+- **Domain imports nothing from Laravel.** No `Illuminate\*`, no facades.
+- **Application may import domain and its own ports.** It may use framework contracts (like `Dispatcher`) sparingly, or wrap them in ports.
+- **Infrastructure implements ports and may import everything.**
+- **Interface (HTTP, console, jobs) depends on application.** It does not reach into the domain directly for writes.
+
+Laravel's own structure blurs these layers: a controller can call a model. The discipline is not to prevent that everywhere, but to enforce it where it matters — the complex, high-value modules.
+
+## Testing without the framework
+
+The payoff of the boundary is a fast, framework-free test suite for the domain:
+
+```php title="tests/Unit/Domain/ReturnEligibilityTest.php"
+<?php
+
+use App\Domain\Returns\DeliveredItem;
+use App\Domain\Returns\ReturnEligibility;
+
+it('rejects a used final-sale item', function () {
+    $rule = new ReturnEligibility(windowDays: 30);
+    $item = new DeliveredItem(
+        isFinalSale: true,
+        isUnused: false,
+        deliveredAt: new DateTimeImmutable('2026-01-01'),
+    );
+
+    $result = $rule->check($item, new DateTimeImmutable('2026-01-10'));
+
+    expect($result->eligible)->toBeFalse()
+        ->and($result->reason)->toContain('unused');
+});
+
+it('allows a return inside the window', function () {
+    $rule = new ReturnEligibility(windowDays: 30);
+    $item = new DeliveredItem(
+        isFinalSale: false,
+        isUnused: true,
+        deliveredAt: new DateTimeImmutable('2026-01-01'),
+    );
+
+    $result = $rule->check($item, new DateTimeImmutable('2026-01-20'));
+
+    expect($result->eligible)->toBeTrue();
+});
+```
+
+No `RefreshDatabase`, no `$this->get()`, no container. The test runs in milliseconds and fails for the right reason.
+
+## The application layer
+
+An application service (or action) coordinates domain objects, ports and persistence to fulfil a use case. It is the transaction boundary and the place where infrastructure is chosen.
+
+```php title="app/Application/Returns/RequestReturn.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Application\Returns;
+
+use App\Domain\Returns\Clock;
+use App\Domain\Returns\OrderRepository;
+use App\Domain\Returns\ReturnEligibility;
+use App\Domain\Returns\ReturnRequestRepository;
+
+final readonly class RequestReturn
+{
+    public function __construct(
+        private OrderRepository $orders,
+        private ReturnRequestRepository $returns,
+        private ReturnEligibility $eligibility,
+        private Clock $clock,
+    ) {
+    }
+
+    public function __invoke(int $orderId, int $lineId, string $reason): int
+    {
+        $order = $this->orders->get($orderId);
+        $line = $order->line($lineId);
+
+        $result = $this->eligibility->check($line->deliveredItem(), $this->clock->now());
+
+        if (! $result->eligible) {
+            throw new ReturnNotEligible($result->reason);
+        }
+
+        return $this->returns->create($order, $line, $reason);
+    }
+}
+```
+
+The action speaks in domain and application types. It has no `Request`, `Response` or `DB` facade. The HTTP adapter maps a request to these arguments and a response to the result.
+
+<Hint title="Keep the framework at the edges">
+  A good smell test: the application layer should be usable from a console command, a queued job and a controller without change. If it needs an HTTP request to work, the framework has leaked inward.
+</Hint>
+
+## The mapping tax
+
+The cost of the rings is the mapping between domain objects and persistence. Every read maps rows to entities; every write maps back. This is real work with real bugs when the mapper drifts.
+
+Ways to keep it affordable:
+
+- **Map only the complex modules.** Ledgers, pricing and eligibility get full separation. CRUD modules stay Eloquent.
+- **Use Eloquent models as domain entities where the domain is simple.** A rich model with value objects does not need a mapper.
+- **Keep mappers thin and tested.** A mapper that is not tested drifts.
+- **Share value objects between layers.** A `Money` cast can serialize and deserialize without a full mapper.
+
+| Module | Approach | Reason |
+| --- | --- | --- |
+| Catalog (CRUD) | Eloquent + resources | Simple, high volume |
+| Orders | Rich Eloquent + value objects | Moderate rules |
+| Ledger | Domain model + mappers | Strict accounting invariants |
+| Returns | Domain service + Eloquent persistence | Pure rule, simple storage |
+
+<Callout variant="danger" title="Clean architecture as a universal mandate is a productivity tax">
+  Applying full separation to every module multiplies files and mapping for no benefit. Choose it where the domain is complex and correctness matters enough to pay; leave the rest pragmatic.
+</Callout>
+
+## Where Laravel types are allowed
+
+Be explicit about the rules so review is objective:
+
+| Type | Domain | Application | Infrastructure | Interface |
+| --- | --- | --- | --- | --- |
+| `Illuminate\Http\Request` | No | No | No | Yes |
+| Eloquent models | Sometimes | Via ports | Yes | Yes |
+| Facades | No | Sparingly | Yes | Yes |
+| `Illuminate\Support\Collection` | Avoid | Avoid | Yes | Yes |
+| Domain value objects | Yes | Yes | Yes | Yes |
+
+"If the domain imports `Illuminate`, the build fails" is enforceable with an architecture test, which Module 10's final lesson covers.
+
+<FlowDiagram
+  title="A request through the rings"
+  steps={[
+    { title: "Controller", detail: "Validates input, maps to application arguments." },
+    { title: "Application action", detail: "Loads aggregates, calls domain rules, opens a transaction." },
+    { title: "Domain", detail: "Enforces invariants; pure and framework-free." },
+    { title: "Port", detail: "The application asks for an effect without knowing the adapter." },
+    { title: "Adapter", detail: "Eloquent, Stripe or S3 performs the effect." },
+    { title: "Response", detail: "The controller maps the result to a resource." },
+  ]}
+  caption="The domain ring never sees the outer rings. Adapters depend inward; delivery depends on application."
+/>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Full clean architecture everywhere",
+      strengths: "Framework-free core; strong testability",
+      costs: "Mapping tax; more files; slower reads",
+      useWhen: "Complex, correctness-critical domains",
+    },
+    {
+      approach: "Pragmatic Laravel with value objects",
+      strengths: "Low overhead; expressive rules",
+      costs: "Some domain depends on Eloquent",
+      useWhen: "Most modules",
+    },
+    {
+      approach: "Ports for volatile seams only",
+      strengths: "Targeted testability; few interfaces",
+      costs: "Requires judgment about what varies",
+      useWhen: "Payments, time, storage, messaging",
+    },
+    {
+      approach: "No boundaries",
+      strengths: "Fastest to start",
+      costs: "Rules tangled with framework; slow tests",
+      useWhen: "Prototypes only",
+    },
+    {
+      approach: "Architecture tests enforcing rules",
+      strengths: "Boundaries stay honest over time",
+      costs: "Initial setup and maintenance",
+      useWhen: "Any project with intended layering",
+    },
+  ]}
+  caption="Protect the boundaries that vary and matter. Leave the rest idiomatic Laravel."
+/>
+
+## Common mistakes
+
+- **Rings as a folder diagram.** No dependency rule, just folders.
+- **A port per class.** Interfaces without a real boundary.
+- **Domain importing `Illuminate`.** The boundary is fictional.
+- **Full mapping for CRUD.** Mapping tax with no benefit.
+- **Rules tested only through HTTP.** Slow and indirect.
+- **Application layer requiring a `Request`.** Framework leaked inward.
+- **Untested mappers.** Drift between domain and storage.
+- **Clean architecture as dogma.** Productivity lost for ideology.
+- **No architecture test.** Boundaries erode silently.
+- **Adapters importing the domain's internals.** Coupling in the wrong direction.
+
+## Summary
+
+Clean and hexagonal architecture reduce to a dependency rule: the domain does not depend on the framework, HTTP or the database. Ports describe what the domain needs; adapters implement them. Application services coordinate and own the transaction boundary, and delivery mechanisms map between the outside and the application.
+
+Apply the rule where it pays — complex, high-value domains — and keep the rest pragmatic Laravel. The test of the boundary is whether the rule can be tested without the framework. The next lesson compares the orchestration patterns that live inside the application layer: actions, services and repositories.
+
+<KnowledgeCheck
+  question="What is the core rule of clean and hexagonal architecture?"
+  options={[
+    "Every class must have an interface.",
+    "Dependencies point inward; the domain does not depend on the framework or infrastructure.",
+    "The database must be swapped for an in-memory store.",
+    "Controllers must not call models.",
+  ]}
+  answer={1}
+  explanation="The rings are a visual aid. The actual rule is dependency direction: domain inward, adapters and delivery outward depending on it."
+/>
+
+<KnowledgeCheck
+  question="What is a port in hexagonal architecture?"
+  options={[
+    "A database connection string.",
+    "An interface the domain or application owns to describe a needed effect.",
+    "A controller method.",
+    "A queue worker.",
+  ]}
+  answer={1}
+  explanation="A port is an owned interface describing what the core needs, such as a clock or payment gateway. Adapters implement it."
+/>
+
+<KnowledgeCheck
+  question="How does the inability to test a rule without HTTP reveal an architecture problem?"
+  options={[
+    "It does not; HTTP tests are always required.",
+    "It shows the rule depends on the framework and infrastructure, so the boundary is missing.",
+    "It means the rule is too simple.",
+    "It means the database is misconfigured.",
+  ]}
+  answer={1}
+  explanation="A rule that needs the full application to run is coupled to it. Framework-free domain code can be unit-tested directly."
+/>
+
+<KnowledgeCheck
+  question="When is full clean architecture with mappers worth its cost?"
+  options={[
+    "For every CRUD module.",
+    "For complex, high-value domains with strict invariants, such as a ledger.",
+    "Whenever there is a database.",
+    "Only for controllers.",
+  ]}
+  answer={1}
+  explanation="Mapping between domain and persistence is real work. It pays where invariants are strict and correctness matters; elsewhere it is a tax."
+/>
+
+## Challenge
+
+<Challenge
+  title="Draw and enforce a boundary"
+  deliverables={[
+    "A rule that currently requires a database or HTTP to test.",
+    "A framework-free domain class that expresses it.",
+    "A port for any external effect it needs, with a fake adapter.",
+    "An architecture test that forbids framework imports in the domain.",
+    "A note on which modules you deliberately left pragmatic.",
+  ]}
+>
+  Choose a rule tangled with the framework. Extract it into domain types, replace external effects with ports, and write unit tests that run without booting Laravel. Then add an architecture test so the boundary cannot erode, and explain where you chose not to apply the pattern.
+</Challenge>
+
+<Exercise title="Find the framework leak" difficulty="warm-up">
+  List every `Illuminate` import in a proposed domain folder. For each, decide whether it is a legitimate application concern, a missing port, or a rule that should stay pragmatic.
+</Exercise>
+
+<Exercise title="Test without booting" difficulty="applied">
+  Take a domain rule and write a unit test that runs with no database and no HTTP. Measure how much faster it is than the existing feature test, and note what the fast test can and cannot prove.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "The core rule is dependency direction, not folder diagrams.",
+    "Ports are owned by the domain; adapters implement them.",
+    "Create ports for volatile seams, not every class.",
+    "Application services coordinate and own transaction boundaries.",
+    "Domain code should be testable without the framework.",
+    "Apply full separation where invariants are strict.",
+    "Leave CRUD modules pragmatic and idiomatic.",
+    "Enforce boundaries with architecture tests.",
+  ]}
+/>
+
+## Further reading
+
+- Alistair Cockburn: [Hexagonal architecture](https://alistair.cockburn.us/hexagonal-architecture/)
+- Robert C. Martin: *Clean Architecture*
+- Martin Fowler: [Presentation domain data layering](https://martinfowler.com/bliki/PresentationDomainDataLayering.html)
+- Laravel docs: [Service container](https://laravel.com/docs/container)
+- Book: *Get Your Hands Dirty on Clean Architecture* by Tom Hombergs
+- Article: "The Clean Architecture" — dependency rule and boundaries

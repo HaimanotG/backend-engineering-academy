@@ -1,0 +1,575 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Dependency injection is often taught as a syntax trick: put a class name in a constructor and the framework hands you an instance. That is the visible surface. Underneath is a resolution algorithm with a small set of rules, a cache of shared instances and several ways to override behaviour. Most container problems in production come from misunderstanding one of those rules, not from the syntax.
+
+This lesson treats the container as what it is: a registry plus a recursive constructor resolver. Once you can predict what `make()` will do, you can use interfaces, contextual bindings and tagged services without surprises, and you can recognise the state-leak bugs that appear when a container outlives a request.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain the difference between binding, resolving and sharing in the container.
+- Predict autowiring behaviour, including interface and union-type failures.
+- Use contextual binding and tagged services for genuinely variable dependencies.
+- Choose between `bind`, `singleton` and `scoped` deliberately.
+- Recognise singleton state leakage under Octane and queue workers.
+- Test container configuration instead of trusting it.
+
+## The real-world problem: the singleton that remembered a tenant
+
+RetailOS resolves a `TenantContext` singleton in a provider. It holds the current tenant and is used by repositories to choose a database connection. Under PHP-FPM this is safe: each request is a new process, so the singleton is built fresh.
+
+The team moves to Laravel Octane for performance. The first request for tenant A populates the singleton. The second request, for tenant B, reuses the same instance and reads tenant A's connection. Data from one customer appears in another customer's dashboard. The bug is intermittent, which makes it terrifying: it depends on which worker handles which request.
+
+The code is "correct" in the sense that the container did exactly what `singleton()` promises. The mistake was promising something the request model could not keep. The fix is one word: `scoped()` instead of `singleton()`, or a request-aware binding that is reset per request.
+
+A second, quieter problem appears in the same migration. A service resolves its collaborator with `app(Repository::class)` inside a method. Under Octane, that call is fine, but it hides the dependency from static analysis and makes the service impossible to construct in a unit test without booting the application. The container was used as a service locator rather than an injector.
+
+Both problems are container problems. One is about lifetime, the other about direction.
+
+<Callout variant="insight" title="The container is a graph resolver">
+  `make(Foo::class)` does not just construct `Foo`. It inspects `Foo`'s constructor, resolves each parameter recursively, and returns the assembled object. Bindings tell it how to resolve abstractions; sharing tells it whether to cache the result.
+</Callout>
+
+## Binding versus resolving
+
+The container has two verbs:
+
+- **Bind** registers a recipe: "when someone asks for `X`, produce it this way."
+- **Resolve** executes a recipe and returns an object.
+
+A binding can be a class name, a closure, a pre-built instance or an alias. Resolution happens on demand, lazily. Nothing is constructed until it is requested, except for bindings that are resolved during provider boot.
+
+```php title="app/Providers/AppServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Providers;
+
+use App\Domain\Pricing\Contracts\TaxRates;
+use App\Infrastructure\Pricing\DatabaseTaxRates;
+use Illuminate\Support\ServiceProvider;
+
+final class AppServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        // Bind an interface to a concrete class.
+        $this->app->bind(TaxRates::class, DatabaseTaxRates::class);
+
+        // Bind a class to itself so it is always resolvable.
+        $this->app->bind(PriceFormatter::class);
+
+        // Bind a closure for construction that needs configuration.
+        $this->app->bind(CurrencyConverter::class, function ($app) {
+            return new CurrencyConverter(
+                rates: $app['config']->get('money.rates', []),
+            );
+        });
+    }
+}
+```
+
+`bind()` creates a new instance every time. `singleton()` resolves once and returns the same instance for the life of the container. `scoped()` resolves once per request or job lifecycle, then is flushed.
+
+| Method | Lifetime | Use when |
+| --- | --- | --- |
+| `bind` | New instance per resolve | Stateless services, value objects |
+| `singleton` | One instance per container | Genuinely shared state: caches, clients |
+| `scoped` | One instance per request/job | Request-aware services under Octane |
+| `instance` | A specific pre-built object | Test doubles, already-constructed services |
+| `alias` | Alternate name for a binding | Backwards compatibility, readability |
+
+<Callout variant="warning" title="Singleton is a promise about state">
+  Every `singleton()` is a statement that the object is safe to share across every consumer in the process. If it holds request data, a tenant, a user or a transaction, it is not. Use `scoped()` or pass the value explicitly.
+</Callout>
+
+## Autowiring rules
+
+When no binding exists, the container tries to construct the class itself:
+
+<FlowDiagram
+  title="How make() resolves a class"
+  steps={[
+    { title: "Look for a binding", detail: "An explicit binding or alias wins over reflection." },
+    { title: "Reflect the constructor", detail: "The container reads parameter types and defaults." },
+    { title: "Resolve each parameter", detail: "Class-typed parameters are resolved recursively; primitives need defaults or context." },
+    { title: "Handle failures", detail: "Interfaces, unions and untyped primitives throw BindingResolutionException." },
+    { title: "Cache if shared", detail: "Singletons and scoped bindings store the instance; plain binds do not." },
+    { title: "Return the object", detail: "The fully assembled instance is returned to the caller." },
+  ]}
+  caption="Autowiring is convenience for concrete classes with resolvable dependencies. It is not magic for abstractions."
+/>
+
+The rules that matter in practice:
+
+- A **concrete class** with no constructor or only resolvable class parameters is built automatically.
+- An **interface** cannot be built. It must have a binding, or resolution throws.
+- A **primitive** (`string`, `int`, `bool`) needs a default value, a contextual binding or an explicit closure.
+- A **union type** such as `Cache|Filesystem` cannot be autowired; the container cannot choose.
+- A **nullable class** parameter resolves to the class if bound, otherwise to `null` only if a default of `null` is present.
+- **Variadic** class parameters resolve to an empty array unless bound.
+
+```php title="A service that autowires cleanly"
+final class PriceCalculator
+{
+    public function __construct(
+        private readonly TaxRates $taxRates,
+        private readonly Rounding $rounding,
+    ) {
+    }
+}
+```
+
+If `TaxRates` is bound and `Rounding` is concrete, `make(PriceCalculator::class)` succeeds. If `TaxRates` is not bound, it fails with a message naming the interface, which is usually enough to find the missing provider.
+
+## Contextual binding
+
+Sometimes two consumers need different implementations of the same interface. Contextual binding expresses that without inventing a second interface:
+
+```php title="app/Providers/DomainServiceProvider.php"
+use App\Domain\Reporting\ReportGenerator;
+use App\Domain\Pricing\PriceCalculator;
+use App\Infrastructure\Storage\S3ReportStore;
+use App\Infrastructure\Storage\LocalReportStore;
+use App\Domain\Reporting\Contracts\ReportStore;
+
+public function register(): void
+{
+    $this->app->when(ReportGenerator::class)
+        ->needs(ReportStore::class)
+        ->give(S3ReportStore::class);
+
+    $this->app->when(PriceCalculator::class)
+        ->needs('$precision')
+        ->give(4);
+}
+```
+
+Contextual bindings are read at resolution time for the named consumer. Use them when the variation is real and local. Do not use them to avoid a missing abstraction: if three classes need three different stores, a factory or a strategy parameter is clearer than three contextual rules.
+
+A primitive contextual binding is especially useful for configuration that must not be read from the container inside the class:
+
+```php
+$this->app->when(InvoiceRenderer::class)
+    ->needs('$currency')
+    ->give(fn () => config('money.default_currency', 'USD'));
+```
+
+The class receives a value it can be tested with directly, instead of reaching for `config()`.
+
+## Tagged services
+
+Tags collect many bindings under one name and resolve them together:
+
+```php title="app/Providers/DomainServiceProvider.php"
+public function register(): void
+{
+    $this->app->tag([
+        StockValidator::class,
+        PriceValidator::class,
+        TaxValidator::class,
+    ], 'order.validators');
+}
+```
+
+```php title="app/Domain/Orders/OrderValidator.php"
+final class OrderValidator
+{
+    /** @param iterable<Validator> $validators */
+    public function __construct(private readonly iterable $validators)
+    {
+    }
+
+    public function validate(OrderDraft $draft): void
+    {
+        foreach ($this->validators as $validator) {
+            $validator->validate($draft);
+        }
+    }
+}
+```
+
+Resolve them with `$this->app->tagged('order.validators')`. Tagging is the right tool for plugin-style extension points: validation rules, exporters, payment methods, report sections. It is the wrong tool for a fixed set of two collaborators, where constructor injection is clearer.
+
+<Callout variant="note" title="Tag order is binding order">
+  Tagged services resolve in the order they were tagged. If order matters, tag explicitly in sequence and add a test that asserts it. Do not rely on provider discovery order.
+</Callout>
+
+## Aliases and the facade connection
+
+`alias()` registers a second name for a binding. Facades use this heavily: `Cache` resolves to `cache`, which is bound to the cache manager. Application code rarely needs aliases, but they are useful during a refactor:
+
+```php
+$this->app->alias(DatabaseTaxRates::class, 'tax.rates');
+```
+
+Aliases are a compatibility tool. New code should depend on the interface, not the string alias. String keys are invisible to static analysis and easy to typo.
+
+## Method injection and the container in controllers
+
+Laravel resolves controller methods through the container. A type-hinted parameter that is not a route parameter is built by the container:
+
+```php
+public function store(StoreOrderRequest $request, PlaceOrder $placeOrder): JsonResponse
+{
+    // $request is validated and authorized; $placeOrder is constructed.
+}
+```
+
+This is convenient, and it has one rule: the container only injects what it can resolve. A primitive parameter must come from the route or have a default. A route parameter with the same name as a primitive wins, which is why `/orders/{order}` and `PlaceOrder $placeOrder` coexist happily.
+
+Constructor injection is preferable for anything that is part of the class's identity. Method injection is for per-call collaborators in controllers and jobs. Both are better than calling `app()` inside the method.
+
+## The service locator anti-pattern
+
+This works:
+
+```php
+final class PriceCalculator
+{
+    public function calculate(int $minorUnits): int
+    {
+        $rates = app(TaxRates::class); // service locator
+
+        return $rates->apply($minorUnits);
+    }
+}
+```
+
+It is still a design problem. The dependency is hidden from the constructor, invisible to static analysis, and untestable without booting the container. A unit test must either boot Laravel or monkey-patch the container. The class no longer declares what it needs.
+
+Compare:
+
+```php
+final class PriceCalculator
+{
+    public function __construct(private readonly TaxRates $rates)
+    {
+    }
+
+    public function calculate(int $minorUnits): int
+    {
+        return $this->rates->apply($minorUnits);
+    }
+}
+```
+
+The second version can be constructed in a test with a fake in one line. The container still assembles it in production. The difference is that the dependency is explicit.
+
+<Callout variant="danger" title="app() inside domain code is a boundary violation">
+  A domain service that calls `app()`, `config()`, `DB::` or `now()` directly is coupled to the framework. Inject the collaborator or pass the value. Reserve container access for composition roots: providers, controllers, jobs and console commands.
+</Callout>
+
+## Lifetime and state under long-running processes
+
+Under PHP-FPM, the container lives for one request. Under Octane and queue workers, it lives much longer. That changes the meaning of `singleton`:
+
+| Binding | FPM | Octane | Queue worker |
+| --- | --- | --- | --- |
+| `bind` | Fresh each resolve | Fresh each resolve | Fresh each resolve |
+| `scoped` | One per request | One per request | One per job |
+| `singleton` | One per request | One per worker | One per worker |
+| `instance` | One per request | One per worker | One per worker |
+
+A singleton that caches tenant-specific data is safe under FPM and unsafe under Octane. A singleton that holds a PDO connection may be safe, but a singleton that holds an open transaction is not. The question to ask is: does this object's state belong to the process or to the unit of work?
+
+Octane flushes scoped instances between requests. It does not flush singletons. If you need per-request state, use `scoped()` or bind the value explicitly at the start of the request.
+
+```php title="app/Providers/AppServiceProvider.php"
+public function register(): void
+{
+    // Correct for request-aware state under Octane.
+    $this->app->scoped(TenantContext::class);
+    $this->app->scoped(RequestContext::class);
+
+    // Correct for genuinely process-wide services.
+    $this->app->singleton(RateLimiter::class);
+}
+```
+
+For queue workers, the same distinction applies per job. Laravel resets scoped instances between jobs. A singleton that accumulates data across jobs will grow until the worker restarts.
+
+<Hint title="Find leaking singletons mechanically">
+  Search providers for `singleton(` and classify each binding: does it hold a request value, a tenant, a user, a transaction or a growing collection? If yes, it should be `scoped` or passed explicitly. Architecture tests can also forbid `singleton` in certain modules.
+</Hint>
+
+## Testing the container
+
+Container configuration is code, so test it:
+
+```php title="tests/Unit/ContainerTest.php"
+<?php
+
+use App\Domain\Pricing\Contracts\TaxRates;
+use App\Infrastructure\Pricing\DatabaseTaxRates;
+use App\Infrastructure\Pricing\InMemoryTaxRates;
+
+it('binds the tax rates contract to the database implementation', function () {
+    expect(app(TaxRates::class))->toBeInstanceOf(DatabaseTaxRates::class);
+});
+
+it('allows overriding the binding in tests', function () {
+    $this->app->instance(TaxRates::class, new InMemoryTaxRates(['US' => 0.08]));
+
+    expect(app(TaxRates::class))->toBeInstanceOf(InMemoryTaxRates::class);
+});
+```
+
+Two more useful checks:
+
+- **Resolvability.** Iterate the interfaces your application defines and assert each resolves. A missing binding then fails in a focused test, not in production.
+- **Lifetime.** Assert that `app(Service::class)` returns the same instance for singletons and different instances for plain binds. This documents intent and catches accidental changes.
+
+```php
+it('resolves every domain contract', function (string $contract) {
+    expect(app($contract))->not->toBeNull();
+})->with([
+    TaxRates::class,
+    ReportStore::class,
+    Ledger::class,
+]);
+```
+
+A resolvability test is cheap insurance. It will not prove the binding is the right implementation, but it proves the graph can be built.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Constructor injection everywhere",
+      strengths: "Explicit dependencies, easy tests, static analysis works",
+      costs: "More constructor parameters; some wiring ceremony",
+      useWhen: "Domain services, actions, application classes",
+    },
+    {
+      approach: "Method injection in controllers and jobs",
+      strengths: "Per-call collaborators without constructor noise",
+      costs: "Can hide a dependency that belongs to the class",
+      useWhen: "HTTP handlers and queue jobs",
+    },
+    {
+      approach: "Service locator with app()",
+      strengths: "Quick, no constructor changes",
+      costs: "Hidden dependencies, hard tests, framework coupling",
+      useWhen: "Composition roots only",
+    },
+    {
+      approach: "Contextual binding",
+      strengths: "Different implementations for different consumers without new interfaces",
+      costs: "Rules are invisible at the call site; easy to overuse",
+      useWhen: "A real, local variation",
+    },
+    {
+      approach: "Tagged services",
+      strengths: "Plugin-style extension points; open for extension",
+      costs: "Order and discovery become implicit; harder to trace",
+      useWhen: "Validators, exporters, payment methods",
+    },
+  ]}
+  caption="Injection is the default. Every other container feature is for a specific shape of variation."
+/>
+
+## Common mistakes
+
+- **Binding an interface but never resolving it because the class type-hints the concrete type.** The binding is ignored; the concrete class is built.
+- **Using `singleton` for request-aware state.** It leaks across requests under Octane and across jobs in a worker.
+- **Resolving in `register()`.** It forces construction before all bindings exist.
+- **Calling `app()` inside domain code.** It hides dependencies and defeats unit tests.
+- **Union-typed constructor parameters.** The container cannot choose; use an interface or a factory.
+- **Contextual binding as a substitute for design.** Three rules for three consumers usually means a missing abstraction.
+- **Assuming tag order is stable.** Tag explicitly and test it.
+- **Testing only the happy path binding.** Add a resolvability test for every contract you define.
+
+## A worked example: pricing with a swappable rates source
+
+RetailOS needs tax rates from a database in production and from a fixed table in tests. The design:
+
+```php title="app/Domain/Pricing/Contracts/TaxRates.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Pricing\Contracts;
+
+interface TaxRates
+{
+    /** @return array<string, float> */
+    public function forCountry(string $countryCode): array;
+}
+```
+
+```php title="app/Infrastructure/Pricing/DatabaseTaxRates.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Infrastructure\Pricing;
+
+use App\Domain\Pricing\Contracts\TaxRates;
+
+final class DatabaseTaxRates implements TaxRates
+{
+    public function forCountry(string $countryCode): array
+    {
+        return TaxRate::query()
+            ->where('country_code', $countryCode)
+            ->pluck('rate', 'category')
+            ->all();
+    }
+}
+```
+
+```php title="tests/Support/InMemoryTaxRates.php"
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Support;
+
+use App\Domain\Pricing\Contracts\TaxRates;
+
+final class InMemoryTaxRates implements TaxRates
+{
+    /** @param array<string, array<string, float>> $rates */
+    public function __construct(private readonly array $rates = [])
+    {
+    }
+
+    public function forCountry(string $countryCode): array
+    {
+        return $this->rates[$countryCode] ?? [];
+    }
+}
+```
+
+<Steps>
+  <Step title="Bind the interface in a provider">
+    `$this->app->bind(TaxRates::class, DatabaseTaxRates::class);`
+  </Step>
+  <Step title="Inject the interface">
+    `PriceCalculator` type-hints `TaxRates`, not the concrete class.
+  </Step>
+  <Step title="Override in tests">
+    `$this->app->instance(TaxRates::class, new InMemoryTaxRates(...));` in a test case or `Pest.php`.
+  </Step>
+  <Step title="Assert resolvability">
+    Add a test that `app(TaxRates::class)` is the expected implementation.
+  </Step>
+  <Step title="Check lifetime">
+    The rates source is stateless, so `bind` is correct. A cached rates repository would be `scoped`.
+  </Step>
+</Steps>
+
+The payoff is a domain class that can be tested without a database and a production wiring that is explicit and replaceable.
+
+<Exercise title="Predict autowiring" difficulty="warm-up">
+  Take three classes: one with only concrete dependencies, one with an interface dependency, and one with a `string $prefix` parameter. Predict which resolve and which throw. Verify with `app()` in a test, then fix the failures with a binding and a contextual binding.
+</Exercise>
+
+<Exercise title="Find a leaking singleton" difficulty="applied">
+  Search a Laravel codebase for `singleton(`. Classify each binding as process-wide or unit-of-work. Convert at least one request-aware binding to `scoped`, then write a test using Octane's testing helpers or two sequential `app()->forgetScopedInstances()` calls to prove the instance changes.
+</Exercise>
+
+<Challenge
+  title="Audit the RetailOS container"
+  deliverables={[
+    "An inventory of every interface binding, its implementation and its lifetime",
+    "A list of singletons that hold request-aware state, with a proposed fix",
+    "A resolvability test covering every domain contract",
+    "One service refactored from service-locator access to constructor injection, with tests",
+  ]}
+>
+  Include the Octane and queue-worker cases in the lifetime analysis. The goal is a container you can predict: every binding has a reason, every lifetime is deliberate, and every contract can be built in a test.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="What happens when the container tries to resolve an interface with no binding?"
+  options={[
+    "It creates an anonymous implementation.",
+    "It throws a BindingResolutionException naming the interface.",
+    "It returns null.",
+    "It resolves the first concrete class that implements it.",
+  ]}
+  answer={1}
+  explanation="Interfaces are not instantiable. The container reflects the constructor, sees an interface it cannot build, and throws with a message that names the unresolved dependency. Bind the interface in a provider."
+/>
+
+<KnowledgeCheck
+  question="What is the difference between `singleton` and `scoped`?"
+  options={[
+    "They are aliases.",
+    "`singleton` lives for the container's lifetime; `scoped` is flushed between requests or jobs.",
+    "`scoped` creates a new instance on every resolve.",
+    "`singleton` only works in tests.",
+  ]}
+  answer={1}
+  explanation="Both cache an instance, but `scoped` is reset at request or job boundaries. Under Octane or in a queue worker, `scoped` is the safe choice for request-aware state."
+/>
+
+<KnowledgeCheck
+  question="Why is `app(Service::class)` inside a domain method a problem?"
+  options={[
+    "It is slower than constructor injection in every case.",
+    "It hides the dependency from the class contract and makes unit testing require the container.",
+    "The container cannot resolve classes inside methods.",
+    "It bypasses autoloading.",
+  ]}
+  answer={1}
+  explanation="The service locator hides what the class needs. Static analysis cannot see the dependency, and a unit test must boot the container or patch it. Constructor injection makes the dependency explicit and testable."
+/>
+
+<KnowledgeCheck
+  question="When is a contextual binding appropriate?"
+  options={[
+    "Whenever two classes exist.",
+    "When a specific consumer genuinely needs a different implementation or primitive value than the default.",
+    "To avoid defining an interface.",
+    "To share one instance across the application.",
+  ]}
+  answer={1}
+  explanation="Contextual binding expresses a real, local variation for a named consumer. If many consumers need many variants, a factory or strategy parameter is usually clearer. It is not a substitute for abstraction."
+/>
+
+## Summary
+
+The container is a registry plus a recursive resolver. Bindings describe how to build things; lifetimes describe how long the result is shared. Autowiring handles concrete graphs, while interfaces, primitives and unions need explicit help. Contextual bindings and tags cover genuine variation without leaking configuration into classes.
+
+The two failure modes to watch are lifetime and direction. A singleton that holds request state breaks under Octane and long-lived workers. A service that reaches into the container hides its dependencies and becomes hard to test. Both are avoidable with `scoped()` and constructor injection. The next lesson looks at the providers that own all this wiring, and how to keep them from becoming ordering puzzles.
+
+<KeyTakeaways
+  items={[
+    "`bind` creates a new instance per resolve; `singleton` shares for the process; `scoped` shares per request or job.",
+    "Autowiring resolves concrete class graphs; interfaces, primitives and unions need explicit bindings.",
+    "Contextual binding gives a named consumer a specific implementation or value.",
+    "Tagged services are for plugin-style collections such as validators and exporters.",
+    "Under Octane and queue workers, request-aware state must be `scoped` or passed explicitly.",
+    "`app()` belongs in composition roots, not in domain code.",
+    "Test bindings for resolvability and lifetime, not just for the happy path.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Service container](https://laravel.com/docs/container) — binding, contextual binding, tags
+- Laravel docs: [Octane](https://laravel.com/docs/octane) — request lifecycle and state management
+- Laravel docs: [Queues](https://laravel.com/docs/queues) — worker lifecycle and scoped instances
+- Laravel source: [`Illuminate\Container\Container`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Container/Container.php)
+- Article: "Dependency injection is not a magic trick" — search for writing on composition roots and service locators
+- Book: *Dependency Injection Principles, Practices, and Patterns* by Seemann and van Deursen

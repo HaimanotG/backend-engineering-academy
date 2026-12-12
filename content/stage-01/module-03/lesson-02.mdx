@@ -1,0 +1,651 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+The previous lesson drew the map. This one walks the road. A request is not handed to your controller by magic; it passes through a fixed sequence of bootstrap steps, provider registrations, middleware, routing and response handling, with several well-defined points where you can intervene. Knowing those points is the difference between debugging by guessing and debugging by placing a breakpoint.
+
+The sequence is stable across Laravel versions in its broad strokes, but the details moved in Laravel 11: kernels became implicit, providers moved into `bootstrap/providers.php`, and `bootstrap/app.php` became the wiring surface. We will trace the current model and flag where an older application differs, because you will meet both.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Trace an HTTP request from `public/index.php` to a rendered response, naming each stage.
+- Explain what the HTTP kernel does before and after the router runs.
+- Identify the exact point where middleware wraps the request and where terminable middleware runs.
+- Predict the order of provider `register` and `boot` calls and explain why it matters.
+- Explain where exceptions are caught, reported and rendered.
+- Compare the HTTP, console and queue lifecycles and the state each one keeps.
+- Place a breakpoint or log line at any stage without editing the framework.
+
+## The real-world problem: the middleware that ran too late
+
+RetailOS adds a `ResolveTenant` middleware that reads a subdomain and binds the current tenant into the container. It is appended to the global middleware stack in `bootstrap/app.php`. A second middleware, `LogRequestContext`, is assigned to the `api` group and writes the tenant ID into every log line.
+
+In production, `LogRequestContext` occasionally logs a null tenant. Locally it always works. The team assumes a caching problem and spends a day on configuration.
+
+The actual cause is ordering. The `api` group middleware runs before the globally appended `ResolveTenant` in their configuration, so the logger sees an unbound tenant. The fix is one line: prepend `ResolveTenant` to the global stack, or move `LogRequestContext` after it. But the fix is only obvious if you know the pipeline order and which stack wraps which.
+
+A second incident in the same release: an exception inside a queued job is reported but never rendered, because the job runs in a worker with no HTTP kernel and no exception renderer. The developer expected the same behaviour as a controller. Different lifecycle, different failure handling.
+
+Both incidents are lifecycle incidents. The framework was behaving exactly as designed; the mental model was wrong.
+
+<Callout variant="insight" title="Middleware is an onion, not a list">
+  Global middleware wraps the entire router. Group middleware wraps only the routes in that group. Route middleware wraps a single route. The request travels inward through each layer and the response travels back out, which is why a middleware can modify both directions.
+</Callout>
+
+## The full HTTP path
+
+Here is the sequence for a typical Laravel 11/12 request:
+
+<FlowDiagram
+  title="From web server to response"
+  steps={[
+    { title: "Web server", detail: "Nginx or Apache forwards the request to public/index.php." },
+    { title: "public/index.php", detail: "Checks maintenance mode, loads Composer, builds the app, captures the request." },
+    { title: "HTTP kernel", detail: "Bootstraps configuration, environment, providers, routes and facades." },
+    { title: "Global middleware", detail: "Wraps the router: trusted proxies, CORS, maintenance, request context." },
+    { title: "Router", detail: "Matches the route, resolves bindings, collects route and group middleware." },
+    { title: "Route middleware", detail: "Auth, throttling, tenant resolution, validation-adjacent concerns." },
+    { title: "Controller / handler", detail: "Executes application code and returns a response or throws." },
+    { title: "Response path", detail: "Response travels back through middleware; terminable middleware runs after send." },
+    { title: "Send and terminate", detail: "The response is sent, then terminable middleware and termination callbacks run." },
+  ]}
+  caption="Everything before the router is shared across routes. Everything after the router is specific to the matched route."
+/>
+
+Each stage deserves a closer look, especially the ones where teams place logic in the wrong place.
+
+## Stage 1: the front controller
+
+```php title="public/index.php"
+<?php
+
+use Illuminate\Foundation\Application;
+use Illuminate\Http\Request;
+
+define('LARAVEL_START', microtime(true));
+
+if (file_exists($maintenance = __DIR__ . '/../storage/framework/maintenance.php')) {
+    require $maintenance;
+}
+
+require __DIR__ . '/../vendor/autoload.php';
+
+/** @var Application $app */
+$app = require_once __DIR__ . '/../bootstrap/app.php';
+
+$app->handleRequest(Request::capture());
+```
+
+`Request::capture()` builds a Symfony request from PHP superglobals. `handleRequest()` delegates to the HTTP kernel, sends the response and runs termination. The front controller itself holds almost no logic, which is deliberate: it is the least testable part of the stack.
+
+The maintenance check happens before the framework loads. That is why `php artisan down` works even when the application is broken: the maintenance file is a plain PHP script that short-circuits boot.
+
+## Stage 2: the HTTP kernel
+
+The HTTP kernel is the conductor. In Laravel 11/12 it is resolved from the container rather than written in `app/Http/Kernel.php`, but its job is unchanged:
+
+1. **Bootstrap the application.** Load configuration, handle environment detection, register facades, discover providers, boot providers.
+2. **Build the middleware pipeline.** Global middleware first, then the router's route-specific middleware.
+3. **Dispatch the request.** The pipeline's final destination is the router.
+4. **Handle the response.** Send it and run terminable middleware.
+5. **Handle exceptions.** Catch throwables from any stage, report and render them.
+
+The bootstrap steps are a named list:
+
+```text
+LoadEnvironmentVariables
+LoadConfiguration
+HandleExceptions
+RegisterFacades
+RegisterProviders
+BootProviders
+```
+
+<Callout variant="note" title="Bootstrapping is idempotent per process">
+  The kernel tracks whether the application has booted. In a normal PHP-FPM request the process starts fresh, so boot happens once. Under Octane, the application boots once and is reused for many requests; that changes what may be cached in properties and is the source of most Octane bugs.
+</Callout>
+
+If you want to observe this, listen for the framework events:
+
+```php title="app/Providers/AppServiceProvider.php (diagnostic snippet)"
+use Illuminate\Foundation\Events\Bootstrapping;
+use Illuminate\Foundation\Events\Booted;
+
+public function boot(): void
+{
+    Event::listen(Bootstrapping::class, fn () => logger('bootstrapping'));
+    Event::listen(Booted::class, fn () => logger('booted'));
+}
+```
+
+Remove the listeners after the investigation. They are a teaching tool, not production instrumentation.
+
+## Stage 3: providers register, then boot
+
+Providers are the application's extension points. All providers register before any provider boots, and that ordering is the most important rule in the bootstrap:
+
+```text
+register() on every provider, in order
+boot() on every provider, in order
+```
+
+This split exists so that a provider can bind a service in `register()` without caring whether another provider has already booted. Booting is where you may safely assume every binding exists.
+
+```php title="app/Providers/DomainServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Providers;
+
+use App\Domain\Inventory\StockLedger;
+use App\Domain\Inventory\Contracts\Ledger;
+use App\Domain\Pricing\PriceCalculator;
+use Illuminate\Support\ServiceProvider;
+
+final class DomainServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->bind(Ledger::class, StockLedger::class);
+        $this->app->singleton(PriceCalculator::class);
+    }
+
+    public function boot(): void
+    {
+        // Safe: every provider has registered by now.
+        Model::preventLazyLoading(! $this->app->isProduction());
+    }
+}
+```
+
+Provider order is determined by `bootstrap/providers.php` for application providers and by package discovery for package providers. If provider A boots before provider B and depends on B's boot-time side effect, you have an ordering bug that will surface unpredictably when a package is added. The fix is not to reorder providers; it is to remove the dependency. Bind in `register()`, and if boot-time work is required, do it in a way that does not assume another provider has booted.
+
+<Callout variant="warning" title="Never resolve services in register()">
+  Resolving a service in `register()` forces its construction before all bindings exist. It often appears to work, then breaks when a provider moves or a package is added. Register bindings; resolve in `boot()` or later.
+</Callout>
+
+## Stage 4: global middleware
+
+Global middleware runs for every request, before routing. Laravel's defaults include trusted proxies, CORS handling, maintenance mode and request body parsing. Application middleware appended globally should be genuinely universal: request IDs, tenant resolution, structured logging context.
+
+```php title="bootstrap/app.php (excerpt)"
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->prepend(AssignRequestId::class);
+    $middleware->append(ResolveTenant::class);
+    $middleware->alias([
+        'tenant' => EnsureTenant::class,
+        'role' => EnsureRole::class,
+    ]);
+})
+```
+
+`prepend` puts a middleware at the outside of the stack; `append` puts it inside. The distinction matters when one middleware depends on another's effect. A request-ID middleware should usually be outermost so every log line, including one from a failing tenant resolver, carries the ID.
+
+Middleware is not a place for business logic. It is a place for cross-cutting request concerns: authentication, authorization gates, rate limiting, locale selection, context binding, response headers. If a middleware needs to know what the controller will do, it belongs closer to the controller or inside it.
+
+<LayerDiagram
+  title="Middleware layers around a route"
+  layers={[
+    {
+      title: "Global: AssignRequestId",
+      detail: "outermost, always runs",
+      items: ["request id", "timing", "structured context"],
+    },
+    {
+      title: "Global: ResolveTenant",
+      detail: "bind tenant before routing",
+      items: ["subdomain lookup", "container binding", "connection switch"],
+    },
+    {
+      title: "Group: api",
+      detail: "applies to routes in the group",
+      items: ["throttle", "auth:sanctum", "force-json"],
+    },
+    {
+      title: "Route: can:update,product",
+      detail: "single route",
+      items: ["policy check", "route model binding"],
+    },
+    {
+      title: "Handler",
+      detail: "controller or closure",
+      items: ["validation", "application service", "response"],
+    },
+  ]}
+  caption="A request enters from the top and a response exits from the bottom. Each layer may inspect and modify both directions."
+/>
+
+## Stage 5: routing and route model binding
+
+The router matches the request against the route collection. During the match it:
+
+1. **Selects the route** by method and URI, honoring route ordering.
+2. **Extracts parameters** from the URI pattern.
+3. **Resolves implicit bindings** by type-hinting models.
+4. **Collects middleware** from the route, its group and the global stack.
+5. **Runs the route's `bindingFields` and scoped bindings** if configured.
+
+Implicit binding is convenient and easy to misuse. By default, a missing model produces a 404. That is usually correct for a public resource, but wrong for a nested resource that must also verify tenancy:
+
+```php title="routes/api.php"
+Route::get('/tenants/{tenant}/products/{product}', ShowProduct::class)
+    ->scopeBindings();
+```
+
+`scopeBindings()` tells Laravel to resolve the child within the parent's relationship, so a product from another tenant cannot be addressed by URL. Without it, `/tenants/1/products/99` resolves product 99 regardless of tenant, and authorization becomes the only guard. Use scoped bindings for nested resources; it removes a whole class of cross-tenant bugs.
+
+<Callout variant="danger" title="Route order is behavior">
+  Laravel matches routes in registration order. A wildcard route registered before a specific one will swallow it. This is a common cause of "the route exists but the wrong controller runs." Run `php artisan route:list` and read the order, not just the URIs.
+</Callout>
+
+## Stage 6: the controller and the application
+
+The controller receives the resolved request and bound models. Its job is transport adaptation:
+
+- Validate input (usually via a form request).
+- Authorize (policy, gate or form request).
+- Call one application service or action.
+- Translate the result into a response.
+
+Everything expensive and business-specific belongs behind that call. The lifecycle does not care how you structure the inside, but the boundary does: a controller that talks to Eloquent, dispatches jobs, sends mail and formats JSON is a controller that cannot be reused by a console command or a queue job.
+
+```php title="app/Http/Controllers/Api/ReserveStockController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Api;
+
+use App\Domain\Inventory\Actions\ReserveStock;
+use App\Http\Requests\ReserveStockRequest;
+use App\Http\Resources\ReservationResource;
+use Illuminate\Http\JsonResponse;
+
+final class ReserveStockController
+{
+    public function __invoke(ReserveStockRequest $request, ReserveStock $reserve): JsonResponse
+    {
+        $reservation = $reserve(
+            product: $request->product(),
+            quantity: $request->integer('quantity'),
+            operator: $request->user(),
+        );
+
+        return ReservationResource::make($reservation)
+            ->response()
+            ->setStatusCode(201);
+    }
+}
+```
+
+A single-action controller makes the lifecycle easy to reason about: one request, one use case, one response.
+
+## Stage 7: the response path
+
+The response is not sent immediately. It travels back out through the middleware stack, and each middleware may modify it:
+
+- Add security headers.
+- Attach a request ID.
+- Compress or transform the body.
+- Record timing metrics.
+
+Only after the full stack unwinds does the kernel send the response. This is why a middleware that sets a header must run on the way out, and why an exception thrown during response handling still goes through the exception handler.
+
+## Stage 8: termination
+
+After the response is sent, Laravel runs terminable middleware and termination callbacks. This is the place for work that should not delay the user:
+
+```php title="app/Http/Middleware/RecordRequestMetrics.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+final class RecordRequestMetrics
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $request->attributes->set('started_at', hrtime(true));
+
+        return $next($request);
+    }
+
+    public function terminate(Request $request, Response $response): void
+    {
+        $startedAt = $request->attributes->get('started_at');
+        $durationMs = (hrtime(true) - $startedAt) / 1_000_000;
+
+        Metrics::histogram('http.request.duration_ms', $durationMs, [
+            'route' => $request->route()?->getName() ?? 'unmatched',
+            'status' => $response->getStatusCode(),
+        ]);
+    }
+}
+```
+
+Termination runs after the client has the response. That makes it suitable for metrics and logging, and unsuitable for anything the response depends on. Under FastCGI the connection may already be closed, so do not assume the user will see the result.
+
+<Callout variant="warning" title="Termination is not a queue">
+  Terminable middleware runs in the same process after the response. It is not durable: if the process dies, the work is lost. For anything that must happen, dispatch a job. Use termination for observability, not for business effects.
+</Callout>
+
+## Exceptions in the lifecycle
+
+An exception can be thrown at any stage. The kernel's exception handling wraps the entire pipeline:
+
+1. **Report** the throwable through the exception handler's `report` path: logging, Sentry, Slack.
+2. **Render** it into an HTTP response, using a custom renderer if one is registered.
+3. **Return** the response through the remaining middleware, so headers and CORS still apply.
+
+Configuration lives in `bootstrap/app.php` in Laravel 11/12:
+
+```php title="bootstrap/app.php (excerpt)"
+->withExceptions(function (Exceptions $exceptions) {
+    $exceptions->render(function (StockConflict $e, Request $request) {
+        return response()->json([
+            'error' => 'stock_conflict',
+            'message' => $e->getMessage(),
+        ], 409);
+    });
+
+    $exceptions->report(function (SupplierTimeout $e) {
+        report($e); // or send to a dedicated channel
+    });
+
+    $exceptions->dontReport([InvalidSignature::class]);
+    $exceptions->shouldRenderJsonWhen(fn (Request $request) => $request->is('api/*'));
+})
+```
+
+Three rules keep exception handling predictable:
+
+- **Report once.** Do not log in the controller and again in the handler.
+- **Render by contract, not by accident.** API clients deserve a stable JSON shape, not a stack trace in debug mode.
+- **Do not swallow.** A catch that logs and returns `null` hides a failure from the layer above. Catch only what you can handle.
+
+## Console and queue lifecycles
+
+The HTTP path is the most familiar, but two other runners share the same application:
+
+| Concern | HTTP | Console | Queue |
+| --- | --- | --- | --- |
+| Entry point | `public/index.php` | `artisan` | `artisan queue:work` |
+| Request object | Symfony `Request` | `ArgvInput` | Serialized job payload |
+| Middleware | HTTP pipeline | None | Job middleware |
+| Exception rendering | HTTP response | Console output and exit code | Failed-job handling and retries |
+| State lifetime | One request per process (FPM) | One command per process | Many jobs per worker process |
+| Termination | Terminable middleware | Command `finally` | Worker loop |
+
+The queue worker is the one that surprises people. It boots the application once and processes jobs in a loop. That means singleton state persists across jobs, static caches grow, and a job that leaves a database transaction open can poison the next job. Octane has the same shape for HTTP and adds concurrency.
+
+```php title="app/Jobs/SyncSupplierCatalog.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Jobs;
+
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+
+final class SyncSupplierCatalog implements ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 3;
+    public int $backoff = 30;
+
+    public function __construct(private readonly string $supplierId)
+    {
+    }
+
+    public function handle(CatalogImporter $importer): void
+    {
+        $importer->sync($this->supplierId);
+    }
+}
+```
+
+The job receives dependencies through the container when it is handled, not when it is dispatched. Keep the constructor payload small and serializable; a job that captures a model instance instead of its key will fail when the model is deleted or the payload schema changes.
+
+<Callout variant="note" title="The same container, a different request">
+  A job's `handle` method is resolved like a controller method: the container injects the arguments it knows, and the serialized payload fills the rest. That is convenient, and it is why long-running workers need explicit state hygiene.
+</Callout>
+
+## Placing a breakpoint
+
+You rarely need a debugger to trace the lifecycle. These are enough:
+
+```bash
+# What routes exist, in match order
+php artisan route:list -v
+
+# What the application thinks its environment is
+php artisan about
+
+# What providers are registered and when they boot
+php artisan event:list | grep -i boot
+```
+
+For finer detail, place a log line in a middleware and compare timestamps:
+
+```php
+logger('middleware', ['name' => static::class, 't' => microtime(true)]);
+```
+
+If two middleware logs appear in an order you did not expect, the registration order is the cause, not the framework.
+
+<Hint title="Read the kernel source once">
+  `Illuminate\Foundation\Http\Kernel::handle()` is about twenty lines. It calls `sendRequestThroughRouter()`, which bootstraps, builds the pipeline and dispatches. Reading it once removes most of the mystery and shows exactly where `bootstrap()` and the pipeline are invoked.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Thin controllers, application services",
+      strengths: "Reusable by HTTP, console and jobs; testable without the framework",
+      costs: "More classes and an explicit boundary to maintain",
+      useWhen: "Any application with more than trivial logic",
+    },
+    {
+      approach: "Fat controllers",
+      strengths: "Fast to write; everything visible in one place",
+      costs: "Duplicated logic, hard to test, impossible to reuse in a job",
+      useWhen: "A prototype you intend to delete",
+    },
+    {
+      approach: "Logic in middleware",
+      strengths: "Centralises cross-cutting concerns",
+      costs: "Hidden control flow; hard to test in isolation; ordering bugs",
+      useWhen: "Genuinely request-wide concerns only",
+    },
+    {
+      approach: "Terminable middleware for side effects",
+      strengths: "Does not delay the response",
+      costs: "Lost on process death; not durable; surprising during tests",
+      useWhen: "Metrics and logging, never business effects",
+    },
+    {
+      approach: "Explicit exception renderers",
+      strengths: "Stable error contracts; one place to change",
+      costs: "Requires discipline to keep rendering out of controllers",
+      useWhen: "Any API with external consumers",
+    },
+  ]}
+  caption="The lifecycle gives you hooks. The design question is which hook owns which responsibility."
+/>
+
+## Common mistakes
+
+- **Appending context middleware before the middleware that establishes the context.** Order is behaviour; read the stack.
+- **Resolving services in a provider's `register()`.** Bind there; resolve in `boot()` or later.
+- **Assuming all providers have booted when yours registers.** They have not.
+- **Putting business rules in middleware.** It hides the rule from the use case and from the console.
+- **Using terminable middleware for durable work.** The process may die after the response.
+- **Catching exceptions in a controller and returning a generic 500.** Let the handler render a contract, or catch a specific domain exception.
+- **Forgetting scoped route bindings on nested resources.** It creates cross-tenant access paths.
+- **Testing a controller by calling the method directly.** You skip the lifecycle that defines its behaviour; use a feature test.
+- **Assuming a queue worker resets state per job.** It does not; singletons and static state persist.
+
+## Testing lifecycle assumptions
+
+A lifecycle bug is best caught by a test that exercises the real pipeline:
+
+```php title="tests/Feature/RequestContextTest.php"
+<?php
+
+use App\Models\Tenant;
+use App\Models\User;
+
+it('binds the tenant before logging context', function () {
+    $tenant = Tenant::factory()->create(['slug' => 'acme']);
+    $user = User::factory()->for($tenant)->create();
+
+    $this->actingAs($user)
+        ->getJson('http://acme.example.test/api/v1/products')
+        ->assertOk();
+});
+```
+
+The test uses the real hostname so tenant resolution runs, the real middleware stack so ordering is exercised, and the real router so route registration is proven. A unit test of `ResolveTenant` would not catch a stack-ordering problem.
+
+For the queue path, test the job through the worker semantics:
+
+```php
+it('processes the job through the queue', function () {
+    Queue::fake();
+
+    SyncSupplierCatalog::dispatch('supplier-1');
+
+    Queue::assertPushed(SyncSupplierCatalog::class);
+});
+```
+
+And separately prove execution:
+
+```php
+it('imports the catalog when handled', function () {
+    (new SyncSupplierCatalog('supplier-1'))->handle($this->app->make(CatalogImporter::class));
+
+    $this->assertDatabaseCount('catalog_items', 12);
+});
+```
+
+Dispatch assertions and execution tests cover different risks; the lifecycle boundary is where they meet.
+
+<Exercise title="Trace a real request" difficulty="warm-up">
+  Add temporary logging to a global middleware, a route middleware and a controller. Make one request and list the order in which the lines appear. Then explain why the response-path logs appear in reverse order.
+</Exercise>
+
+<Exercise title="Fix a middleware ordering bug" difficulty="applied">
+  Create two middleware, one that sets a request attribute and one that reads it. Append them in the wrong order and write a feature test that fails. Move the producer to `prepend` or the consumer after it, and confirm the test passes without changing the consumer's code.
+</Exercise>
+
+<Challenge
+  title="Diagram the RetailOS lifecycle"
+  deliverables={[
+    "A sequence diagram from web server to response, including global, group and route middleware",
+    "A table of every place a side effect can occur and whether it is durable",
+    "A short note on where a tenant, a request ID and a metrics timer belong, with justification",
+  ]}
+>
+  Include the console and queue variants in the diagram. Mark the points where an exception can escape and where it is rendered. The diagram should let a new engineer answer "where does this code run?" without opening the framework.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="When does a service provider's `boot()` method run relative to other providers?"
+  options={[
+    "Before any provider registers.",
+    "Immediately after its own `register()`, before the next provider registers.",
+    "After every provider has registered, in provider order.",
+    "Only when a service from that provider is first resolved.",
+  ]}
+  answer={2}
+  explanation="Laravel registers all providers first, then boots them all in order. This guarantees that a provider's boot method can rely on every other provider's bindings existing. Deferred providers are a separate optimisation."
+/>
+
+<KnowledgeCheck
+  question="A middleware appends a header to the response. Where does that code run?"
+  options={[
+    "Before the router, on the way in only.",
+    "After the controller returns, on the way out through the stack.",
+    "After the response is sent to the client.",
+    "Only if the controller throws.",
+  ]}
+  answer={1}
+  explanation="The middleware's `handle` wraps `$next($request)`. Code after that call runs as the response travels back out. Terminable middleware runs after the response is sent; modifying the response must happen before that."
+/>
+
+<KnowledgeCheck
+  question="Why can a queue worker see stale singleton state across jobs?"
+  options={[
+    "Jobs share one PHP request object.",
+    "The worker boots the application once and processes many jobs in the same process, so singleton and static state persist.",
+    "Laravel caches job results.",
+    "The queue driver reuses containers between jobs.",
+  ]}
+  answer={1}
+  explanation="A worker is a long-lived process. Singletons, static properties and open resources persist between jobs. Reset or scope state explicitly, and prefer `scoped` bindings where available."
+/>
+
+<KnowledgeCheck
+  question="What does `scopeBindings()` on a nested route change?"
+  options={[
+    "It caches the bound models.",
+    "It resolves the child model within the parent's relationship, preventing cross-tenant access by URL.",
+    "It disables implicit binding.",
+    "It adds authorization automatically.",
+  ]}
+  answer={1}
+  explanation="Scoped bindings constrain the child lookup to the parent relationship. Without them, a child ID from another parent can resolve, leaving authorization as the only guard. They do not replace policies."
+/>
+
+## Summary
+
+The request lifecycle is a fixed assembly line with named stations. The front controller captures the request, the kernel bootstraps configuration and providers, global middleware wraps the router, routing selects a handler and collects more middleware, the controller executes application code, and the response unwinds back through the stack before termination.
+
+Most lifecycle bugs are placement bugs. Context established too late, services resolved too early, durable work placed in a terminable hook, business logic hidden in middleware. Once you can name the station, the fix is usually a one-line move. The rest of this module goes deeper into the two stations that cause the most confusion: the container and the providers.
+
+<KeyTakeaways
+  items={[
+    "A request passes through the front controller, kernel bootstrap, global middleware, router, route middleware, handler and response path.",
+    "Providers all register before any provider boots; resolve services after registration.",
+    "Middleware is an onion: global wraps group wraps route, and responses unwind in reverse.",
+    "Scoped route bindings constrain nested resources to their parent and close cross-tenant gaps.",
+    "Exceptions are reported and rendered by the kernel's handler, configured in `bootstrap/app.php`.",
+    "Console and queue runners share the application but not the HTTP lifecycle; queue workers keep state across jobs.",
+    "Terminable middleware is for observability, not durable business effects.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Lifecycle](https://laravel.com/docs/lifecycle) and [Middleware](https://laravel.com/docs/middleware)
+- Laravel docs: [Routing](https://laravel.com/docs/routing) — route groups, bindings and scoped bindings
+- Laravel docs: [Errors and logging](https://laravel.com/docs/errors)
+- Laravel docs: [Queues](https://laravel.com/docs/queues) — workers, retries and failed jobs
+- Laravel source: [`Illuminate\Foundation\Http\Kernel`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/Http/Kernel.php)
+- Laravel source: [`Illuminate\Routing\Pipeline`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Routing/Pipeline.php)
+- Book: *Laravel: Up & Running* by Matt Stauffer — request lifecycle and middleware chapters

@@ -8,7 +8,7 @@
   "description": "Consumers depend on contracts, not controllers. This module designs RetailOS's API surface: resource modelling, response shapes, filtering, pagination, error semantics, versioning and OpenAPI documentation generated from the implementation.",
   "level": "intermediate",
   "estimatedHours": 10,
-  "status": "outline",
+  "status": "available",
   "prerequisites": [
     "Module 06 — Eloquent ORM and Query Builder",
     "Module 08 — Authorization and Access Control"
@@ -17,7 +17,7 @@
   "objectives": [
     "Design resource-oriented endpoints with stable identifiers and relationships.",
     "Shape responses with API resources and avoid leaking persistence details.",
-    "Implement pagination, filtering, sorting and sparse fields safely.",
+    "Implement pagination, filtering and sparse fields safely.",
     "Document and version an API without breaking existing clients."
   ],
   "topics": [
@@ -38,12 +38,38 @@
       "title": "Resource Modeling and URI Design",
       "summary": "Model nouns, relationships and actions without turning the API into an RPC dump.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Design stable resource identifiers and nested routes.",
         "Distinguish actions from resources deliberately.",
         "Avoid leaking database structure through URLs."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "resources",
+        "URI design",
+        "nested routes",
+        "opaque identifiers",
+        "outcome resources"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Resource controllers",
+          "url": "https://laravel.com/docs/controllers#resource-controllers"
+        },
+        {
+          "label": "Laravel — Routing",
+          "url": "https://laravel.com/docs/routing"
+        },
+        {
+          "label": "RFC 9110 — HTTP semantics",
+          "url": "https://www.rfc-editor.org/rfc/rfc9110"
+        },
+        {
+          "label": "Microsoft — REST API design",
+          "url": "https://learn.microsoft.com/en-us/azure/architecture/best-practices/api-design"
+        }
       ]
     },
     {
@@ -52,12 +78,38 @@
       "title": "API Resources and Response Shapes",
       "summary": "Control exactly what leaves the application boundary.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Use resources and resource collections consistently.",
         "Shape relationships and conditional attributes.",
         "Prevent accidental field exposure."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "API resources",
+        "response shapes",
+        "eager loading",
+        "conditional attributes",
+        "pagination envelope"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Eloquent resources",
+          "url": "https://laravel.com/docs/eloquent-resources"
+        },
+        {
+          "label": "Laravel — Resource collections",
+          "url": "https://laravel.com/docs/eloquent-resources#resource-collections"
+        },
+        {
+          "label": "Laravel — Conditional relationships",
+          "url": "https://laravel.com/docs/eloquent-resources#conditional-relationships"
+        },
+        {
+          "label": "JSON:API — Specification",
+          "url": "https://jsonapi.org/format/"
+        }
       ]
     },
     {
@@ -66,12 +118,38 @@
       "title": "Pagination, Filtering and Sorting",
       "summary": "Design list endpoints that stay fast and predictable at scale.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Choose offset, cursor and keyset pagination appropriately.",
         "Validate and constrain filter and sort inputs.",
         "Keep list responses index-friendly."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "offset pagination",
+        "cursor pagination",
+        "keyset pagination",
+        "filter allow-lists",
+        "query plans"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Pagination",
+          "url": "https://laravel.com/docs/pagination"
+        },
+        {
+          "label": "Laravel — Cursor pagination",
+          "url": "https://laravel.com/docs/pagination#cursor-pagination"
+        },
+        {
+          "label": "PostgreSQL — EXPLAIN",
+          "url": "https://www.postgresql.org/docs/current/sql-explain.html"
+        },
+        {
+          "label": "Use The Index, Luke — Pagination",
+          "url": "https://use-the-index-luke.com/no-offset"
+        }
       ]
     },
     {
@@ -80,12 +158,38 @@
       "title": "Error Contracts and Problem Details",
       "summary": "Give clients machine-readable, stable failures.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Define a consistent error envelope and validation format.",
         "Map domain failures to HTTP status codes without ambiguity.",
         "Include correlation identifiers for support."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "error envelope",
+        "Problem Details",
+        "status mapping",
+        "validation errors",
+        "request id"
+      ],
+      "references": [
+        {
+          "label": "RFC 9457 — Problem Details",
+          "url": "https://www.rfc-editor.org/rfc/rfc9457"
+        },
+        {
+          "label": "Laravel — Error handling",
+          "url": "https://laravel.com/docs/errors"
+        },
+        {
+          "label": "Laravel — Validation",
+          "url": "https://laravel.com/docs/validation"
+        },
+        {
+          "label": "OWASP — Error handling",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html"
+        }
       ]
     },
     {
@@ -94,12 +198,38 @@
       "title": "Versioning and API Evolution",
       "summary": "Change APIs without a flag day.",
       "durationMinutes": 35,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Compare URI, header and media-type versioning.",
         "Use additive evolution and deprecation windows.",
         "Detect breaking changes before release."
+      ],
+      "file": "lesson-05.mdx",
+      "relatedConcepts": [
+        "breaking changes",
+        "URI versioning",
+        "deprecation",
+        "sunset headers",
+        "OpenAPI diff"
+      ],
+      "references": [
+        {
+          "label": "RFC 8594 — Sunset header",
+          "url": "https://www.rfc-editor.org/rfc/rfc8594"
+        },
+        {
+          "label": "RFC 9745 — Deprecation header",
+          "url": "https://www.rfc-editor.org/rfc/rfc9745"
+        },
+        {
+          "label": "oasdiff — Breaking changes",
+          "url": "https://github.com/oasdiff/oasdiff"
+        },
+        {
+          "label": "Microsoft — API versioning",
+          "url": "https://learn.microsoft.com/en-us/azure/architecture/best-practices/api-design#versioning-a-restful-web-api"
+        }
       ]
     },
     {
@@ -108,12 +238,38 @@
       "title": "OpenAPI and Living Documentation",
       "summary": "Generate documentation that cannot drift from the code.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Describe resources, schemas and errors in OpenAPI.",
         "Generate and validate the specification in CI.",
         "Publish interactive documentation for consumers."
+      ],
+      "file": "lesson-06.mdx",
+      "relatedConcepts": [
+        "OpenAPI",
+        "schema components",
+        "contract tests",
+        "spec diff",
+        "API reference"
+      ],
+      "references": [
+        {
+          "label": "OpenAPI — Specification 3.1",
+          "url": "https://spec.openapis.org/oas/latest.html"
+        },
+        {
+          "label": "Laravel — Scramble",
+          "url": "https://scramble.dedoc.co/"
+        },
+        {
+          "label": "League — OpenAPI PSR-7 validation",
+          "url": "https://github.com/thephpleague/openapi-psr7-validator"
+        },
+        {
+          "label": "Scalar — API reference",
+          "url": "https://scalar.com/"
+        }
       ]
     }
   ],

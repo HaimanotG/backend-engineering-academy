@@ -1,0 +1,496 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A user who is authorized in one organization is not authorized in another. That sentence sounds obvious, yet cross-tenant access is the most common serious bug in multi-tenant applications, because authorization code often checks a capability against the *current* context and never compares it to the *resource's* context.
+
+This lesson is about that comparison. You will learn where the resource's tenant comes from, why ambient context is the wrong authority, how nested resources and bulk operations create bypasses, and how to give platform staff cross-tenant access without turning it into an invisible superpower.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Combine capability checks with a tenant match on every decision.
+- Identify policies that read ambient context instead of the model.
+- Close nested-resource and bulk-operation bypasses.
+- Implement audited platform support access.
+- Use scoped bindings and database filters as defence in depth.
+- Test cross-tenant access for every protected route.
+
+## The real-world problem: the admin in one tenant, the viewer in another
+
+RetailOS has organization-scoped routes:
+
+```php
+Route::get('/organizations/{organization}/orders/{order}', [OrderController::class, 'show']);
+Route::put('/organizations/{organization}/orders/{order}', [OrderController::class, 'update']);
+```
+
+Middleware resolves `{organization}`, verifies the user's membership, and sets the current tenant. The policy checks the capability:
+
+```php
+public function update(User $user): bool
+{
+    return $user->can('orders.update'); // resolves in the CURRENT tenant
+}
+```
+
+A user is an admin in organization A and a viewer in organization B. They send:
+
+```text
+PUT /organizations/A/orders/{order-belonging-to-B}
+```
+
+The middleware verifies membership in A. The policy checks `orders.update` in A, which is true. The model was bound by ID without tenant scoping, so it is B's order. The update succeeds. The user has viewer rights in B but wrote to B's data using their admin rights in A.
+
+The bug is not in the permission system. It is that the decision never compared the route tenant to the model's tenant.
+
+<Callout variant="insight" title="The resource owns its tenant">
+  A policy must authorize against the context the resource belongs to, and then confirm that context is the one the request is allowed to act in. Ambient context is what the request claims; the model is what is true.
+</Callout>
+
+## The three-part decision
+
+A safe tenant-aware check has three parts:
+
+1. **Membership:** the authenticated user belongs to the resource's organization.
+2. **Capability:** the user holds the permission in that organization.
+3. **Context match:** the request's resolved organization equals the resource's organization (or the route is explicitly cross-tenant for a platform action).
+
+```php title="app/Policies/PurchaseOrderPolicy.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Policies;
+
+use App\Models\PurchaseOrder;
+use App\Models\User;
+use App\Support\TenantContext;
+
+final class PurchaseOrderPolicy
+{
+    public function __construct(private readonly TenantContext $tenant)
+    {
+    }
+
+    public function update(User $user, PurchaseOrder $order): bool
+    {
+        return $this->sameTenant($order)
+            && $user->belongsToOrganization($order->organization_id)
+            && $user->canInOrganization('orders.update', $order->organization_id)
+            && $order->status === 'draft';
+    }
+
+    private function sameTenant(PurchaseOrder $order): bool
+    {
+        return $this->tenant->id() === $order->organization_id;
+    }
+}
+```
+
+`canInOrganization()` is deliberate: it checks the capability against the *resource's* organization, not whatever the session last selected. If the user is a viewer in B, the check fails even though the route is under A.
+
+<Callout variant="warning" title="Do not resolve permissions from the session inside a policy">
+  A policy receives the model; it should derive the tenant from the model and verify it against the request context. Reading `session('organization_id')` or a user's `current_organization_id` reintroduces the ambient-context bug.
+</Callout>
+
+## Scoped route binding
+
+The first line of defence is to make the wrong resource unaddressable:
+
+```php
+Route::get('/organizations/{organization}/orders/{order}', [OrderController::class, 'show'])
+    ->scopeBindings();
+```
+
+With scoped bindings, `{order}` resolves only if it belongs to `{organization}`. A request for A's URL with B's order becomes a 404 before the controller runs. The policy still checks membership and capability, but the addressable set is already correct.
+
+For nested resources, scope every level:
+
+```php
+Route::apiResource('organizations.purchase-orders.lines', OrderLineController::class)
+    ->scoped();
+```
+
+A line must belong to the order, and the order must belong to the organization. Without scoping, an attacker can mix valid parents and children from different tenants.
+
+<Callout variant="danger" title="Unscoped nested routes are an IDOR generator">
+  `/organizations/A/orders/{orderB}/lines/{lineB}` is a valid URL if each segment exists somewhere. Scoped bindings refuse the combination. Add them to every nested resource, not just the ones you think are sensitive.
+</Callout>
+
+## Nested resources and indirect access
+
+Not every authorization check sees the top-level model. Common indirect paths:
+
+- **Child resources:** a line item, attachment or comment. Resolve the parent and check the parent's tenant, then confirm the child belongs to that parent.
+- **Downloads and exports:** a signed URL can outlive the authorization that created it. Check the policy when generating the URL and keep the lifetime short.
+- **Bulk operations:** a request with a list of IDs must authorize each item, not the first one.
+- **Search and autocomplete:** results can leak existence across tenants even when detail pages are protected. Filter the query by tenant.
+
+```php title="app/Http/Controllers/OrderLineController.php (excerpt)"
+public function update(UpdateOrderLine $request, PurchaseOrder $order, OrderLine $line): OrderLineResource
+{
+    $this->authorize('update', $order);
+    abort_unless($line->purchase_order_id === $order->id, 404);
+
+    $line->update($request->validated());
+
+    return OrderLineResource::make($line);
+}
+```
+
+The `abort_unless` is not redundant with route scoping: it is the check that survives a refactor that removes `->scoped()`.
+
+## Bulk operations
+
+Bulk endpoints are where per-item checks are most often skipped:
+
+```php title="app/Actions/CancelOrders.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Actions;
+
+use App\Models\PurchaseOrder;
+use App\Models\User;
+use Illuminate\Support\Facades\Gate;
+
+final class CancelOrders
+{
+    /** @param list<int> $orderIds */
+    public function __invoke(User $user, array $orderIds): int
+    {
+        $orders = PurchaseOrder::query()
+            ->whereIn('id', $orderIds)
+            ->get();
+
+        $cancelled = 0;
+
+        foreach ($orders as $order) {
+            Gate::forUser($user)->authorize('cancel', $order);
+
+            $order->update(['status' => 'cancelled']);
+            $cancelled++;
+        }
+
+        return $cancelled;
+    }
+}
+```
+
+Two details:
+
+- **Resolve, then authorize each model.** Do not authorize on the first ID and assume the rest are the same tenant.
+- **Fail closed on missing IDs.** If an ID is not found or not visible, the whole request should fail rather than silently skip it, unless the product explicitly defines partial success.
+
+`Gate::forUser($user)` makes the actor explicit, which matters in jobs, console commands and tests where there is no authenticated request.
+
+## Platform administrators
+
+Support and platform staff genuinely need cross-tenant access. The design goal is to make it a capability, not a bypass:
+
+```php title="app/Policies/PurchaseOrderPolicy.php (excerpt)"
+public function before(User $user, string $ability): ?bool
+{
+    if (! $user->hasActiveCapability('platform.support.access')) {
+        return null;
+    }
+
+    if (! in_array($ability, ['view', 'viewAny'], true)) {
+        return null; // writes require a separate, rarer grant
+    }
+
+    return true;
+}
+```
+
+This still bypasses the tenant match for reads. That is acceptable only because:
+
+- The capability is named, time-bound and approved.
+- Reads are audited with actor, effective tenant and reason.
+- Writes are not covered.
+- The customer can see support access where the contract requires it.
+
+A better version records the override in the policy itself rather than relying on the controller to log it. If the audit is separate from the decision, someone will add a new caller and forget it.
+
+<Callout variant="note" title="Impersonation needs two identities">
+  When support impersonates a customer, record both the impersonator and the effective user on every action. Auditing only the effective user makes the support engineer invisible; auditing only the impersonator loses what was actually done.
+</Callout>
+
+## Defence in depth
+
+Authorization in the application is necessary but not sufficient. Add layers that fail closed if a policy is missed:
+
+- **Global scope on tenant-owned models.** Every query is filtered by the request tenant. This is not authorization — it is a safety net — but it prevents a forgotten `where` from returning other tenants' rows.
+- **Database row-level security.** PostgreSQL RLS enforces predicates at the database, independent of the ORM. It is strong and operationally demanding; use it where the data is sensitive enough.
+- **Scoped bindings.** Wrong combinations 404 before the controller.
+- **Separate schemas or databases per tenant.** The strongest isolation, with the highest operational cost.
+
+| Layer | Catches | Does not catch |
+| --- | --- | --- |
+| Policy | Wrong capability or tenant | A caller that never invokes it |
+| Scoped binding | Cross-parent IDs in URLs | Body-supplied IDs |
+| Global scope | Missing tenant filter in queries | Raw SQL, `DB::table()` |
+| Row-level security | Any query missing the predicate | Misconfigured session variables |
+| Separate database | Almost everything | Operational mistakes and cross-tenant services |
+
+<Hint title="Test the layer below the policy">
+  A policy test can pass while a raw query bypasses the global scope. Add a test that inserts rows for two tenants and asserts the query builder path is filtered too, especially for reports and exports.
+</Hint>
+
+## Auditing the decision
+
+An access-control audit should record the decision, not just the outcome:
+
+```php
+Audit::record(
+    actorId: $user->id,
+    effectiveUserId: $impersonated?->id,
+    organizationId: $order->organization_id,
+    ability: 'orders.update',
+    subject: $order,
+    result: 'allowed',
+    reason: $supportReason,
+    requestId: $request->attributes->get('request_id'),
+);
+```
+
+With that record you can answer "who could have changed this order, and did they?" without reconstructing sessions.
+
+<FlowDiagram
+  title="A tenant-aware request"
+  steps={[
+    { title: "Authenticate", detail: "Resolve the actor from session or token." },
+    { title: "Resolve context", detail: "Load the route organization; verify membership." },
+    { title: "Bind resource", detail: "Scoped binding confirms the resource belongs to the parent." },
+    { title: "Authorize", detail: "Compare the model tenant to context; check capability in that tenant." },
+    { title: "Act", detail: "Write with the verified tenant, never an ambient value." },
+    { title: "Audit", detail: "Record actor, tenant, ability and decision." },
+  ]}
+  caption="Each step narrows the addressable set. The policy is the final comparison, not the only one."
+/>
+
+## Testing tenant boundaries
+
+```php title="tests/Feature/Authorization/TenantBoundaryTest.php"
+<?php
+
+use App\Models\Organization;
+use App\Models\PurchaseOrder;
+use App\Models\User;
+
+it('denies a route tenant that does not match the order', function () {
+    $user = User::factory()->create();
+
+    $adminIn = Organization::factory()->create();
+    $viewerIn = Organization::factory()->create();
+
+    assignRole($user, $adminIn, 'admin');
+    assignRole($user, $viewerIn, 'viewer');
+
+    $order = PurchaseOrder::factory()->for($viewerIn)->create(['status' => 'draft']);
+
+    $this->actingAs($user)
+        ->putJson("/organizations/{$adminIn->slug}/orders/{$order->id}", ['notes' => 'x'])
+        ->assertNotFound();
+});
+
+it('denies a viewer updating in their own tenant', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'viewer');
+
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+
+    $this->actingAs($user)
+        ->putJson("/organizations/{$organization->slug}/orders/{$order->id}", ['notes' => 'x'])
+        ->assertForbidden();
+});
+```
+
+The first test is the escalation described earlier. The second proves the capability check still applies inside the correct tenant. You need both, because either alone can pass while the other is broken.
+
+<Steps>
+  <Step title="List every tenant-owned model">
+    Identify models with an organization or tenant column, including children.
+  </Step>
+  <Step title="Scope every nested route">
+    Add `->scoped()` and test that a mismatched parent/child pair 404s.
+  </Step>
+  <Step title="Rewrite policies to compare tenants">
+    Read the tenant from the model; compare it to the request context; check capability in that tenant.
+  </Step>
+  <Step title="Audit per-item checks in bulk and exports">
+    Authorize each model, not the first ID. Bind downloads to a short-lived signed URL.
+  </Step>
+  <Step title="Make support access explicit">
+    Name the capability, time-box it, default to reads, and record both identities.
+  </Step>
+  <Step title="Add defence in depth">
+    Global scopes for tenant-owned queries and row-level security where warranted.
+  </Step>
+  <Step title="Test the cross-tenant case">
+    For every protected route, use two organizations and assert the other tenant's resource is unreachable.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Policy-only checks",
+      strengths: "Simple, centralized",
+      costs: "A missed caller or unscoped route bypasses it",
+      useWhen: "Baseline, with scoped bindings",
+    },
+    {
+      approach: "Scoped bindings",
+      strengths: "Wrong parent/child combinations 404 early",
+      costs: "Route configuration discipline; not for body IDs",
+      useWhen: "Every nested resource",
+    },
+    {
+      approach: "Global scopes",
+      strengths: "Safety net for forgotten filters",
+      costs: "Hidden behaviour; bypassed by raw queries",
+      useWhen: "Tenant-owned models",
+    },
+    {
+      approach: "Row-level security",
+      strengths: "Enforced at the database for every query",
+      costs: "Session variables, migrations, operational complexity",
+      useWhen: "Sensitive multi-tenant data",
+    },
+    {
+      approach: "Separate databases",
+      strengths: "Strongest isolation",
+      costs: "Provisioning, migrations and cross-tenant reporting",
+      useWhen: "Regulated or high-value tenants",
+    },
+  ]}
+  caption="Use several layers: scoped bindings narrow the set, policies make the decision, database filters catch omissions."
+/>
+
+## Common mistakes
+
+- **Checking capability in the ambient tenant.** The resource belongs to a different organization.
+- **Not comparing route tenant to model tenant.** Escalation via a valid URL in the wrong context.
+- **Unscoped nested routes.** Mixing parents and children across tenants.
+- **Authorizing only the first ID in a bulk request.** The rest are unchecked.
+- **Long-lived download links.** Authorization expires but the URL still works.
+- **A `before()` hook for support.** Silent, unaudited cross-tenant access.
+- **Auditing only the effective user.** Impersonation becomes invisible.
+- **Treating a global scope as authorization.** It is a safety net, not a decision.
+- **Returning 403 for another tenant's resource.** Confirms existence; prefer 404 consistently.
+- **Testing with one organization.** The boundary is never exercised.
+
+## Summary
+
+Tenant-aware authorization combines three checks: the user belongs to the resource's organization, holds the capability in that organization, and the request context matches the resource's context. Policies derive the tenant from the model; scoped bindings make mismatched URLs unaddressable; bulk and export paths authorize every item.
+
+Platform support access is a named, time-bound, audited capability, not a `before()` bypass. Add database-level filters as a safety net, and test every protected route with a second organization. The final lesson turns those tests into a matrix that stays honest as the product grows.
+
+<KnowledgeCheck
+  question="A user is admin in organization A and viewer in B. They request A's route with B's order. What check prevents the update?"
+  options={[
+    "Authentication middleware.",
+    "Comparing the resolved context to the model's organization, and checking the capability in the model's organization.",
+    "A CSRF token.",
+    "A global scope on the User model.",
+  ]}
+  answer={1}
+  explanation="The route tenant must match the resource tenant, and the capability must be checked in that tenant. Either check alone can miss the mismatch."
+/>
+
+<KnowledgeCheck
+  question="What does `->scopeBindings()` do for `/organizations/{organization}/orders/{order}`?"
+  options={[
+    "It checks the user's role.",
+    "It resolves the order only if it belongs to the organization in the URL.",
+    "It encrypts the route parameters.",
+    "It caches the order query.",
+  ]}
+  answer={1}
+  explanation="Scoped bindings constrain the child lookup to the parent relationship, so a mismatched pair 404s before the controller runs."
+/>
+
+<KnowledgeCheck
+  question="Why must a bulk endpoint authorize each item?"
+  options={[
+    "To improve query performance.",
+    "Because IDs in one request can belong to different tenants or have different states.",
+    "Because middleware only runs once.",
+    "To avoid CSRF.",
+  ]}
+  answer={1}
+  explanation="A list of IDs is not one resource. Authorizing the first or the collection as a whole lets unchecked items through."
+/>
+
+<KnowledgeCheck
+  question="What is the safest default for platform support access?"
+  options={[
+    "A `before()` hook returning true for the support role.",
+    "A named, time-bound capability, read-only by default, with both actor and effective user audited.",
+    "A shared admin account.",
+    "A user column that grants all abilities.",
+  ]}
+  answer={1}
+  explanation="Support access is high risk. Name it, limit its duration and scope, default to reads, and record who acted as whom."
+/>
+
+## Challenge
+
+<Challenge
+  title="Close the cross-tenant paths"
+  deliverables={[
+    "Scoped bindings on every nested route.",
+    "Policies that compare the model tenant to the request context and check capability in that tenant.",
+    "Per-item authorization in bulk and export paths.",
+    "Tests with two organizations for every protected route.",
+  ]}
+>
+  Audit a multi-tenant application for cross-tenant access. Start from the route list and, for each model-bound endpoint, try the resource from a second organization. Fix mismatches with scoped bindings and policy comparisons, then add the cross-tenant case to the test suite so the fix cannot regress.
+</Challenge>
+
+<Exercise title="Reproduce the escalation" difficulty="warm-up">
+  Create a user who is admin in one organization and viewer in another. Send a request under the admin organization for a resource in the viewer organization. Confirm the current behavior, then add the tenant comparison and scoped binding and confirm it becomes a 404 or 403.
+</Exercise>
+
+<Exercise title="Authorize a bulk action" difficulty="applied">
+  Write a bulk cancel action that accepts ten IDs across two organizations. Authorize each order, assert the action fails closed when one is not permitted, and add a test that no order from the other tenant changes.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "A valid user in the wrong tenant is unauthorized.",
+    "Policies must compare the model's tenant to the request context.",
+    "Check capabilities in the model's organization, not the ambient one.",
+    "Scoped bindings make mismatched nested routes unaddressable.",
+    "Bulk, export and download paths need per-item checks.",
+    "Platform support access is explicit, time-bound and audited.",
+    "Global scopes and row-level security are safety nets, not decisions.",
+    "Test every protected route with a second organization.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Route model binding — scoping](https://laravel.com/docs/routing#scoped-route-model-binding)
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization)
+- PostgreSQL docs: [Row security policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
+- OWASP: [Insecure direct object references](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/05-Authorization_Testing/04-Testing_for_Insecure_Direct_Object_References)
+- OWASP: [Access control](https://owasp.org/Top10/A01_2021-Broken_Access_Control/)
+- Book: *Multi-Tenant Applications with Laravel* — isolation patterns

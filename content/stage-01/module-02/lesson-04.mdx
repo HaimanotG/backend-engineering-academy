@@ -1,0 +1,588 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A test suite is a production system with users, a budget and failure modes. Its users are the engineers who need to change code without fear. Its budget is the minutes it adds to every pull request. Its failure modes are flakiness, false confidence and slow feedback. When the suite is healthy, nobody notices it. When it is unhealthy, the team routes around it: tests get skipped, failures get retried, and the green check becomes a ritual rather than a signal.
+
+PHP has a mature testing stack: PHPUnit at the core, Pest as an expressive layer on top, Laravel's application testing helpers, factories, fakes and a parallel runner. The tools are not the hard part. The hard part is designing a suite that tests behaviour at the right level, runs deterministically, and stays fast enough that people actually run it.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain how PHPUnit and Pest relate, and what Laravel adds on top.
+- Choose between unit, feature, integration and contract tests for a given risk.
+- Use Laravel's fakes without accidentally testing the fake.
+- Diagnose and fix flaky tests caused by time, randomness, ordering and shared state.
+- Run a focused, parallel and coverage-aware suite in CI.
+- Decide when coverage is a useful signal and when mutation testing is worth the cost.
+
+## The real-world problem: a suite nobody trusts
+
+RetailOS has 1,400 tests and a 19-minute CI job. Three tests fail intermittently, always in different runs. One of them exercises the purchase-order approval flow and depends on the current time; another asserts that a queued job was dispatched by mocking the queue; the third assumes test data is ordered by insertion. The team has learned to re-run failed jobs. Nobody investigates the flakes anymore.
+
+Meanwhile, a real regression slipped through: the order total endpoint started returning `null` for a currency because the test mocked the pricing service and returned a hard-coded array. The test passed. Production did not.
+
+More tests would not fix this. The suite needs three things instead:
+
+1. **The right level.** Test the pricing calculation at the unit level with real values, and test the endpoint at the feature level with a real database.
+2. **Determinism.** Control time and randomness explicitly; never depend on insertion order or wall-clock timing.
+3. **A budget.** Keep the fast suite under a few minutes, move slow checks to a nightly job, and make the feedback loop worth using.
+
+## The toolchain map
+
+<FlowDiagram
+  title="The layers of a Laravel test run"
+  steps={[
+    { title: "php artisan test", detail: "Laravel's wrapper around the underlying runner; adds parallel, coverage and filtering options." },
+    { title: "Pest or PHPUnit", detail: "Pest delegates to PHPUnit's runner; both execute the same test classes and lifecycle." },
+    { title: "Laravel TestCase", detail: "Boots the application, provides HTTP, database, queue and container helpers." },
+    { title: "Your test", detail: "Arranges state, exercises a public behaviour, asserts an observable outcome." },
+    { title: "Fakes and fixtures", detail: "Replace slow or external systems with deterministic doubles where the boundary is not under test." },
+    { title: "CI report", detail: "Exit code, JUnit XML, coverage and timing feed the pull request." },
+  ]}
+  caption="Pest is syntax, not a different engine. Understanding PHPUnit's lifecycle is still necessary when a Pest test behaves unexpectedly."
+/>
+
+## PHPUnit's execution model
+
+Every test is a method on a test class. PHPUnit creates a fresh instance of the class for each test method, which is why instance properties do not leak between tests by default. The lifecycle is:
+
+```text
+setUpBeforeClass()  (once per class, static)
+  setUp()           (before each test)
+    test method
+  tearDown()        (after each test)
+tearDownAfterClass() (once per class, static)
+```
+
+Modern PHPUnit uses attributes:
+
+```php title="tests/Unit/QuantityTest.php"
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Unit;
+
+use App\Domain\Inventory\Quantity;
+use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\TestCase;
+
+#[CoversClass(Quantity::class)]
+final class QuantityTest extends TestCase
+{
+    #[Test]
+    public function it_rejects_a_negative_quantity(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Quantity cannot be negative.');
+
+        Quantity::of(-1);
+    }
+}
+```
+
+Data providers are static methods in PHPUnit 10 and later:
+
+```php
+use PHPUnit\Framework\Attributes\DataProvider;
+
+#[DataProvider('validQuantities')]
+public function it_accepts_non_negative_quantities(int $value): void
+{
+    self::assertSame($value, Quantity::of($value)->value);
+}
+
+public static function validQuantities(): array
+{
+    return [[0], [1], [100], [1_000_000]];
+}
+```
+
+Attributes matter because annotations such as `@test` and `@dataProvider` are deprecated or removed in recent PHPUnit versions. If a test is mysteriously not discovered, check the attribute and the class name first.
+
+PHPUnit is deliberately explicit. A failing assertion reports expected and actual values; an unexpected exception fails the test; a test with no assertions is "risky" when strict mode is enabled. Laravel's `php artisan test` preserves that behaviour and adds a nicer console.
+
+<Callout variant="note" title="A fresh instance is not a fresh database">
+  PHPUnit creates a new test object per method, but it does not reset the database, the container or static properties. Application state isolation is Laravel's job, through traits and your own discipline.
+</Callout>
+
+## Pest as a layer
+
+Pest keeps PHPUnit underneath and changes how tests are written. A Pest test is a function with expectations:
+
+```php title="tests/Unit/QuantityTest.php"
+<?php
+
+use App\Domain\Inventory\Quantity;
+
+it('rejects a negative quantity', function () {
+    Quantity::of(-1);
+})->throws(InvalidArgumentException::class, 'Quantity cannot be negative.');
+
+it('adds quantities', function () {
+    expect(Quantity::of(2)->add(Quantity::of(3))->value)->toBe(5);
+});
+```
+
+The expressive API is pleasant, but the important part is that Pest still uses the same runner, attributes, datasets and coverage machinery. You can mix Pest and PHPUnit classes in one project; they are not separate ecosystems.
+
+Useful Pest features for a growing suite:
+
+- `describe()` groups related tests without creating a class.
+- `beforeEach()` and `afterEach()` run per test; `beforeAll()` runs once per file.
+- `dataset()` and `->with()` provide named data sets.
+- `expect()->toBe()`, `toEqual()`, `toBeInstanceOf()`, `toThrow()`, `toHaveCount()` and chained `and()` assertions.
+- `arch()` tests enforce structural rules such as "domain classes do not depend on HTTP".
+- `--dirty`, `--filter`, `--group`, `--parallel` and `--profile` behave like their PHPUnit equivalents.
+
+```php title="tests/Pest.php"
+<?php
+
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+uses(TestCase::class, RefreshDatabase::class)->in('Feature');
+uses(TestCase::class)->in('Integrations');
+```
+
+That single file is a powerful convention: feature tests get the Laravel application and a refreshed database; pure unit tests do not pay for either.
+
+## Laravel's testing harness
+
+Laravel's `Tests\TestCase` boots the application and provides helpers for the parts of the framework that are awkward to test directly.
+
+### Database isolation
+
+| Trait | What it does | Cost |
+| --- | --- | --- |
+| `RefreshDatabase` | Migrates once, wraps each test in a transaction | Fast after the first migration |
+| `DatabaseTransactions` | Wraps each test in a transaction, assumes schema exists | Fastest, but no migration |
+| `DatabaseMigrations` | Migrates fresh for every test | Slow, use only when needed |
+| `LazilyRefreshDatabase` | Defers migration until a test needs the database | Faster suites with mixed tests |
+
+`RefreshDatabase` is the default for most feature tests. It gives each test a clean database without re-running migrations for every method. Tests that deliberately commit transactions or use DDL need a different strategy; a transaction cannot roll back a schema change.
+
+### Factories
+
+Factories are the least glamorous and most leveraged part of the harness. They let a test state only the data that matters:
+
+```php
+$product = Product::factory()
+    ->for($tenant)
+    ->has(StockLevel::factory()->state(['quantity' => 10]))
+    ->create(['sku' => 'SKU-001']);
+
+$order = PurchaseOrder::factory()
+    ->for($supplier)
+    ->has(PurchaseOrderLine::factory()->count(3))
+    ->create();
+```
+
+Prefer named states over ad-hoc arrays:
+
+```php
+$product = Product::factory()->outOfStock()->create();
+$order = PurchaseOrder::factory()->submitted()->create();
+```
+
+States document the scenarios the domain cares about. A test that builds a ten-key array by hand is harder to read and easier to break when a column is added.
+
+### HTTP tests
+
+Feature tests exercise the application through its public HTTP surface:
+
+```php title="tests/Feature/StockReservationTest.php"
+<?php
+
+use App\Models\Product;
+use App\Models\Tenant;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+
+uses(RefreshDatabase::class);
+
+it('reserves stock for an authenticated operator', function () {
+    $tenant = Tenant::factory()->create();
+    $user = User::factory()->for($tenant)->create();
+    $product = Product::factory()
+        ->for($tenant)
+        ->has(StockLevel::factory()->state(['quantity' => 10]))
+        ->create();
+
+    $this->actingAs($user)
+        ->postJson("/api/products/{$product->id}/reservations", ['quantity' => 4])
+        ->assertCreated()
+        ->assertJsonPath('data.quantity', 4);
+
+    $this->assertDatabaseHas('stock_reservations', [
+        'product_id' => $product->id,
+        'quantity' => 4,
+    ]);
+});
+```
+
+The assertions cover three different things: the HTTP contract (`201`, JSON shape), the domain effect (a reservation row), and the authorization context (`actingAs`). That is a feature test doing its job: it proves the wiring between layers without reaching into private methods.
+
+Useful helpers:
+
+- `getJson`, `postJson`, `putJson`, `patchJson`, `deleteJson`.
+- `assertOk`, `assertCreated`, `assertNoContent`, `assertStatus`, `assertUnauthorized`, `assertForbidden`.
+- `assertJson`, `assertJsonStructure`, `assertJsonPath`, `assertJsonFragment`.
+- `assertJsonValidationErrors`, `assertJsonMissingValidationErrors`.
+- `assertDatabaseHas`, `assertDatabaseMissing`, `assertDatabaseCount`, `assertModelExists`.
+- `withoutMiddleware`, `withoutExceptionHandling`, `withHeader`, `withSession`, `from`, `followingRedirects`.
+- `actingAs($user)`, and `Sanctum::actingAs($user, ['*'])` or `Passport::actingAs($user)` for token auth.
+
+`withoutExceptionHandling()` is a debugging aid, not a default. It turns a handled 500 into a thrown exception so the test reports the real stack trace. Use it temporarily while developing a failing test, then remove it so the test asserts the real error contract.
+
+### Fakes
+
+Laravel fakes replace framework services with deterministic, assertable implementations:
+
+```php
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Storage;
+
+Queue::fake();
+Bus::fake();
+Event::fake([OrderSubmitted::class]);
+Mail::fake();
+Storage::fake('s3');
+Http::preventStrayRequests();
+Http::fake([
+    'supplier.example.com/*' => Http::response(['ok' => true], 200),
+]);
+```
+
+Fakes are not just stubs. They record interactions and let you assert intent:
+
+```php
+Queue::assertPushed(ReserveStock::class);
+Bus::assertDispatched(SyncInventory::class);
+Event::assertDispatched(OrderSubmitted::class, fn ($event) => $event->order->id === $order->id);
+Mail::assertSent(PurchaseOrderApproved::class, fn ($mail) => $mail->hasTo($supplier->email));
+Storage::disk('s3')->assertExists('invoices/2026/01/invoice.pdf');
+Http::assertSent(fn ($request) => $request->url() === 'https://supplier.example.com/orders');
+```
+
+<Callout variant="warning" title="Do not test the fake">
+  `Queue::fake()` proves that your code called the dispatcher. It does not prove the job works, that it is serializable, or that the worker can process it. Pair the dispatch assertion with a separate test that executes the job, and keep an integration test that uses the real queue driver for at least one representative flow.
+</Callout>
+
+## Fakes, stubs and mocks
+
+The vocabulary is worth getting right because it changes what a test proves:
+
+| Double | Behaviour | What it proves |
+| --- | --- | --- |
+| Dummy | Passed but never used | The signature is satisfied |
+| Stub | Returns configured values | The caller handles a response |
+| Spy | Records calls, real or stubbed | The caller interacted as expected |
+| Mock | Expects specific calls | The collaboration contract holds |
+| Fake | A working lightweight implementation | Behaviour against a realistic substitute |
+
+A mock that expects `save()` to be called once couples the test to an implementation detail. A fake repository that enforces the same invariants as the real one lets the test assert the outcome. Prefer fakes for domain collaborators and mocks only for genuine boundary contracts.
+
+> Don't mock what you don't own. If you mock a third-party HTTP client's internals, you are testing your assumptions about that client, not its behaviour. Use `Http::fake()` at the HTTP boundary, or run a contract test against a sandbox.
+
+A useful rule for RetailOS: the domain layer is tested with real value objects and in-memory repositories; the infrastructure layer is tested against a real database or a fake at the framework boundary; the HTTP layer is tested with feature tests. Each layer has a different kind of double, and none of them pretend to be the whole system.
+
+## Organising tests by risk
+
+The test pyramid is a useful starting point:
+
+```text
+        /\
+       /  \      end-to-end (few, slow, brittle)
+      /----\
+     /      \    feature / integration (moderate)
+    /--------\
+   /          \  unit (many, fast, precise)
+  /------------\
+```
+
+For a Laravel application, a more useful shape is by risk:
+
+- **Domain unit tests** for money, quantities, state transitions and invariants. Fast, no framework.
+- **Feature tests** for HTTP contracts, validation, authorization and persistence. One test per meaningful route behaviour.
+- **Integration tests** for the database, queue, storage and external clients. Prove the adapter, not the whole app.
+- **Contract tests** for third-party APIs and internal service boundaries. Assert the wire format.
+- **End-to-end tests** for a small number of critical journeys. Expensive; keep them few.
+
+A feature test is not automatically better than a unit test. It is broader and slower. Use the narrowest test that can catch the bug you are worried about.
+
+Test names should describe behaviour, not implementation:
+
+```php
+// Weak: describes the method
+public function test_reserve(): void {}
+
+// Strong: describes the business rule
+public function test_it_rejects_a_reservation_that_exceeds_available_stock(): void {}
+```
+
+Arrange, act, assert. One reason to fail per test. If a test needs three paragraphs of setup, it may be testing too much or missing a factory state.
+
+## Determinism
+
+Flaky tests are worse than missing tests because they teach the team to ignore failures. The usual causes are:
+
+**Time.** A test that calls `now()` and asserts a timestamp is racing the clock. Freeze it:
+
+```php
+use Illuminate\Support\Carbon;
+
+it('expires a reservation after fifteen minutes', function () {
+    Carbon::setTestNow('2026-01-15 10:00:00');
+
+    $reservation = Reservation::factory()->create();
+
+    Carbon::setTestNow('2026-01-15 10:16:00');
+
+    expect($reservation->isExpired())->toBeTrue();
+});
+```
+
+Laravel also offers `travel()`, `travelTo()` and `freezeTime()` helpers. Whatever the syntax, the principle is the same: control the clock explicitly and restore it in teardown.
+
+**Randomness and identifiers.** UUIDs, random tokens and shuffled data make assertions unstable. Use deterministic generators or assert shape rather than exact value. Laravel provides `Str::createUuidsUsing()` and `Str::freezeUuids()` in recent versions; otherwise inject an identifier generator and use a fixed implementation in tests.
+
+**Ordering.** SQL without `ORDER BY` has no guaranteed order. A test that assumes insertion order will pass locally and fail on a different plan or database. Assert sets, or add the `ORDER BY` the production query should have.
+
+**Shared state.** Static properties, singletons, cached config and files on disk leak between tests. Prefer `RefreshDatabase`, `Storage::fake()`, and container bindings that are reset by the framework. If a test needs a singleton, reset it in teardown.
+
+**Concurrency and external systems.** Do not use `sleep()` to wait for a queue or an HTTP call. Use a poll with a timeout and a clear failure message, or fake the boundary. For a real integration test, use a dedicated service container and a deterministic health check.
+
+<Callout variant="danger" title="Never retry a flaky test in CI as the fix">
+  Retries hide the signal. Quarantine the test with an owner, reproduce the failure locally with a seed or a loop, and fix the cause. A test that fails one in twenty runs is a test that will fail during a release.
+</Callout>
+
+## Speed and parallelism
+
+A suite that takes twenty minutes will not be run before every commit. Treat runtime as a feature.
+
+- **Use `--dirty`** to run only tests affected by uncommitted files.
+- **Use `--filter` and `--group`** for focused loops; run the full suite in CI.
+- **Use `--parallel`** for feature tests. Laravel's parallel runner creates a separate database per worker and resets it with `RefreshDatabase`. If the option is unavailable, install Paratest with `composer require --dev brianium/paratest`.
+- **Use PCOV, not Xdebug, for coverage.** Xdebug is for step debugging; it is much slower under coverage.
+- **Split CI into a fast job and a slow job.** Unit and feature tests on every push; mutation, browser and load tests nightly.
+
+A parallel run needs configuration:
+
+```bash
+php artisan test --parallel --processes=4
+```
+
+Each worker gets its own database (for example `retailos_test_1` through `retailos_test_4`). The `RefreshDatabase` trait migrates each worker's database. If your tests create schemas or use `TRUNCATE`, make sure the strategy is parallel-safe.
+
+`php artisan test` also supports `--profile` to show the slowest tests, `--stop-on-failure` for local debugging, and `--coverage --min=80` to fail below a threshold. Coverage has a cost; run it in CI or on demand, not on every local iteration.
+
+<Hint title="Find the slowest test first">
+  Run `php artisan test --profile` and look at the top ten. A single test that boots a queue worker or hits an external service can dominate the suite. Move it to an integration group and replace the slow path in the unit suite with a fake.
+</Hint>
+
+## Coverage and mutation testing
+
+Coverage measures which lines or branches were executed. It does not measure whether the assertions are meaningful. A test that calls a method and asserts `true` can produce 100% coverage and prove nothing.
+
+Use coverage as a floor, not a goal:
+
+```bash
+php artisan test --coverage --min=80
+```
+
+Set the threshold at the current level and ratchet it upward. Exclude generated code and framework boilerplate. Prefer branch coverage where the tool supports it; a line with a short-circuit condition can hide an untested branch.
+
+Mutation testing is a stronger signal. Infection mutates your code (flips comparisons, removes statements, changes return values) and checks whether the suite catches each mutation. A surviving mutant is a behaviour the tests do not constrain.
+
+```bash
+vendor/bin/infection --threads=4 --min-msi=70 --min-covered-msi=80
+```
+
+Mutation testing is slow, so run it on changed files or nightly, not on every push. The Mutation Score Indicator (MSI) is useful for critical domain code; a low MSI in the money or reservation logic is a warning even if line coverage is high.
+
+## CI and the test budget
+
+A good CI job is fast, deterministic and honest about what it does not cover.
+
+```yaml title=".github/workflows/tests.yml (excerpt)"
+name: Tests
+
+on: [push, pull_request]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: retailos_test
+          POSTGRES_USER: retailos
+          POSTGRES_PASSWORD: secret
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: pdo, pdo_pgsql, redis, intl
+          coverage: pcov
+      - run: composer install --no-interaction --prefer-dist
+      - run: cp .env.testing.example .env.testing
+      - run: php artisan test --parallel --coverage --min=80
+```
+
+Set strict flags in `phpunit.xml` so a risky or warning-producing test fails the build:
+
+```xml title="phpunit.xml (excerpt)"
+<phpunit
+    failOnRisky="true"
+    failOnWarning="true"
+    beStrictAboutOutputDuringTests="true"
+    beStrictAboutTestsThatDoNotTestAnything="true"
+>
+```
+
+`failOnRisky` catches tests with no assertions. `beStrictAboutOutputDuringTests` catches accidental `var_dump` or echoed output. These settings are annoying for a day and valuable forever.
+
+## Testing the tests
+
+The suite is code, so review it with the same standards:
+
+1. **A failing test first.** When fixing a bug, write a test that fails for the right reason, then fix it. The test proves the fix and prevents regression.
+2. **Mutation spot checks.** Run Infection on the files you changed. Surviving mutants show missing assertions.
+3. **Seeded failures.** Temporarily break the implementation and confirm the relevant test goes red. A test that passes with the logic removed is not testing the logic.
+4. **Test review checklist.** Is the name behavioural? Is the arrangement minimal? Is the assertion on an observable outcome? Does it avoid mocking internals? Is it deterministic?
+5. **Flake budget.** Track intermittent failures. A flaky test is a bug in the test, not a fact of life.
+
+<Exercise title="Fix a time-dependent test" difficulty="warm-up">
+  Write a test that asserts a reservation expires after fifteen minutes using the real clock. Run it twice with a sleep and watch it flake. Replace the sleep with `Carbon::setTestNow()` and restore the clock in teardown.
+</Exercise>
+
+<Exercise title="Choose the right level" difficulty="applied">
+  For each risk, choose unit, feature, integration or contract, and explain why: (a) money rounding, (b) tenant isolation on an endpoint, (c) a supplier API timeout, (d) the queue job that sends an approval email. Then write the smallest test that catches each bug.
+</Exercise>
+
+<Challenge
+  title="Rebuild the RetailOS suite around risk"
+  deliverables={[
+    "A one-page test strategy mapping each layer to its risks and its doubles",
+    "A fast CI job under five minutes for unit and feature tests, plus a nightly job for slow checks",
+    "One flaky test fixed, with a short write-up of the root cause",
+  ]}
+>
+  Include a budget: how long the pull-request suite may take, which tests are allowed to use the real database, and when a test may be quarantined. A strategy without a budget becomes a wish list.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="What does `RefreshDatabase` do in a Laravel feature test?"
+  options={[
+    "Drops and recreates the production database before every test.",
+    "Migrates the test database once and wraps each test in a transaction, rolling it back afterwards.",
+    "Runs the factories automatically.",
+    "Starts a queue worker for the test.",
+  ]}
+  answer={1}
+  explanation="`RefreshDatabase` migrates once per test run (or worker) and uses transactions to isolate each test. It does not touch production, create data for you, or start workers. DDL and committed transactions need a different strategy."
+/>
+
+<KnowledgeCheck
+  question="Why is `Queue::fake()` plus `Queue::assertPushed()` not enough to prove a job works?"
+  options={[
+    "The fake prevents the job class from being autoloaded.",
+    "It proves the job was dispatched, not that it is serializable, runnable or correct when executed.",
+    "Assertions are ignored when a fake is active.",
+    "The fake uses the production queue.",
+  ]}
+  answer={1}
+  explanation="The fake replaces the queue, so the job never runs. You still need a test that executes the job (or a synchronous equivalent) and an integration test with the real driver for a representative flow. Dispatch assertions and execution tests cover different risks."
+/>
+
+<KnowledgeCheck
+  question="What is the most likely cause of a test that passes locally but fails intermittently in CI?"
+  options={[
+    "PHPUnit uses a different assertion syntax in CI.",
+    "An uncontrolled dependency on time, ordering, randomness, shared state or an external service.",
+    "CI always runs tests in a different language.",
+    "Coverage mode changes the expected values.",
+  ]}
+  answer={1}
+  explanation="Flakiness comes from nondeterminism. CI has a different clock, filesystem order, database plan and network. Control time, avoid ordered assumptions, seed randomness, isolate state and fake external boundaries."
+/>
+
+<KnowledgeCheck
+  question="What does mutation testing add over line coverage?"
+  options={[
+    "It runs the tests faster.",
+    "It checks whether the assertions detect deliberate code changes, revealing behaviours the suite does not constrain.",
+    "It measures how many lines exist.",
+    "It replaces the need for feature tests.",
+  ]}
+  answer={1}
+  explanation="Coverage says a line ran; mutation testing says a change to that line was caught. A high-coverage suite with weak assertions can still have a low mutation score. Use mutation testing on critical code, not as a universal gate."
+/>
+
+<KnowledgeCheck
+  question="When should a feature test use `withoutExceptionHandling()`?"
+  options={[
+    "Always, so exceptions are never hidden.",
+    "While debugging a failing test, to see the real exception and stack trace; remove it so the test asserts the intended error contract.",
+    "Only in production.",
+    "Never; it disables the database.",
+  ]}
+  answer={1}
+  explanation="`withoutExceptionHandling()` is a diagnostic tool. It turns handled exceptions into failures with full traces. Keeping it permanently changes what the test proves about the error response; use it temporarily and assert the real contract in the committed test."
+/>
+
+## Summary
+
+The testing toolchain is layered, but the design questions are simple: what risk am I covering, what is the narrowest test that catches it, and is the test deterministic? PHPUnit provides the runner and lifecycle; Pest provides expressive syntax; Laravel provides the application harness, factories and fakes. None of them decide what to test or whether the assertions are meaningful.
+
+A healthy suite is fast, deterministic and organised around behaviour. It uses fakes at boundaries without confusing them for the system under test, controls time and randomness, runs in parallel when it can, and treats coverage as a floor rather than a trophy. Most importantly, it is trusted: when it goes red, people investigate.
+
+<KeyTakeaways
+  items={[
+    "PHPUnit is the engine; Pest is a syntax layer; Laravel's TestCase adds application helpers on top.",
+    "Use the narrowest test that catches the risk: unit for domain rules, feature for HTTP contracts, integration for adapters.",
+    "Fakes prove dispatch and interaction, not execution; test the job or adapter separately.",
+    "Control time, randomness, ordering and shared state, or the suite will flake.",
+    "Parallel runs and focused filters keep feedback fast; coverage and mutation checks belong where they earn their cost.",
+    "Strict PHPUnit flags turn risky, warning-producing and output-producing tests into failures.",
+    "A flaky test is a bug in the test; quarantine it with an owner and fix the cause.",
+  ]}
+/>
+
+## Further reading
+
+- PHPUnit documentation: [Writing tests](https://docs.phpunit.de/en/11.5/writing-tests-for-phpunit.html) and [Fixtures](https://docs.phpunit.de/en/11.5/fixtures.html)
+- Pest documentation: [Writing tests](https://pestphp.com/docs/writing-tests) and [Datasets](https://pestphp.com/docs/datasets)
+- Laravel documentation: [Testing](https://laravel.com/docs/testing) and [Database testing](https://laravel.com/docs/database-testing)
+- Laravel documentation: [Mocking](https://laravel.com/docs/mocking) — fakes for HTTP, queues, events, mail and storage
+- Infection: [Mutation testing for PHP](https://infection.github.io/)
+- Book: *Unit Testing Principles, Practices, and Patterns* by Vladimir Khorikov — test value and the four pillars
+- Article: "Testing the whole pyramid" — search for Kent C. Dodds' writing on test levels and confidence

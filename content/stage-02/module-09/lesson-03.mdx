@@ -1,0 +1,418 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+List endpoints are where APIs die. A single resource can be slow without being noticed; a list multiplies every cost by the page size and then by the number of pages a client walks. Offset pagination degrades, unindexed filters scan, and a sort on an unindexed column turns a 20 ms response into a 4 second one at page 5,000.
+
+This lesson is about keeping lists fast and predictable: which pagination strategy fits which collection, how to validate filters and sorts without opening a query-building footgun, and how to read a query plan to prove the index is used.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Choose offset, cursor or keyset pagination for a collection.
+- Explain why deep offset pages get slower.
+- Validate filters and sorts against allow-lists.
+- Design indexes that match the filter and sort order.
+- Return stable ordering with a deterministic tiebreaker.
+- Detect and fix an unindexed list query with `EXPLAIN`.
+
+## The real-world problem: page 4,000
+
+RetailOS's stock movement log is append-only and grows by about 50,000 rows a day. The endpoint is conventional:
+
+```php
+$movements = StockMovement::query()
+    ->where('organization_id', $tenant->id())
+    ->orderByDesc('created_at')
+    ->paginate(50);
+```
+
+It runs instantly for the first few pages. Then finance starts exporting a full year by walking every page. By page 4,000 the query takes three seconds and the database CPU sits at 90%. The query plan shows why:
+
+```text
+Limit  (cost=... rows=50)
+  ->  Sort  (cost=... rows=18,000,000)
+        Sort Key: created_at DESC
+        ->  Seq Scan on stock_movements
+              Filter: (organization_id = 42)
+```
+
+Every page sorts the entire organization's history and then discards everything before the offset. Page 4,000 processes 200,000 rows to return 50. The total work for the export is quadratic.
+
+Two fixes, applied together:
+
+- An index on `(organization_id, created_at DESC, id DESC)` so the sort is free and the filter is a range scan.
+- Cursor pagination for the export, so the database seeks to the last seen key instead of counting rows.
+
+<Callout variant="insight" title="Pagination is a query, not a UI concern">
+  The page number is an API contract, but the cost of reaching it belongs to the database. Deep offsets are expensive because they count and discard; keyset pagination seeks.
+</Callout>
+
+## Pagination strategies
+
+| Strategy | How it works | Deep-page cost | Stable under inserts |
+| --- | --- | --- | --- |
+| Offset (`page`/`per_page`) | `OFFSET n LIMIT m` | Grows with `n` | No — rows shift |
+| Cursor (opaque key) | `WHERE key > last LIMIT m` | Constant | Yes |
+| Keyset (explicit columns) | `WHERE (created_at, id) < (?, ?)` | Constant | Yes |
+
+Offset pagination is fine for admin screens with bounded data and page-jump UI. Cursor pagination is right for infinite scroll, exports and high-volume feeds. Keyset is the same idea with visible columns, useful when clients need to resume from a known value.
+
+```php title="app/Http/Controllers/Api/StockMovementController.php (excerpt)"
+public function index(Request $request): AnonymousResourceCollection
+{
+    $query = StockMovement::query()
+        ->where('organization_id', $request->attributes->get('tenant_id'))
+        ->orderByDesc('created_at')
+        ->orderByDesc('id');
+
+    $movements = $request->boolean('cursor')
+        ? $query->cursorPaginate(50)
+        : $query->paginate(50);
+
+    return StockMovementResource::collection($movements);
+}
+```
+
+`cursorPaginate()` encodes the last row's ordering values into an opaque cursor. The next query becomes a range seek rather than an offset count.
+
+<Callout variant="warning" title="Cursor pagination needs a unique, stable order">
+  The cursor is built from the ordering columns. If two rows share a `created_at` and there is no tiebreaker, the cursor can skip or repeat rows. Always append a unique column such as `id` to the order.
+</Callout>
+
+## Why deep offsets slow down
+
+`OFFSET 199950` does not jump to row 200,000. The database reads and discards 199,950 rows first, unless the query can use an index-only scan that still costs proportionally. The cost is linear in the offset, so total export cost is quadratic.
+
+Keyset pagination replaces the offset with a comparison:
+
+```sql
+-- Offset
+SELECT * FROM stock_movements
+WHERE organization_id = 42
+ORDER BY created_at DESC, id DESC
+LIMIT 50 OFFSET 199950;
+
+-- Keyset
+SELECT * FROM stock_movements
+WHERE organization_id = 42
+  AND (created_at, id) < ('2026-01-01 00:00:00+00', 918273)
+ORDER BY created_at DESC, id DESC
+LIMIT 50;
+```
+
+The second query seeks directly to the position via the index and reads 50 rows. The `(created_at, id) < (...)` form is a row-value comparison that PostgreSQL can use with a composite index.
+
+## Filtering
+
+Filters are query parameters that narrow a collection. Done carelessly, they become a SQL injection surface and an unbounded query space:
+
+```php
+// Dangerous: the client controls column names and operators.
+$query->where($request->query('field'), $request->query('value'));
+```
+
+Use an explicit map from parameter to column and operator:
+
+```php title="app/Support/QueryFilters/StockMovementFilters.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Support\QueryFilters;
+
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\Request;
+
+final class StockMovementFilters
+{
+    /** @var array<string, array{column: string, operator: string}> */
+    private const ALLOWED = [
+        'product' => ['column' => 'product_id', 'operator' => '='],
+        'type' => ['column' => 'type', 'operator' => '='],
+        'from' => ['column' => 'created_at', 'operator' => '>='],
+        'to' => ['column' => 'created_at', 'operator' => '<='],
+        'min_quantity' => ['column' => 'quantity', 'operator' => '>='],
+    ];
+
+    public function apply(Builder $query, Request $request): Builder
+    {
+        foreach (self::ALLOWED as $parameter => $rule) {
+            if (! $request->filled($parameter)) {
+                continue;
+            }
+
+            $query->where($rule['column'], $rule['operator'], $request->query($parameter));
+        }
+
+        return $query;
+    }
+}
+```
+
+Rules:
+
+- **Allow-list parameters.** Unknown keys are ignored or rejected, never interpolated.
+- **Fix the operator.** Letting the client choose `>=`, `LIKE` or `IN` expands the query space and the index requirements.
+- **Validate values.** A date filter should parse as a date; an ID should exist and belong to the tenant.
+- **Bound ranges.** Reject a `from`/`to` spanning more than, say, 90 days unless the caller has an export capability.
+
+<Callout variant="danger" title="Never build `where` from raw client input">
+  `$query->where($request->input('field'), ...)` is SQL injection waiting for a column name. Even with parameter binding, the *column* is not parameterized. Map names to columns explicitly.
+</Callout>
+
+## Sorting
+
+Sorting is the same problem with one extra twist: the sort column must match the index, in the same direction.
+
+```php
+private const SORTS = [
+    'created_at' => 'created_at',
+    'quantity' => 'quantity',
+    'product' => 'product_id',
+];
+
+$sort = $request->query('sort', 'created_at');
+$direction = $request->query('direction') === 'asc' ? 'asc' : 'desc';
+
+$query->orderBy(self::SORTS[$sort] ?? 'created_at', $direction)
+    ->orderByDesc('id'); // deterministic tiebreaker
+```
+
+For composite sorts, define named sorts rather than letting clients combine arbitrary columns:
+
+```php
+private const SORTS = [
+    'newest' => [['created_at', 'desc'], ['id', 'desc']],
+    'quantity_high' => [['quantity', 'desc'], ['id', 'desc']],
+    'product' => [['product_id', 'asc'], ['created_at', 'desc']],
+];
+```
+
+Then build the index to match:
+
+```sql
+CREATE INDEX stock_movements_feed
+    ON stock_movements (organization_id, created_at DESC, id DESC);
+
+CREATE INDEX stock_movements_by_quantity
+    ON stock_movements (organization_id, quantity DESC, id DESC);
+```
+
+<Hint title="The sort must be the last column of the index">
+  A composite index supports sorting only on the columns after the equality filters, in the same order and direction. `(organization_id, created_at DESC)` serves `WHERE organization_id = ? ORDER BY created_at DESC`; it does not serve `ORDER BY quantity`.
+</Hint>
+
+## Proving it with `EXPLAIN`
+
+Never trust a list query without a plan. Use `EXPLAIN (ANALYZE, BUFFERS)` on a representative dataset:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM stock_movements
+WHERE organization_id = 42
+ORDER BY created_at DESC, id DESC
+LIMIT 50;
+```
+
+Look for:
+
+- **Index Scan** on the feed index, not a sequential scan plus sort.
+- **Rows Removed by Filter** close to zero.
+- **Buffers** proportional to the page, not the table.
+- **Execution Time** flat as the offset grows (or a keyset query).
+
+If the plan shows `Sort` above a `Seq Scan`, the index does not match the filter and order. If it shows an index scan but reads far more buffers than 50 rows, the index order is wrong.
+
+<FlowDiagram
+  title="Designing a list endpoint"
+  steps={[
+    { title: "Name the access pattern", detail: "What filters, what sort, what page size, how deep?" },
+    { title: "Choose pagination", detail: "Offset for bounded admin views; cursor for feeds and exports." },
+    { title: "Allow-list inputs", detail: "Map parameters to columns and fixed operators." },
+    { title: "Design the index", detail: "Equality columns, then the sort columns, then a unique tiebreaker." },
+    { title: "Read the plan", detail: "Confirm index scan, low buffers, flat cost as pages deepen." },
+    { title: "Bound the range", detail: "Reject absurd spans; offer an async export for full history." },
+  ]}
+  caption="The index is derived from the access pattern, not guessed. The plan is the proof."
+/>
+
+## Bounding the query space
+
+Even with an index, some queries are too broad to serve synchronously:
+
+- **Full-history exports.** Move to an async job that streams to object storage and returns a download link.
+- **Unbounded date ranges.** Require `from` and `to`, or cap the span.
+- **Cross-tenant reporting.** A separate read model or warehouse, not the transactional table.
+- **High-cardinality `IN` lists.** Cap the number of IDs (for example, 100) and reject larger requests.
+
+```php
+$request->validate([
+    'from' => ['required', 'date'],
+    'to' => ['required', 'date', 'after_or_equal:from'],
+    'ids' => ['array', 'max:100'],
+]);
+```
+
+A bounded query is a predictable query. The client gets a fast response or a clear 422, not a timeout that ties up a worker.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Offset pagination",
+      strengths: "Page numbers, jump-to-page, simple",
+      costs: "Degrades with depth; unstable under inserts",
+      useWhen: "Bounded admin lists",
+    },
+    {
+      approach: "Cursor pagination",
+      strengths: "Constant cost; stable under inserts",
+      costs: "No page numbers; opaque cursor",
+      useWhen: "Feeds, exports, high-volume logs",
+    },
+    {
+      approach: "Keyset with visible columns",
+      strengths: "Resumable; debuggable",
+      costs: "Client must understand the key",
+      useWhen: "Sync jobs and integrations",
+    },
+    {
+      approach: "Allow-list filters",
+      strengths: "Bounded query space; safe",
+      costs: "Less flexible; new filters need code",
+      useWhen: "Every public list endpoint",
+    },
+    {
+      approach: "Async export",
+      strengths: "Handles full history without timeouts",
+      costs: "Job infrastructure; delayed availability",
+      useWhen: "Large or unbounded ranges",
+    },
+  ]}
+  caption="Match pagination to the access pattern, allow-list every input, and push full-history work to an async export."
+/>
+
+## Common mistakes
+
+- **Offset pagination on a growing feed.** Cost grows with depth.
+- **Cursor without a unique tiebreaker.** Skipped or repeated rows.
+- **Sorting on an unindexed column.** Full sort on every request.
+- **Building `where` from client-supplied column names.** Injection.
+- **Letting clients choose operators.** Unbounded query space.
+- **No validation on date ranges.** Full-table scans on a typo.
+- **Index order that does not match the sort.** The planner ignores it.
+- **No `EXPLAIN`.** You are guessing.
+- **Unbounded `IN` lists.** Huge queries from one request.
+- **Synchronous full-history export.** Timeouts and worker exhaustion.
+
+## Summary
+
+Choose pagination from the access pattern: offset for bounded admin views, cursor or keyset for feeds and exports. Explain the cost of deep offsets with the query plan. Allow-list filters and sorts, fix the operators, validate values and bound ranges. Design the index as equality columns, then sort columns, then a unique tiebreaker, and prove it with `EXPLAIN (ANALYZE, BUFFERS)`.
+
+When the query is genuinely unbounded, move it to an async export rather than holding a request open. The next lesson turns to the other half of the contract: what happens when the request fails.
+
+<KnowledgeCheck
+  question="Why does `OFFSET 200000 LIMIT 50` get slower than a keyset query?"
+  options={[
+    "The database encrypts the offset.",
+    "It reads and discards all preceding rows; cost grows with the offset.",
+    "PostgreSQL has a hard limit at 100,000 rows.",
+    "The client must send the offset twice.",
+  ]}
+  answer={1}
+  explanation="Offset pagination skips rows one by one. Keyset pagination seeks via the index, so cost is constant regardless of depth."
+/>
+
+<KnowledgeCheck
+  question="Why must cursor pagination order by a unique tiebreaker?"
+  options={[
+    "To make the cursor shorter.",
+    "Non-unique ordering can skip or repeat rows when values are equal.",
+    "The database requires a primary key in every query.",
+    "It enables offset pagination.",
+  ]}
+  answer={1}
+  explanation="The cursor is built from ordering values. Without a unique column such as `id`, rows sharing a timestamp can be missed or returned twice across pages."
+/>
+
+<KnowledgeCheck
+  question="What is wrong with `$query->where($request->query('field'), $value)`?"
+  options={[
+    "It is slower than an allow-list.",
+    "The client controls the column name, which is not parameterizable and can cause injection or data exposure.",
+    "It cannot use an index.",
+    "It breaks pagination.",
+  ]}
+  answer={1}
+  explanation="Bindings parameterize values, not identifiers. Mapping parameter names to fixed columns keeps the query space bounded and safe."
+/>
+
+<KnowledgeCheck
+  question="A composite index is `(organization_id, created_at DESC, id DESC)`. Which query can use it for sorting?"
+  options={[
+    "`WHERE organization_id = ? ORDER BY quantity DESC`",
+    "`WHERE organization_id = ? ORDER BY created_at DESC, id DESC`",
+    "`WHERE created_at > ? ORDER BY organization_id`",
+    "Any query with an `ORDER BY`.",
+  ]}
+  answer={1}
+  explanation="The sort must follow the equality filter and match the index order and direction. A different sort column needs a different index."
+/>
+
+## Challenge
+
+<Challenge
+  title="Make the movement log scale"
+  deliverables={[
+    "An index that matches the feed's filter and sort.",
+    "Cursor pagination for exports, offset for bounded admin views.",
+    "Allow-listed filters and named sorts.",
+    "`EXPLAIN` output showing a flat cost as pages deepen.",
+    "An async export path for full history.",
+  ]}
+>
+  Take an append-only table with millions of rows and a list endpoint that walks pages. Choose the pagination strategy, design the composite index, allow-list the filters and sorts, and prove with `EXPLAIN (ANALYZE, BUFFERS)` that the cost is flat. Then move the full-history export to a queued job and return a download link.
+</Challenge>
+
+<Exercise title="Measure the cliff" difficulty="warm-up">
+  Insert 100,000 rows, then time page 1, page 100 and page 1,000 with offset pagination. Repeat with cursor pagination. Plot the times and explain the shape.
+</Exercise>
+
+<Exercise title="Break the index" difficulty="applied">
+  Create the feed index, run `EXPLAIN`, then change the sort direction or add a filter column that is not in the index. Observe the plan change to a sort or sequential scan. Fix the index and confirm the plan returns to an index scan.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Offset pagination degrades with depth; cursor and keyset stay flat.",
+    "Cursor pagination needs a unique tiebreaker.",
+    "Allow-list filters and sorts; never build `where` from client column names.",
+    "Fix the operator per parameter; validate and bound values.",
+    "Index order is equality columns, then sort columns, then a unique key.",
+    "The sort must match the index order and direction.",
+    "Prove list performance with `EXPLAIN (ANALYZE, BUFFERS)`.",
+    "Move unbounded exports to async jobs.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Pagination](https://laravel.com/docs/pagination)
+- Laravel docs: [Cursor pagination](https://laravel.com/docs/pagination#cursor-pagination)
+- PostgreSQL docs: [`EXPLAIN`](https://www.postgresql.org/docs/current/sql-explain.html)
+- PostgreSQL docs: [Indexes and `ORDER BY`](https://www.postgresql.org/docs/current/indexes-ordering.html)
+- Use The Index, Luke: [Pagination](https://use-the-index-luke.com/no-offset)
+- Book: *SQL Performance Explained* by Markus Winand

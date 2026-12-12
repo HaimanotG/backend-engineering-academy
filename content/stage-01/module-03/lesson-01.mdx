@@ -1,0 +1,481 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Steps,
+  Step,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A Laravel application looks like a folder tree until you know which files participate in a request. Then it becomes a small set of entry points, a bootstrap sequence and a container. The rest is application code arranged around them.
+
+This matters because most "Laravel is magic" problems are really "I do not know which file owns this responsibility" problems. A route that never fires, a config value that ignores `.env`, a provider that runs too early, a middleware that never executes: each is easier to diagnose when you can name the file and the phase.
+
+This lesson is the map. We will identify what runs on every request, what runs only in console or queue processes, and how the framework, the application and packages divide responsibility.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Name every file that participates in a typical HTTP request.
+- Explain what `public/index.php`, `bootstrap/app.php` and the kernels do.
+- Distinguish framework code, application code and package code by ownership.
+- Navigate a Laravel codebase by intent instead of directory name.
+- Recognise the Laravel 10 to 11/12 structural changes that confuse upgrades.
+- Use Artisan to inspect routes, providers, configuration and the container.
+
+## The real-world problem: the route that never existed
+
+A team upgrades RetailOS from Laravel 10 to Laravel 12. The application still boots. The dashboard works. But `/api/v1/products` returns 404 in production while it works on one developer's machine.
+
+The route file is present at `routes/api.php`. The controller exists. The route was registered in the old `RouteServiceProvider`. During the upgrade, that provider was removed because Laravel 11's slim skeleton no longer ships it. Nobody added the API route file to `bootstrap/app.php`, so the router never loads it.
+
+The same upgrade produces a second, quieter bug. `config/app.php` still calls `env('APP_DEBUG')`. The deployment caches configuration before the environment file is mounted, so `APP_DEBUG` resolves to `false` in the cache. The team spends an hour looking for a logging problem that is really a configuration lifecycle problem.
+
+Both bugs are anatomy bugs. The code is fine; the assembly is wrong. Knowing which file registers routes and when configuration is frozen would have shortened the investigation to minutes.
+
+<Callout variant="insight" title="One request, one assembly line">
+  Every HTTP request rebuilds the application in a fresh PHP process. The files in the repository are the parts; `public/index.php`, `bootstrap/app.php` and the kernel are the assembly line. Read them once and the framework stops being a black box.
+</Callout>
+
+## The three entry points
+
+A Laravel application has three common entry points, and they bootstrap different runners:
+
+<FlowDiagram
+  title="The same application, three entry points"
+  steps={[
+    { title: "HTTP: public/index.php", detail: "Captures the request, boots the app and hands it to the HTTP kernel." },
+    { title: "Console: artisan", detail: "Boots the app and hands the command line to the console kernel." },
+    { title: "Queue: artisan queue:work", detail: "Boots the app, then runs jobs through the queue worker." },
+    { title: "Shared foundation", detail: "All three use the same Application, container, providers and configuration." },
+    { title: "Different runners", detail: "HTTP middleware, console commands and queue jobs are not interchangeable." },
+  ]}
+  caption="The bootstrap is shared. The request runner is not. A bug that only appears in a queue worker is usually a lifecycle assumption, not a framework difference."
+/>
+
+The HTTP entry point matters most for web incidents. The console entry point matters for deployments and scheduled work. The queue entry point matters for background processing and long-lived state. We will trace HTTP in the next lesson; here we map the files.
+
+## public/index.php
+
+The front controller is deliberately small:
+
+```php title="public/index.php"
+<?php
+
+use Illuminate\Foundation\Application;
+use Illuminate\Http\Request;
+
+define('LARAVEL_START', microtime(true));
+
+if (file_exists($maintenance = __DIR__ . '/../storage/framework/maintenance.php')) {
+    require $maintenance;
+}
+
+require __DIR__ . '/../vendor/autoload.php';
+
+/** @var Application $app */
+$app = require_once __DIR__ . '/../bootstrap/app.php';
+
+$app->handleRequest(Request::capture());
+```
+
+Four things happen:
+
+1. **Maintenance mode** is checked before the framework boots. The file under `storage/framework` is written by `php artisan down`.
+2. **Composer's autoloader** is required. Without it, no application class can load.
+3. **The application is built** by `bootstrap/app.php`.
+4. **The request is captured and handled**. `handleRequest` delegates to the HTTP kernel and sends the response.
+
+There is no routing, no database and no service provider in this file. If you are debugging boot order, this is the beginning of the trail.
+
+## bootstrap/app.php
+
+In Laravel 11 and 12, `bootstrap/app.php` is the central configuration file for the application's wiring:
+
+```php title="bootstrap/app.php"
+<?php
+
+use App\Http\Middleware\EnsureTenant;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Configuration\Exceptions;
+use Illuminate\Foundation\Configuration\Middleware;
+
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(
+        web: __DIR__ . '/../routes/web.php',
+        api: __DIR__ . '/../routes/api.php',
+        commands: __DIR__ . '/../routes/console.php',
+        health: '/up',
+    )
+    ->withMiddleware(function (Middleware $middleware) {
+        $middleware->append(EnsureTenant::class);
+        $middleware->alias(['tenant' => EnsureTenant::class]);
+    })
+    ->withExceptions(function (Exceptions $exceptions) {
+        // Exception rendering and reporting configuration lives here.
+    })
+    ->create();
+```
+
+`Application::configure()` builds an `ApplicationBuilder`, which collects configuration and creates the `Application` object. The builder is a fluent configuration surface, not the application itself. The important methods are:
+
+| Method | Responsibility |
+| --- | --- |
+| `withRouting` | Registers web, API, console and health routes |
+| `withMiddleware` | Appends, prepends, groups and aliases middleware |
+| `withExceptions` | Configures reporting and rendering of exceptions |
+| `withProviders` | Registers application providers |
+| `withEvents` | Discovers or registers event listeners |
+| `withCommands` | Registers console commands |
+| `withSchedule` | Defines the schedule without a console kernel |
+| `create` | Builds and returns the `Application` |
+
+The old `app/Http/Kernel.php`, `app/Console/Kernel.php` and `app/Exceptions/Handler.php` files are gone from the default skeleton. Their responsibilities still exist; they are configured through the builder and the framework's default kernels. During an upgrade, code that extended or edited those files must be moved into `bootstrap/app.php`, a middleware class or an exception renderer.
+
+<Callout variant="warning" title="The builder is not a service provider">
+  `bootstrap/app.php` runs before providers and before the request is bound. It is the right place for framework wiring: routes, middleware aliases, exception handlers, provider registration. It is the wrong place for application boot logic that needs configuration, the database or the container's services. Use a provider for that.
+</Callout>
+
+## The Application object
+
+`Illuminate\Foundation\Application` is the object returned by `bootstrap/app.php`. It extends the service container and implements the application contracts. That inheritance explains a lot:
+
+- `$app->bind()` and `$app->make()` are container methods.
+- `$app->environment()` and `$app->runningInConsole()` are application methods.
+- `$app->handleRequest()` starts the HTTP runner.
+- `$app->terminate()` runs terminable middleware after the response.
+
+The application is both the container and the lifecycle owner. This is convenient and occasionally confusing: when a class receives `Application`, it can reach almost anything. Prefer injecting the specific service you need; reserve `Application` for framework-level code.
+
+<LayerDiagram
+  title="The application's layered responsibilities"
+  layers={[
+    {
+      title: "Entry point",
+      detail: "process boundary",
+      items: ["public/index.php", "artisan", "queue:work"],
+    },
+    {
+      title: "Application",
+      detail: "container + lifecycle",
+      items: ["Application", "Container", "bootstrap/app.php"],
+    },
+    {
+      title: "Runners",
+      detail: "request-specific execution",
+      items: ["Http\\Kernel", "Console\\Kernel", "Queue\\Worker"],
+    },
+    {
+      title: "Framework services",
+      detail: "routing, config, database, events",
+      items: ["Router", "Config\\Repository", "DatabaseManager", "Dispatcher"],
+    },
+    {
+      title: "Application code",
+      detail: "providers, HTTP, domain",
+      items: ["Providers", "Controllers", "Actions", "Models"],
+    },
+  ]}
+  caption="Each layer can call downward. A lower layer calling upward is usually a design smell, and a domain class calling the container is always one."
+/>
+
+## The directory map by responsibility
+
+Directory names are hints, not contracts. Read them by responsibility:
+
+| Path | Owns | Runs when |
+| --- | --- | --- |
+| `public/index.php` | HTTP entry point | Every web request |
+| `bootstrap/app.php` | Application wiring | Every process boot |
+| `bootstrap/providers.php` | Application provider list | Every process boot |
+| `bootstrap/cache/` | Generated caches | Read at boot |
+| `app/Providers/` | Container bindings, boot logic | Every process boot |
+| `app/Http/Controllers/` | Transport adaptation | Matched route |
+| `app/Http/Middleware/` | Request/response interception | Pipeline position |
+| `app/Http/Requests/` | Validation and authorization | Controller injection |
+| `app/Models/` | Persistence and relationships | When used |
+| `app/Domain/` or `app/Actions/` | Business rules | When called |
+| `app/Jobs/` | Asynchronous work | Queue worker |
+| `app/Events/`, `app/Listeners/` | Decoupled reactions | Event dispatch |
+| `app/Policies/` | Authorization decisions | Gate checks |
+| `app/Console/Commands/` | CLI operations | Artisan invocation |
+| `config/` | Static configuration | Boot, before providers |
+| `routes/` | Route definitions | Router boot |
+| `database/` | Migrations, factories, seeders | Migrations and tests |
+| `resources/` | Views, assets, translations | Rendering |
+| `storage/` | Logs, cache, sessions, compiled views | Runtime |
+| `tests/` | Automated checks | Test runner |
+
+A large application will add `app/Support`, `app/Modules`, `app/Integrations` or `src/`. The names are less important than the dependency direction: HTTP depends on application services; application services depend on domain contracts; domain code does not depend on HTTP, Eloquent or the container.
+
+## Framework, application and package ownership
+
+Every line in a Laravel repository belongs to one of three owners:
+
+- **Framework**: `Illuminate\*`, `Symfony\*`, the kernel, router, container and database layer. You configure it; you usually do not edit it.
+- **Application**: your controllers, models, providers, routes, config and domain code. This is where product decisions live.
+- **Packages**: third-party or internal Composer packages. They integrate through providers, config, routes and migrations, and they should not reach into your application.
+
+The boundary is visible in `composer.json`. `require` is the production graph; `autoload` maps your namespaces; `extra.laravel` declares package integrations. When something behaves unexpectedly, ask which owner is responsible before changing code. A framework behaviour is usually configured, not patched; a package behaviour is usually documented, not forked.
+
+<Callout variant="note" title="Do not edit vendor">
+  Composer will overwrite `vendor/` on the next install. If you need to change a package, use a fork, a patch tool with a tracked patch, or a service override in your own provider. Editing vendor is how a deploy becomes unreproducible.
+</Callout>
+
+## Providers, config and caches
+
+Three bootstrap files explain most "why did my change not apply?" questions.
+
+### bootstrap/providers.php
+
+This file lists the application's providers:
+
+```php title="bootstrap/providers.php"
+<?php
+
+return [
+    App\Providers\AppServiceProvider::class,
+    App\Providers\DomainServiceProvider::class,
+];
+```
+
+Package providers are discovered from installed package metadata, not added here. If an application provider is missing from this list, its bindings and boot logic never run. A missing provider often looks like a missing class or a container error much later in the request.
+
+### config/
+
+Configuration files return plain arrays. They are loaded during the `LoadConfiguration` bootstrap step, before application providers register. Values are accessed through `config('app.name')`, not `env()`.
+
+### bootstrap/cache/
+
+Laravel writes generated files here:
+
+| File | Built by | What it contains |
+| --- | --- | --- |
+| `config.php` | `config:cache` | All configuration merged into one array |
+| `packages.php` | Package discovery | Installed package manifests |
+| `services.php` | Provider manifest | Deferred provider metadata |
+| `routes-v7.php` | `route:cache` | Compiled route collection |
+| `events.php` | `event:cache` | Discovered event listeners |
+
+These are build artifacts. They should be generated in the deployment image or release step, never edited by hand. A stale cache is a common cause of code that "works locally" but not in production.
+
+<Callout variant="danger" title="Cached config freezes the environment">
+  After `php artisan config:cache`, Laravel reads configuration from the cached array, not from `.env`. Changing `.env` on the server has no effect until the cache is rebuilt. This is desirable for immutable deploys and confusing during a manual hotfix.
+</Callout>
+
+## Laravel 10 versus 11/12
+
+The structural changes are small but easy to miss during an upgrade:
+
+| Concern | Laravel 10 | Laravel 11/12 |
+| --- | --- | --- |
+| Route registration | `RouteServiceProvider` | `withRouting()` in `bootstrap/app.php` |
+| Middleware | `app/Http/Kernel.php` | `withMiddleware()` and middleware classes |
+| Exceptions | `app/Exceptions/Handler.php` | `withExceptions()` |
+| Console | `app/Console/Kernel.php` | `withCommands()` and `routes/console.php` |
+| Providers | `config/app.php` `providers` array | `bootstrap/providers.php` |
+| Schedule | `app/Console/Kernel.php` `schedule()` | `withSchedule()` or `routes/console.php` |
+| Default files | Many skeleton files | Slim skeleton, framework defaults |
+
+The old classes still exist in the framework for package compatibility, but new applications should use the builder. When upgrading, search for references to the removed files and move their behaviour deliberately.
+
+## Navigating by intent
+
+When you join a large Laravel codebase, do not start with the directory tree. Start with a request and follow the intent:
+
+<Steps>
+  <Step title="Find the route">
+    Run `php artisan route:list --path=products` or search `routes/` for the URI. The route tells you the HTTP method, middleware and controller.
+  </Step>
+  <Step title="Read the controller">
+    The controller should translate HTTP into an application call. Note the form request, the action or service it invokes, and the response type.
+  </Step>
+  <Step title="Follow the application service">
+    This is where the use case lives: authorization, transaction boundaries, domain calls and events. If the logic is in the controller, that is the first refactor.
+  </Step>
+  <Step title="Inspect the domain and persistence">
+    Value objects enforce invariants; models handle persistence. If the service reaches into Eloquent internals, the boundary is weak.
+  </Step>
+  <Step title="Trace the provider and config">
+    If the service is bound to an interface, find the binding in `app/Providers` or a package provider. If behaviour changes by environment, find the config key and its `.env` source.
+  </Step>
+  <Step title="Check the caches">
+    If production disagrees with source, inspect `bootstrap/cache` and the deploy steps. A cached route or config is a likely explanation.
+  </Step>
+</Steps>
+
+Useful inspection commands:
+
+```bash
+php artisan about
+php artisan route:list --except-vendor
+php artisan event:list
+php artisan config:show app
+php artisan provider:list # if the package is installed; otherwise inspect bootstrap/providers.php
+```
+
+`php artisan about` prints the environment, cache drivers, providers and package versions. It is the fastest way to confirm what the running application believes about itself.
+
+## Common mistakes
+
+- **Assuming a route file is loaded.** In Laravel 11+, `routes/api.php` is only active if `withRouting` includes it.
+- **Adding a provider to `config/app.php` in Laravel 11+.** New applications read `bootstrap/providers.php`; package discovery handles packages.
+- **Putting boot logic in `bootstrap/app.php`.** It runs before the request and before providers; use a provider for service-dependent logic.
+- **Editing files in `bootstrap/cache`.** They are generated. Clear and rebuild them.
+- **Treating `app/Domain` as automatically isolated.** Namespaces do not enforce dependency direction; architecture tests do.
+- **Blaming the framework for a package provider.** Check `php artisan about` and the installed package manifest before patching.
+- **Forgetting the console and queue entry points.** A web fix may not apply to a job or command with a different boot path.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Slim skeleton with bootstrap/app.php",
+      strengths: "One wiring surface, fewer files, framework defaults",
+      costs: "Unfamiliar to Laravel 10 engineers; upgrade guides matter",
+      useWhen: "New Laravel 11/12 applications",
+    },
+    {
+      approach: "Legacy kernels and providers",
+      strengths: "Familiar structure; many tutorials assume it",
+      costs: "More boilerplate; divergence from current defaults",
+      useWhen: "Existing applications not yet upgraded",
+    },
+    {
+      approach: "Feature modules under app/Modules",
+      strengths: "Locality by capability; clear ownership",
+      costs: "Requires discipline and architecture tests",
+      useWhen: "Large domain with multiple teams",
+    },
+    {
+      approach: "Flat app/ directories",
+      strengths: "Simple, conventional, easy to onboard",
+      costs: "Becomes ambiguous as the application grows",
+      useWhen: "Small to medium applications",
+    },
+  ]}
+  caption="Directory layout is a communication tool. Choose the structure your team can navigate, then enforce the dependency direction with tests."
+/>
+
+## Testing the anatomy
+
+You cannot unit-test a directory tree, but you can test the assumptions that depend on it:
+
+```php title="tests/Architecture/ApplicationTest.php"
+<?php
+
+it('registers the API routes', function () {
+    $this->getJson('/api/v1/products')->assertUnauthorized();
+});
+
+it('loads configuration without environment access in domain code', function () {
+    expect(config('app.name'))->not->toBeNull();
+});
+```
+
+The first test proves the route file is loaded and the auth middleware is active. The second proves configuration is available after boot. For dependency direction, use a Pest architecture test:
+
+```php title="tests/Architecture/BoundariesTest.php"
+<?php
+
+arch('domain does not depend on HTTP')
+    ->expect('App\Domain')
+    ->not->toUse(['Illuminate\Http', 'App\Http']);
+```
+
+That test is a guardrail: it fails when a controller import leaks into the domain, before the coupling becomes structural.
+
+<Hint title="When in doubt, dump the boot order">
+  Add temporary logging to `bootstrap/app.php` and a provider's `register` and `boot` methods, or use Laravel's event listeners for `Bootstrapping` and `Booted`. Remove the logging after the investigation. The order is deterministic and worth seeing once.
+</Hint>
+
+<Exercise title="Map one request" difficulty="warm-up">
+  Choose a route in a Laravel application. Write down the entry file, the route file, the middleware, the controller method, the service it calls and the provider that binds any interface. Compare your map with `php artisan route:list -v`.
+</Exercise>
+
+<Exercise title="Reproduce a missing route file" difficulty="applied">
+  Create a route in `routes/api.php`, remove the `api` entry from `withRouting`, and confirm the route disappears from `route:list`. Re-add it and observe the difference. Then check whether `route:cache` behaves differently.
+</Exercise>
+
+<Challenge
+  title="Produce a RetailOS boot map"
+  deliverables={[
+    "A one-page diagram from public/index.php to the first controller action",
+    "A table of every provider, what it binds and when it boots",
+    "A list of the top five files a new engineer should read first, with one sentence each",
+  ]}
+>
+  Include the console and queue entry points in the diagram. Mark which state is rebuilt per request and which persists in a worker. The result should let someone debug a boot-order problem without opening the framework source.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="Which file builds the Application object in a Laravel 11/12 HTTP request?"
+  options={[
+    "app/Http/Kernel.php",
+    "bootstrap/app.php",
+    "config/app.php",
+    "routes/web.php",
+  ]}
+  answer={1}
+  explanation="`bootstrap/app.php` calls `Application::configure(...)->create()` and returns the Application. The kernels handle requests and commands; `config/app.php` supplies configuration; routes define endpoints."
+/>
+
+<KnowledgeCheck
+  question="Where are application providers registered in a new Laravel 11/12 application?"
+  options={[
+    "config/app.php providers array only",
+    "bootstrap/providers.php, plus package discovery",
+    "routes/console.php",
+    "composer.json autoload",
+  ]}
+  answer={1}
+  explanation="The slim skeleton lists application providers in `bootstrap/providers.php`. Package providers are discovered from Composer metadata. `config/app.php` is not the primary registry in the new structure."
+/>
+
+<KnowledgeCheck
+  question="After `php artisan config:cache`, why can changing `.env` have no effect?"
+  options={[
+    "Laravel stops reading `.env` permanently.",
+    "Configuration is loaded from the cached array, which was built with the old environment values, until the cache is rebuilt.",
+    "The web server caches the file.",
+    "Providers overwrite `.env`.",
+  ]}
+  answer={1}
+  explanation="`config:cache` evaluates the config files, including their `env()` calls, and stores the result. Runtime reads come from the cache. Rebuild the cache after changing environment values, or clear it in local development."
+/>
+
+## Summary
+
+A Laravel request is assembled from a small set of files. `public/index.php` captures the request, `bootstrap/app.php` configures the application, the HTTP kernel bootstraps configuration and providers, and the router dispatches to a controller. The same Application powers console commands and queue workers through different runners.
+
+Once you can name the files and phases, directory structure becomes a navigation aid rather than a mystery. You can find a route, trace a service, locate a binding and explain why a cached value wins over a fresh one. That is the foundation for the rest of this module.
+
+<KeyTakeaways
+  items={[
+    "`public/index.php` is the HTTP entry point; `artisan` and `queue:work` are the console and queue entry points.",
+    "`bootstrap/app.php` wires routes, middleware, exceptions, providers and commands in Laravel 11/12.",
+    "The Application extends the container and owns the lifecycle.",
+    "Application providers live in `bootstrap/providers.php`; packages are discovered from Composer metadata.",
+    "`bootstrap/cache` contains generated artifacts: config, packages, services, routes and events.",
+    "Laravel 10's kernels and handler moved into configuration and dedicated classes.",
+    "Navigate by request intent, not by directory name, and verify production with `php artisan about`.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Application structure](https://laravel.com/docs/structure) and [Lifecycle](https://laravel.com/docs/lifecycle)
+- Laravel docs: [Configuration](https://laravel.com/docs/configuration) and [Deployment](https://laravel.com/docs/deployment)
+- Laravel upgrade guide: [Laravel 11](https://laravel.com/docs/11.x/upgrade) — the slim skeleton changes
+- Laravel source: [`Illuminate\Foundation\Application`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/Application.php)
+- Laravel source: [`Illuminate\Foundation\Configuration\ApplicationBuilder`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/Configuration/ApplicationBuilder.php)
+- Book: *Laravel: Up & Running* by Matt Stauffer — a practical tour of the framework's structure

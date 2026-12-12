@@ -1,0 +1,363 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Relationships are where an ORM earns its keep and where it quietly destroys performance. A single `$order->lines` inside a loop is the most common N+1 query in Laravel, and it looks like ordinary property access. The fix is not to avoid relationships; it is to know their query shape and load them deliberately.
+
+This lesson covers the relationship types you actually need, the difference between lazy and eager loading, constrained eager loads, and the cardinality mistakes that produce wrong results rather than slow ones.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Choose between `hasMany`, `belongsTo`, `belongsToMany` and polymorphic relations.
+- Explain the query each relationship runs.
+- Use `with()`, `load()`, `loadMissing()` and constrained eager loads.
+- Diagnose cardinality mistakes that return the wrong rows.
+- Recognize when a relationship hides an aggregate that should be a subquery.
+- Test relationship behaviour with query-count assertions.
+
+## The real-world problem: 300 queries for one page
+
+A supplier portal lists 50 orders and, for each, the supplier name and line count:
+
+```php
+$orders = PurchaseOrder::where('status', 'submitted')->paginate(50);
+
+foreach ($orders as $order) {
+    echo $order->supplier->name;
+    echo $order->lines->count();
+}
+```
+
+The page runs one query for the orders, fifty for suppliers and fifty for lines: 101 queries. Add line items and product names and it becomes 300.
+
+The naive fix is `with('supplier', 'lines')`, which reduces it to three queries. That is correct, but the line count still loads every line into memory just to count them. The better fix loads the supplier and uses `withCount('lines')`:
+
+```php
+$orders = PurchaseOrder::query()
+    ->where('status', 'submitted')
+    ->with('supplier:id,name')
+    ->withCount('lines')
+    ->paginate(50);
+```
+
+Now it is three queries regardless of page size, and the count is computed by the database.
+
+<Callout variant="insight" title="Relationships are queries">
+  Every relationship access is a query unless it was eager-loaded. `$order->supplier` is not a property read; it is `select * from suppliers where id = ?`. Treat property access on a relationship as I/O.
+</Callout>
+
+## The relationship types
+
+<LayerDiagram
+  title="Choosing a relationship"
+  layers={[
+    {
+      title: "hasMany / belongsTo",
+      detail: "one-to-many",
+      items: ["order → lines", "line → order", "foreign key on the many side"],
+    },
+    {
+      title: "belongsToMany",
+      detail: "many-to-many",
+      items: ["supplier ↔ products", "pivot table", "withPivot attributes"],
+    },
+    {
+      title: "hasOne",
+      detail: "one-to-one",
+      items: ["product → stockLevel", "unique foreign key"],
+    },
+    {
+      title: "morphMany / morphTo",
+      detail: "polymorphic",
+      items: ["comments on posts and products", "type + id columns"],
+    },
+  ]}
+  caption="Most relationships are one-to-many. Reach for polymorphic relations only when the same child genuinely belongs to multiple parent types."
+/>
+
+```php title="app/Models/PurchaseOrder.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+final class PurchaseOrder extends Model
+{
+    public function supplier(): BelongsTo
+    {
+        return $this->belongsTo(Supplier::class);
+    }
+
+    public function lines(): HasMany
+    {
+        return $this->hasMany(PurchaseOrderLine::class);
+    }
+
+    public function tenant(): BelongsTo
+    {
+        return $this->belongsTo(Tenant::class);
+    }
+}
+```
+
+Return types matter: they let static analysis understand the relation and catch typos at build time.
+
+### Many-to-many
+
+```php
+public function products(): BelongsToMany
+{
+    return $this->belongsToMany(Product::class)
+        ->withPivot(['supplier_sku', 'unit_cost_minor', 'lead_time_days'])
+        ->withTimestamps();
+}
+```
+
+`withPivot` is required to read pivot columns; without it, `$supplier->products->first()->pivot->supplier_sku` is null. Pivot attributes are read-only unless you use `withPivot(...)->withTimestamps()` and `updateExistingPivot()`.
+
+### Polymorphic relations
+
+Use them when a child genuinely belongs to more than one parent type:
+
+```php
+public function commentable(): MorphTo
+{
+    return $this->morphTo();
+}
+```
+
+They cost a `*_type` column and make joins harder. If only one parent type exists today and there is no concrete plan for a second, use a normal foreign key. Polymorphism is a schema decision, not a convenience.
+
+## Lazy versus eager loading
+
+Lazy loading runs a query when the relationship is first accessed. Eager loading runs one query for the whole collection up front.
+
+```php
+// Lazy: one query per order.
+$orders = PurchaseOrder::all();
+foreach ($orders as $order) {
+    $order->supplier->name;
+}
+
+// Eager: two queries total.
+$orders = PurchaseOrder::with('supplier')->get();
+```
+
+The eager version issues `select * from suppliers where id in (...)` with all the supplier IDs. The number of queries is constant, not proportional to the number of rows.
+
+`load()` does the same for an already-fetched collection:
+
+```php
+$orders = PurchaseOrder::all();
+$orders->load('supplier', 'lines');
+```
+
+`loadMissing()` loads only relations that are not already loaded, which is useful in code that may receive partially loaded models.
+
+<Callout variant="warning" title="Eager loading everything is not free">
+  `with('supplier', 'lines', 'lines.product', 'tenant', ...)` can produce huge result sets and slow queries. Eager-load what the page uses, select only the columns you need, and prefer aggregates over loading a collection to count it.
+</Callout>
+
+## Constrained eager loads
+
+You can filter what is loaded:
+
+```php
+$orders = PurchaseOrder::with([
+    'lines' => fn ($query) => $query
+        ->where('quantity', '>', 0)
+        ->orderBy('position'),
+    'supplier:id,name,email',
+])->get();
+```
+
+Rules for constraints:
+
+- **Always select the foreign key.** `with('supplier:id,name')` must include `id` or the relation cannot match.
+- **Prefer column lists on large tables.** Avoid loading JSON blobs you do not render.
+- **Order inside the relation** if the UI depends on it; do not rely on insertion order.
+
+Nested eager loads use dot notation: `with('lines.product:id,sku,name')`.
+
+## Cardinality mistakes
+
+The most damaging relationship bugs return the wrong data, not slow queries.
+
+**A `hasMany` used as `hasOne`.** `$order->lines->first()` returns an arbitrary line, not "the" line. If only one is expected, the schema should enforce it with a unique foreign key and the relationship should be `hasOne`.
+
+**A `belongsToMany` missing a unique pivot constraint.** The same pair can appear twice and the relation returns duplicates. Enforce with a composite primary key.
+
+**A `hasMany` without a tenant scope.** A nested relation can cross tenants if the foreign key alone is used. Scope the relation or rely on a global scope on the child model.
+
+**A polymorphic relation with mismatched types.** A typo in `*_type` silently returns nothing. Use morph maps (`Relation::enforceMorphMap`) to make the values explicit.
+
+```php
+// AppServiceProvider::boot()
+Relation::enforceMorphMap([
+    'product' => Product::class,
+    'supplier' => Supplier::class,
+]);
+```
+
+<Callout variant="danger" title="Constraints belong in the schema">
+  A relationship method does not enforce cardinality. If a product should have at most one stock level, add a unique index on `stock_levels.product_id`. Otherwise concurrent writes can create two and the application will pick one arbitrarily.
+</Callout>
+
+## Aggregates without loading
+
+When you need a count, sum or existence check, let the database compute it:
+
+```php
+PurchaseOrder::withCount(['lines', 'lines as expensive_lines_count' => fn ($q) => $q->where('unit_cost_minor', '>', 100_000)])
+    ->withSum('lines', 'quantity')
+    ->withExists('approval')
+    ->get();
+```
+
+`withCount`, `withSum`, `withAvg`, `withMax` and `withExists` add subqueries to the main query. They avoid hydrating rows you never use.
+
+For a condition based on a relationship, `whereHas` and `whereDoesntHave` translate to `exists` subqueries:
+
+```php
+PurchaseOrder::whereHas('lines', fn ($q) => $q->where('quantity', '>', 100))->get();
+```
+
+`whereHas` is fine when the subquery is selective. On large tables, measure it; a join with a distinct aggregate is sometimes faster.
+
+<Hint title="`withCount` is not `count()`">
+  `$order->lines->count()` loads every line and counts in PHP. `withCount('lines')` adds `lines_count` from SQL. Use the latter for lists and dashboards.
+</Hint>
+
+## Testing relationships
+
+Two kinds of assertions: correctness and query count.
+
+```php title="tests/Feature/RelationshipTest.php"
+<?php
+
+use App\Models\PurchaseOrder;
+use Illuminate\Support\Facades\DB;
+
+it('loads suppliers without an n+1 query', function () {
+    PurchaseOrder::factory()->count(5)->for(Supplier::factory())->create();
+
+    DB::enableQueryLog();
+
+    $orders = PurchaseOrder::with('supplier')->get();
+    $orders->each(fn ($order) => $order->supplier->name);
+
+    expect(count(DB::getQueryLog()))->toBe(2);
+});
+
+it('counts lines in sql rather than hydrating them', function () {
+    $order = PurchaseOrder::factory()->hasLines(3)->create();
+
+    $loaded = PurchaseOrder::withCount('lines')->find($order->id);
+
+    expect($loaded->lines_count)->toBe(3);
+});
+```
+
+The first test fails if someone removes `with('supplier')`. The second documents that the count comes from the database.
+
+`Model::preventLazyLoading()` in non-production is a stronger guard:
+
+```php
+Model::preventLazyLoading(! app()->isProduction());
+```
+
+It throws when a relationship is accessed lazily on a collection, which catches N+1s during development and testing before they reach production.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Lazy loading",
+      strengths: "Simple; loads only what is used",
+      costs: "N+1 queries in loops",
+      useWhen: "Single-model pages and console commands",
+    },
+    {
+      approach: "Eager loading",
+      strengths: "Constant query count; predictable",
+      costs: "May load unused data; large `IN` lists",
+      useWhen: "Any collection rendered with relations",
+    },
+    {
+      approach: "Constrained eager load",
+      strengths: "Loads only needed rows and columns",
+      costs: "More configuration; easy to forget the foreign key",
+      useWhen: "Large relations or partial rendering",
+    },
+    {
+      approach: "Aggregate subqueries",
+      strengths: "No hydration; database computes",
+      costs: "Subquery cost; less flexible than a loaded collection",
+      useWhen: "Counts, sums and existence checks",
+    },
+    {
+      approach: "Polymorphic relations",
+      strengths: "One child table for multiple parents",
+      costs: "Weaker foreign keys; harder joins",
+      useWhen: "Genuine multi-parent ownership",
+    },
+  ]}
+  caption="Eager-load what the page uses, aggregate what it only counts, and enforce cardinality in the schema."
+/>
+
+## Common mistakes
+
+- **Accessing a relationship inside a loop without eager loading.** The classic N+1.
+- **Counting a loaded collection.** Use `withCount` instead.
+- **Forgetting the foreign key in a column-limited eager load.** The relation silently returns empty.
+- **Using `hasMany` when the domain allows one.** Cardinality is not enforced.
+- **Polymorphic relations for a single parent type.** Extra complexity with no benefit.
+- **Eager loading relations the page never renders.** Wasted queries and memory.
+- **No unique constraint on a pivot table.** Duplicate relation rows.
+- **No `preventLazyLoading` in development.** N+1s reach production.
+- **Testing only the data, not the query count.** The performance regression is invisible.
+
+## Summary
+
+Relationships are queries with names. Choose the type from the domain cardinality, enforce that cardinality in the schema, and load relations deliberately. Eager loading makes the query count constant; aggregates avoid hydrating rows just to count them; constrained loads keep large relations small.
+
+The next lesson drops a level to the query builder and raw SQL, where you gain control over the exact statement at the cost of losing the model's conveniences.
+
+<KeyTakeaways
+  items={[
+    "Every relationship access is a query unless eager-loaded.",
+    "`with()` makes query count constant; `load()` does the same after fetching.",
+    "Use `withCount`, `withSum` and `withExists` instead of loading collections to aggregate.",
+    "Column-limited eager loads must include the foreign key.",
+    "Enforce cardinality with unique constraints, not relationship method names.",
+    "Use polymorphic relations only for genuine multi-parent ownership.",
+    "Assert query counts and enable `preventLazyLoading` outside production.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Eloquent relationships](https://laravel.com/docs/eloquent-relationships)
+- Laravel docs: [Eager loading](https://laravel.com/docs/eloquent-relationships#eager-loading)
+- Laravel docs: [Aggregates](https://laravel.com/docs/eloquent-relationships#counting-related-models)
+- Laravel docs: [Polymorphic relationships](https://laravel.com/docs/eloquent-relationships#polymorphic-relationships)
+- Article: "N+1 queries and why they matter" — search for Laravel performance writing
+- Book: *SQL Performance Explained* by Markus Winand — joins and access paths

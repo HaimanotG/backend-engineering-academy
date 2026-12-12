@@ -1,0 +1,352 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A transaction is a promise that a group of writes succeeds or fails together. Without it, a failure halfway through a business operation leaves data in a state no one designed: an order without lines, a payment without an invoice, stock decremented twice.
+
+This lesson is about placing transaction boundaries correctly, understanding what commit and rollback actually do, and recognizing the anti-patterns that make transactions either useless or dangerous.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Choose the right boundary for a transaction.
+- Explain commit, rollback and savepoints.
+- Use locking to prevent lost updates.
+- Recognise nested transaction and long-running transaction anti-patterns.
+- Test atomicity and concurrency behaviour.
+- Avoid holding transactions open across I/O or HTTP calls.
+
+## The real-world problem: the order that half-existed
+
+RetailOS creates a purchase order in three steps: insert the order, insert its lines, decrement supplier allocation. Each step uses its own query, and each is wrapped in its own implicit transaction.
+
+A failure on the third step leaves the order and lines committed but the allocation untouched. The next order double-allocates the same stock. The dashboard shows orders that cannot be fulfilled.
+
+The fix is one explicit transaction around the three writes:
+
+```php
+DB::transaction(function () use ($draft) {
+    $order = PurchaseOrder::create([...]);
+    $order->lines()->createMany($draft->lines);
+    $this->allocations->reserve($draft->supplier, $draft->totalQuantity());
+});
+```
+
+If any step throws, all three roll back. The database is the only place that can make that guarantee across multiple statements, which is why the boundary belongs there.
+
+A second incident: the transaction wrapped the whole HTTP request, including a call to the supplier's API. The API was slow, the transaction stayed open for thirty seconds, locks piled up, and unrelated orders timed out. The atomicity was correct; the boundary was too wide.
+
+<Callout variant="insight" title="Transactions are for writes, not for requests">
+  A transaction should cover the database work that must be atomic. It should not cover network calls, file uploads, email sending or user think time. Keep it short and local.
+</Callout>
+
+## ACID without the ceremony
+
+- **Atomicity:** all statements commit or none do.
+- **Consistency:** constraints hold at commit.
+- **Isolation:** concurrent transactions do not see each other's uncommitted work.
+- **Durability:** committed data survives a crash.
+
+PostgreSQL implements isolation with MVCC: readers see a snapshot, writers create new row versions. That design gives good concurrency but introduces specific anomalies you must understand.
+
+| Isolation level | Dirty read | Non-repeatable read | Phantom read | Serialization anomaly |
+| --- | --- | --- | --- | --- |
+| Read committed (default) | no | yes | yes | yes |
+| Repeatable read | no | no | no* | yes |
+| Serializable | no | no | no | no |
+
+PostgreSQL's repeatable read prevents phantoms in practice, but serialization anomalies remain possible. Serializable detects them and aborts one transaction with a serialization failure, which the application must retry.
+
+<Callout variant="note" title="Default is usually right">
+  Read committed is the default and is correct for most OLTP work. Reach for repeatable read when a transaction must see a stable snapshot across multiple queries. Use serializable for invariants that span rows and cannot be expressed as a constraint.
+</Callout>
+
+## Boundaries in Laravel
+
+`DB::transaction()` runs a closure inside a transaction and rolls back on any exception:
+
+```php title="app/Domain/Orders/Actions/PlaceOrder.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Orders\Actions;
+
+use App\Models\PurchaseOrder;
+use Illuminate\Support\Facades\DB;
+
+final class PlaceOrder
+{
+    public function __construct(private readonly Allocations $allocations)
+    {
+    }
+
+    public function __invoke(OrderDraft $draft): PurchaseOrder
+    {
+        return DB::transaction(function () use ($draft) {
+            $order = PurchaseOrder::create([
+                'tenant_id' => $draft->tenantId,
+                'supplier_id' => $draft->supplierId,
+                'status' => 'submitted',
+            ]);
+
+            $order->lines()->createMany($draft->lines);
+
+            $this->allocations->reserve($draft->supplierId, $draft->totalQuantity());
+
+            return $order;
+        }, attempts: 3);
+    }
+}
+```
+
+The `attempts` parameter retries on deadlock. That is useful, but only if the closure is idempotent or the retry is safe. A closure that sends an email or charges a card is not safe to retry.
+
+You can also use `DB::beginTransaction()`, `DB::commit()` and `DB::rollBack()` for manual control, but the closure form is harder to get wrong because it cannot forget a rollback on an exception.
+
+<Callout variant="warning" title="Do not catch and swallow inside a transaction">
+  If you catch an exception inside the closure and return normally, Laravel commits. That is almost never what you want. Re-throw, or use a savepoint if only part of the work should roll back.
+</Callout>
+
+## Savepoints
+
+A savepoint is a named point inside a transaction you can roll back to without aborting the whole transaction:
+
+```php
+DB::transaction(function () {
+    $order = PurchaseOrder::create([...]);
+
+    DB::savepoint('lines');
+
+    try {
+        $order->lines()->createMany($lines);
+    } catch (ValidationException $e) {
+        DB::rollBackToSavepoint('lines');
+        // Continue with a partial order, or rethrow.
+    }
+});
+```
+
+Savepoints are useful for optional work: a recommended product that fails to attach should not fail the whole order. They are not a way to ignore errors silently. Decide explicitly what the business allows.
+
+## Lost updates and locking
+
+Two concurrent requests read the same stock level and both decrement it. The last write wins; one decrement is lost. This is the classic lost-update anomaly.
+
+Three remedies:
+
+**Atomic update.** Let the database do the arithmetic:
+
+```sql
+UPDATE stock_levels
+SET quantity = quantity - $1
+WHERE product_id = $2 AND quantity >= $1
+RETURNING quantity;
+```
+
+If zero rows are returned, stock was insufficient. No read-modify-write race.
+
+**Row lock.** Select the row `FOR UPDATE`, then update:
+
+```sql
+SELECT quantity FROM stock_levels WHERE product_id = $1 FOR UPDATE;
+```
+
+The lock blocks other writers until commit. Use it when the decision depends on the current value and cannot be expressed as a single update.
+
+**Optimistic concurrency.** Add a `version` column and include it in the update:
+
+```sql
+UPDATE stock_levels
+SET quantity = $1, version = version + 1
+WHERE product_id = $2 AND version = $3;
+```
+
+If zero rows are affected, someone else changed the row; retry or fail. This avoids locks but requires retry logic.
+
+<Callout variant="danger" title="Read-modify-write without a lock or version is a bug">
+  `$level = StockLevel::find($id); $level->quantity -= $qty; $level->save();` is not atomic. Two requests can read the same value. Use an atomic update, a row lock or a version check.
+</Callout>
+
+## Deadlocks
+
+A deadlock occurs when two transactions each hold a lock the other needs. PostgreSQL detects it and aborts one with a deadlock error.
+
+Prevention:
+
+- **Lock rows in a consistent order.** Always lock products by ascending ID when reserving multiple.
+- **Keep transactions short.** Fewer locks held, smaller window.
+- **Avoid user interaction inside a transaction.** No waiting on input or network.
+- **Retry deadlocks.** They are expected under concurrency; a bounded retry with jitter handles them.
+
+```php
+DB::transaction(function () use ($ids) {
+    $levels = StockLevel::query()
+        ->whereIn('product_id', $ids)
+        ->orderBy('product_id')
+        ->lockForUpdate()
+        ->get();
+    // ...
+}, attempts: 3);
+```
+
+The `orderBy` is not cosmetic. It ensures every transaction acquires locks in the same sequence.
+
+## Long-running transactions
+
+A long transaction is expensive even if it does not block:
+
+- It holds locks longer.
+- It prevents vacuum from cleaning dead tuples, causing bloat.
+- It increases the chance of serialization conflicts.
+- It keeps a snapshot open, which can delay cleanup across the database.
+
+Common causes: a transaction that wraps an HTTP call, a loop that processes thousands of rows, or a migration that backfills inside the transaction.
+
+```php
+// Wrong: network call inside a transaction.
+DB::transaction(function () use ($order) {
+    $order->markAsSubmitted();
+    $this->supplier->notify($order); // slow, unreliable
+});
+```
+
+```php
+// Right: commit, then notify; or dispatch after commit.
+DB::transaction(fn () => $order->markAsSubmitted());
+
+dispatch(new NotifySupplier($order))->afterCommit();
+```
+
+Laravel's `afterCommit()` runs the job only if the transaction commits, which avoids notifying about an order that rolled back.
+
+<Hint title="Check for idle transactions">
+  `SELECT pid, state, xact_start, query FROM pg_stat_activity WHERE state IN ('idle in transaction', 'active') ORDER BY xact_start;`
+  A session idle in transaction for minutes is a bug, usually an application that forgot to commit or is waiting on I/O.
+</Hint>
+
+## Testing atomicity
+
+Test both the success and the failure path:
+
+```php title="tests/Feature/PlaceOrderTest.php"
+<?php
+
+use App\Domain\Orders\Actions\PlaceOrder;
+use App\Domain\Orders\Exceptions\AllocationFailed;
+use App\Models\PurchaseOrder;
+
+it('rolls back the order when allocation fails', function () {
+    $this->mock(Allocations::class)
+        ->shouldReceive('reserve')
+        ->andThrow(new AllocationFailed());
+
+    expect(fn () => app(PlaceOrder::class)(draft()))
+        ->toThrow(AllocationFailed::class);
+
+    expect(PurchaseOrder::count())->toBe(0);
+});
+```
+
+A concurrency test is harder but valuable. Run two processes or use a test that acquires a lock and asserts the second update blocks or retries:
+
+```php
+it('prevents lost updates with an atomic decrement', function () {
+    $level = stockLevel(quantity: 10);
+
+    $this->assertTrue($level->decrementIfAvailable(3));
+    $this->assertTrue($level->decrementIfAvailable(8));
+
+    expect($level->fresh()->quantity)->toBe(7);
+});
+```
+
+The second call must fail because only 7 remain. If the implementation reads then writes without a guard, the test exposes it.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Closure transaction",
+      strengths: "Automatic rollback; hard to forget",
+      costs: "Easy to make too wide; retries must be safe",
+      useWhen: "Default for multi-statement writes",
+    },
+    {
+      approach: "Manual begin/commit",
+      strengths: "Fine control across methods",
+      costs: "Easy to leave a transaction open on an early return",
+      useWhen: "Framework or legacy integration",
+    },
+    {
+      approach: "Row locks",
+      strengths: "Correct read-modify-write",
+      costs: "Blocking; deadlock risk without ordering",
+      useWhen: "Decisions that depend on current state",
+    },
+    {
+      approach: "Optimistic versioning",
+      strengths: "No long locks; good for high contention reads",
+      costs: "Retry logic and conflict handling",
+      useWhen: "Updates with low conflict probability",
+    },
+    {
+      approach: "Serializable isolation",
+      strengths: "Strongest correctness guarantee",
+      costs: "Serialization failures that must be retried",
+      useWhen: "Cross-row invariants without a constraint",
+    },
+  ]}
+  caption="Keep transactions short, put the boundary around the writes, and choose the concurrency control the operation needs."
+/>
+
+## Common mistakes
+
+- **One transaction per statement.** Atomicity is lost across steps.
+- **Transaction wrapping an HTTP call.** Locks held for the network duration.
+- **Catching an exception and returning inside a transaction.** It commits partial work.
+- **Read-modify-write without a lock or version.** Lost updates.
+- **Locking rows in inconsistent order.** Deadlocks.
+- **No retry for deadlocks or serialization failures.** Random 500s under load.
+- **Long backfills inside one transaction.** Bloat and lock pressure.
+- **Dispatching jobs before commit.** A worker may act on uncommitted state.
+- **Testing only the happy path.** The rollback path is the point.
+
+## Summary
+
+A transaction is a boundary around the writes that must succeed together. Place it around database work only, keep it short, and let the database enforce atomicity. Use row locks, atomic updates or version checks for read-modify-write, lock in a consistent order, and retry deadlocks.
+
+Beware the two extremes: a transaction per statement, which provides no guarantee, and a transaction around the whole request, which holds locks through network calls. Test the rollback path and the concurrent path, because those are the behaviours production will exercise.
+
+<KeyTakeaways
+  items={[
+    "A transaction should cover the database work that must be atomic, and nothing else.",
+    "`DB::transaction()` rolls back on exceptions; do not swallow exceptions inside it.",
+    "Read committed is the default; use repeatable read for stable snapshots.",
+    "Prevent lost updates with atomic updates, row locks or version checks.",
+    "Lock rows in a consistent order and retry deadlocks.",
+    "Dispatch side effects with `afterCommit()`.",
+    "Test the rollback path and the concurrent path, not just success.",
+  ]}
+/>
+
+## Further reading
+
+- PostgreSQL docs: [Transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html) and [Concurrency control](https://www.postgresql.org/docs/current/mvcc.html)
+- PostgreSQL docs: [Explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html)
+- Laravel docs: [Database transactions](https://laravel.com/docs/database#database-transactions)
+- Laravel docs: [Queues — after commit](https://laravel.com/docs/queues#chain-connection-queue)
+- Book: *Designing Data-Intensive Applications* by Martin Kleppmann — transactions and isolation
+- Article: "PostgreSQL anti-patterns: read-modify-write" — search for concurrency examples

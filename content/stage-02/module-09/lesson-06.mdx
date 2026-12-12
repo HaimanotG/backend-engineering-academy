@@ -1,0 +1,450 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Documentation that is written separately from the code is wrong by the second sprint. A field is renamed in a resource, the spec still lists the old name; a new error code appears, the docs still show three. Consumers trust the docs, integrate against them, and discover the drift in production.
+
+The alternative is a specification that is *generated from* or *validated against* the implementation on every build. This lesson is about producing an OpenAPI document that cannot lie, publishing it so consumers can explore it, and failing CI when the implementation and the spec disagree.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Describe resources, schemas, parameters and errors in OpenAPI.
+- Generate the spec from the code or validate the annotations in CI.
+- Reuse schema components instead of duplicating shapes.
+- Compare the generated spec with the served responses.
+- Publish interactive documentation for consumers.
+- Keep the spec honest as the API evolves.
+
+## The real-world problem: the spec nobody trusted
+
+RetailOS had a hand-written OpenAPI file. It was accurate when it was written and wrong within a month. The mobile team stopped using it and read the source instead, which meant the contract lived in one engineer's head.
+
+Three specific drifts cost real time:
+
+- The spec listed `unit_price`; the API returned `price`. A new integration read `null` for a week.
+- The spec documented a 200 for order creation; the API returned 201. A client's retry logic treated the 201 as an unknown state.
+- The spec omitted 429. A partner's client crashed on the first rate limit instead of backing off.
+
+The team's fix was not "write better docs". It was to make the spec a build artifact: generated from the same annotations that drive the code, validated against real responses in tests, and diffed in CI. When the implementation changed, the spec changed in the same commit — or CI failed.
+
+<Callout variant="insight" title="Living documentation is a build output">
+  If the spec can be edited independently of the code, it will drift. Treat it like a compiled artifact: derived from the source of truth, checked in CI, and published automatically.
+</Callout>
+
+## The document structure
+
+An OpenAPI 3.1 document has a predictable shape:
+
+```yaml title="openapi.yaml (skeleton)"
+openapi: 3.1.0
+info:
+  title: RetailOS API
+  version: 1.4.0
+  description: Inventory and procurement for multi-organization retail.
+servers:
+  - url: https://api.retailos.example
+    description: Production
+  - url: https://sandbox.retailos.example
+    description: Sandbox
+paths:
+  /v1/products:
+    get:
+      summary: List products
+      operationId: listProducts
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: A paginated list of products
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductCollection'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+components:
+  schemas: {}
+  parameters: {}
+  responses: {}
+  securitySchemes: {}
+```
+
+Rules that keep it maintainable:
+
+- **`operationId` on every operation.** Stable, unique identifiers drive generated SDKs and test references.
+- **Reusable components.** Parameters, responses and schemas live under `components` and are referenced, not copied.
+- **Security declared per operation.** `security: [{ bearerAuth: [] }]` or `security: []` for public routes, so the doc shows which endpoints need auth.
+- **Errors declared.** Every operation lists its 4xx and 5xx responses, not just the happy path.
+
+## Schema components
+
+Define each resource once and reuse it:
+
+```yaml title="openapi.yaml (components)"
+components:
+  schemas:
+    Money:
+      type: object
+      required: [amount, currency]
+      properties:
+        amount:
+          type: integer
+          description: Minor units, e.g. cents.
+          example: 1250
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: EUR
+
+    Product:
+      type: object
+      required: [id, name, sku, price, status]
+      properties:
+        id:
+          type: string
+          example: p_0192f3a1
+        name:
+          type: string
+        sku:
+          type: string
+        price:
+          $ref: '#/components/schemas/Money'
+        status:
+          type: string
+          enum: [active, archived]
+
+    ProductCollection:
+      type: object
+      required: [data, meta, links]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+        links:
+          $ref: '#/components/schemas/PaginationLinks'
+
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+        request_id:
+          type: string
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+```
+
+The `Problem` schema is the error envelope from the previous lesson. Declaring it as a component means every error response references the same shape, which is exactly the contract clients parse.
+
+<Callout variant="warning" title="Examples are not optional">
+  An example is the part of the spec consumers actually read. Provide a realistic `example` on schemas and parameters. A spec with types but no examples forces every integrator to guess the shape of real data.
+</Callout>
+
+## Generating versus annotating
+
+Two practical approaches:
+
+**Code-first with annotations.** Attributes or docblocks on controllers and resources generate the spec:
+
+```php title="app/Http/Controllers/Api/ProductController.php (annotated)"
+#[OA\Get(
+    path: '/v1/products',
+    operationId: 'listProducts',
+    summary: 'List products',
+    tags: ['Products'],
+    parameters: [
+        new OA\Parameter(ref: '#/components/parameters/Page'),
+        new OA\Parameter(ref: '#/components/parameters/PerPage'),
+    ],
+    responses: [
+        new OA\Response(
+            response: 200,
+            description: 'Paginated products',
+            content: new OA\JsonContent(ref: '#/components/schemas/ProductCollection'),
+        ),
+        new OA\Response(response: 429, ref: '#/components/responses/RateLimited'),
+    ],
+)]
+public function index(): AnonymousResourceCollection
+{
+    // ...
+}
+```
+
+**Code-first with runtime inference.** Tools such as Scramble read routes, form requests and resources to infer the spec with less annotation. Inference is fast to start and needs explicit hints for conditionals and error responses.
+
+| Approach | Strength | Weakness |
+| --- | --- | --- |
+| Hand-written YAML | Full control, readable | Drifts immediately |
+| Annotations | Close to code, explicit | Verbose; can drift if unvalidated |
+| Runtime inference | Little duplication | Misses conditionals; needs hints |
+| Response-driven validation | Proves the spec matches reality | Requires a test harness |
+
+The strongest setup combines two: generate from annotations or inference, then **validate against real responses** in tests. Generation makes the spec easy to keep current; validation proves the spec is true.
+
+## Validating the spec against responses
+
+A schema can be valid OpenAPI and still not match what the API returns. Add a test that validates a real response:
+
+```php title="tests/Feature/Api/OpenApiContractTest.php"
+<?php
+
+use League\OpenAPIValidation\PSR7\ValidatorBuilder;
+
+it('matches the documented schema for a product', function () {
+    $product = Product::factory()->create();
+
+    $response = $this->getJson("/api/v1/products/{$product->id}");
+
+    $validator = (new ValidatorBuilder())
+        ->fromYamlFile(base_path('openapi.yaml'))
+        ->getResponseValidator();
+
+    $operation = new \League\OpenAPIValidation\PSR7\OperationAddress(
+        '/v1/products/{id}',
+        'get',
+    );
+
+    $validator->validate($operation, toPsrResponse($response));
+})->throwsNoExceptions();
+```
+
+The test fails when a field is added to the response but not the spec, when a type changes, or when the status code differs. It is the mechanism that turns "living documentation" from a slogan into a gate.
+
+<Hint title="Validate a sample of responses, not all of them">
+  Contract tests are most valuable on the canonical read and write paths plus each error type. You do not need to validate every combination; you need to catch drift on the shapes consumers depend on.
+</Hint>
+
+## Publishing
+
+Once the spec is generated and validated, publish it where consumers can use it:
+
+- **A hosted reference** such as Scalar, Redoc or Swagger UI, served from CI.
+- **A downloadable spec** at a stable URL, e.g. `https://api.retailos.example/openapi.json`, versioned with the API.
+- **Generated SDKs** from `operationId`s, rebuilt on release.
+- **A changelog** that links each entry to the spec diff.
+
+```yaml title=".github/workflows/docs.yml (excerpt)"
+- name: Generate OpenAPI
+  run: php artisan openapi:generate --output=openapi.json
+
+- name: Check for breaking changes
+  run: npx oasdiff breaking openapi/published.json openapi.json --fail-on ERR
+
+- name: Publish
+  run: npx @scalar/cli publish openapi.json --slug retailos
+```
+
+The spec becomes part of the release, not a wiki page someone remembers to update.
+
+## The documentation pipeline
+
+<FlowDiagram
+  title="From code to consumer"
+  steps={[
+    { title: "Annotate or infer", detail: "Routes, requests and resources describe operations and schemas." },
+    { title: "Generate", detail: "A build step emits `openapi.json` from the source of truth." },
+    { title: "Validate", detail: "Contract tests check real responses against the spec." },
+    { title: "Diff", detail: "CI compares with the published spec and fails on breaking changes." },
+    { title: "Publish", detail: "Hosted reference, downloadable spec and generated SDKs." },
+    { title: "Record", detail: "Changelog entry links to the spec diff and the sunset date." },
+  ]}
+  caption="Each step reduces the distance between the implementation and what consumers read. Nothing is hand-maintained twice."
+/>
+
+## Documentation that answers questions
+
+A spec describes shapes; good docs also answer "how do I…". Add a short guide beside the reference:
+
+- **Authentication** — how to obtain and refresh a token, with a curl example.
+- **Pagination** — which endpoints are cursor-based, and how to walk pages.
+- **Errors** — the envelope, the codes, and how to handle a 429.
+- **Rate limits** — the window, the headers, and backoff guidance.
+- **Webhooks** — payload shape, signature verification, retries.
+- **Sandbox** — how to get test credentials and seed data.
+
+<Callout variant="note" title="The spec is not the whole documentation">
+  OpenAPI answers "what fields and statuses exist". It does not explain sequencing, idempotency keys or retry policy well. Pair the generated reference with a short, hand-written guide for the flows a schema cannot express.
+</Callout>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Hand-written spec",
+      strengths: "Readable; full control",
+      costs: "Drifts immediately; double maintenance",
+      useWhen: "Never as the only source",
+    },
+    {
+      approach: "Annotations",
+      strengths: "Close to code; explicit",
+      costs: "Verbose; needs validation to stay honest",
+      useWhen: "Teams that want control near the controller",
+    },
+    {
+      approach: "Runtime inference",
+      strengths: "Little duplication; fast to adopt",
+      costs: "Misses conditionals; needs hints",
+      useWhen: "Laravel APIs with resources and form requests",
+    },
+    {
+      approach: "Contract tests",
+      strengths: "Proves the spec matches responses",
+      costs: "Test harness and fixtures",
+      useWhen: "Every published API",
+    },
+    {
+      approach: "Generated SDKs",
+      strengths: "Consumers get typed clients",
+      costs: "Release pipeline and versioning",
+      useWhen: "External and partner APIs",
+    },
+  ]}
+  caption="Generate the spec, validate it against real responses, and publish it from CI. A hand-maintained spec is a promise to drift."
+/>
+
+## Common mistakes
+
+- **A hand-written spec with no validation.** Wrong by the next sprint.
+- **Documenting only the happy path.** Clients crash on the first 429.
+- **No `operationId`.** SDK generation and test references are unstable.
+- **Copying schemas instead of referencing components.** Fixes must be applied in many places.
+- **No examples.** Consumers guess the real payload.
+- **Publishing a spec that differs from production.** Worse than no spec.
+- **No breaking-change diff.** A spec update ships silently.
+- **Documentation in a wiki.** Disconnected from the release.
+- **Ignoring webhooks and async flows.** The hardest parts are undocumented.
+- **Treating the spec as complete documentation.** Flows and retries need prose.
+
+## Summary
+
+Living documentation is generated from the implementation and validated against real responses on every build. Describe operations with stable `operationId`s, reference reusable schemas including the error envelope, and declare security and errors per operation. Generate the spec from annotations or inference, validate it with contract tests, diff it in CI for breaking changes, and publish it from the release pipeline.
+
+Pair the generated reference with a short guide for authentication, pagination, errors, rate limits and webhooks — the flows a schema cannot express. With Modules 07 through 09 complete, RetailOS has an identity layer, an access-control layer and an API surface whose contract is enforced, not aspirational.
+
+<KnowledgeCheck
+  question="Why is a hand-written OpenAPI file likely to drift?"
+  options={[
+    "OpenAPI is not expressive enough.",
+    "It is maintained separately from the code, so implementation changes do not update it.",
+    "YAML cannot represent JSON.",
+    "It cannot be version-controlled.",
+  ]}
+  answer={1}
+  explanation="Independent maintenance means every code change is a chance to forget the spec. Generation or validation in CI closes the gap."
+/>
+
+<KnowledgeCheck
+  question="What does a contract test that validates a real response against the spec prove?"
+  options={[
+    "That the code compiles.",
+    "That the documented schema and status match what the API actually returns.",
+    "That the database is reachable.",
+    "That the API is fast.",
+  ]}
+  answer={1}
+  explanation="It catches drift where it matters: fields, types and status codes the implementation produces versus what the document claims."
+/>
+
+<KnowledgeCheck
+  question="Why give every operation a stable `operationId`?"
+  options={[
+    "It makes the YAML shorter.",
+    "Generated SDKs and test references depend on a stable, unique identifier.",
+    "It is required for authentication.",
+    "It controls pagination.",
+  ]}
+  answer={1}
+  explanation="`operationId` is the durable name of an operation. Changing it breaks generated clients and links, so it must be stable and unique."
+/>
+
+<KnowledgeCheck
+  question="What should the spec declare beyond a successful response?"
+  options={[
+    "Only the request body.",
+    "Every error response, security scheme and required parameter.",
+    "The database schema.",
+    "The deployment region.",
+  ]}
+  answer={1}
+  explanation="Consumers need to know what can fail and what authentication is required. Omitting errors and security leaves the most failure-prone paths undocumented."
+/>
+
+## Challenge
+
+<Challenge
+  title="Make the documentation unbreakable"
+  deliverables={[
+    "A generated OpenAPI 3.1 document with reusable components.",
+    "Contract tests that validate real success and error responses.",
+    "A CI step that diffs the spec and fails on breaking changes.",
+    "A published reference plus a short guide for auth, pagination and errors.",
+  ]}
+>
+  Take an existing API and generate its specification from annotations or inference. Add contract tests for the main read, write and error paths, wire a breaking-change diff into CI, and publish the result. Introduce a deliberate drift — rename a field in the resource only — and show that CI fails before the spec is updated.
+</Challenge>
+
+<Exercise title="Find the drift" difficulty="warm-up">
+  Compare a published spec with a live response for three endpoints. List every field, type or status that differs. Explain which differences would break a client.
+</Exercise>
+
+<Exercise title="Add the contract test" difficulty="applied">
+  Write a contract test for one endpoint that validates the response against the spec. Then add a field to the resource without updating the spec and confirm the test fails. Update the spec and confirm it passes.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Documentation written separately from the code drifts immediately.",
+    "Generate the spec from annotations or inference; treat it as a build artifact.",
+    "Reference reusable schemas, including the error envelope.",
+    "Give every operation a stable `operationId`.",
+    "Declare security and every error response, not just success.",
+    "Validate real responses against the spec in tests.",
+    "Diff the spec in CI and fail on breaking changes.",
+    "Publish from the release pipeline, and pair it with a flow guide.",
+  ]}
+/>
+
+## Further reading
+
+- OpenAPI: [Specification 3.1](https://spec.openapis.org/oas/latest.html)
+- Laravel: [Scramble](https://scramble.dedoc.co/) — API documentation generation
+- swagger-php: [Annotations](https://zircote.github.io/swagger-php/)
+- League: [OpenAPI PSR-7 validation](https://github.com/thephpleague/openapi-psr7-validator)
+- Scalar: [API reference publishing](https://scalar.com/)
+- Redoc: [OpenAPI reference](https://redocly.com/)
+- Book: *Designing APIs with Swagger and OpenAPI* by Joshua Ponelat and Lukas Rosenstock

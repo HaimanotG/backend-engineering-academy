@@ -1,0 +1,477 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Routing is the part of Laravel that most directly encodes your public API. Every route is a promise about a URL, a method, an input and a response. Controllers are the small adapters that fulfill those promises. When routes and controllers are designed together, the application's surface is legible; when they are not, you get a hundred closures that each do a little of everything.
+
+This lesson is about designing that surface deliberately: choosing the right route shape, naming routes so they can be changed safely, grouping shared concerns, and keeping controllers thin enough that the domain can be tested without HTTP.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Choose between resource routes, invokable controllers and grouped routes for a given endpoint.
+- Name, version and version-proof your URLs.
+- Group routes by middleware, prefix and domain without duplicating config.
+- Keep controllers limited to transport concerns.
+- Recognize route-model-binding and authorization boundaries early.
+- Test the route surface as a contract.
+
+## The real-world problem: the route file that became the application
+
+RetailOS starts with a tidy `routes/api.php`. Eighteen months later it has 140 routes, many defined as closures that query Eloquent, dispatch jobs and build JSON arrays inline. The file is 900 lines. Two engineers avoid touching it because merges conflict constantly.
+
+The symptoms show up as inconsistency. Some endpoints return `{"data": ...}`; others return the model directly. Some validate in the route closure with `$request->validate()`; others rely on the database to reject bad input. One endpoint accidentally exposes a `password_hash` column because nobody reviewed the array it returns.
+
+The fix is not a rewrite. It is a set of conventions applied incrementally:
+
+1. Every non-trivial endpoint gets a controller.
+2. Resource routes describe resources; custom actions get explicit names.
+3. Shared middleware and prefixes live in one group.
+4. Validation moves into form requests.
+5. Responses go through resources or explicit contracts.
+
+Each step shrinks the route file and makes the next endpoint easier to add. The route file becomes a table of contents again.
+
+<Callout variant="insight" title="Routes are an interface, not a list">
+  A route file should read like an API index: nouns, methods, versions and names. If you cannot answer "what does this URL do?" from the route definition, the handler is hiding too much.
+</Callout>
+
+## The route surface
+
+Laravel offers three ways to define a route. Each has a place.
+
+<LayerDiagram
+  title="Three route shapes"
+  layers={[
+    {
+      title: "Closure route",
+      detail: "small, local, no reuse",
+      items: ["health checks", "webhooks with one step", "prototypes"],
+    },
+    {
+      title: "Invokable controller",
+      detail: "one route, one use case",
+      items: ["custom actions", "state transitions", "commands over HTTP"],
+    },
+    {
+      title: "Resource controller",
+      detail: "CRUD over a resource",
+      items: ["index", "store", "show", "update", "destroy"],
+    },
+    {
+      title: "Route group",
+      detail: "shared concerns",
+      items: ["prefix", "middleware", "domain", "name", "controller"],
+    },
+  ]}
+  caption="Most endpoints should be controllers. Closures are for genuinely trivial routes, and resource controllers are for genuine resources."
+/>
+
+A healthy route file uses all three, but each for its purpose:
+
+```php title="routes/api.php"
+<?php
+
+use App\Http\Controllers\Api\ProductController;
+use App\Http\Controllers\Api\ReserveStockController;
+use Illuminate\Support\Facades\Route;
+
+Route::prefix('v1')->name('api.v1.')->group(function () {
+    Route::get('/health', fn () => ['status' => 'ok'])->name('health');
+
+    Route::apiResource('products', ProductController::class);
+
+    Route::post('/products/{product}/reservations', ReserveStockController::class)
+        ->name('products.reservations.store');
+});
+```
+
+The health check is a closure because it has no dependencies and no variation. Products are a resource. Reserving stock is a state transition, so it gets an invokable controller and an explicit name under the product.
+
+## Resource routes, precisely
+
+`Route::apiResource()` registers five routes:
+
+| Method | URI | Action | Name |
+| --- | --- | --- | --- |
+| GET | `/products` | `index` | `products.index` |
+| POST | `/products` | `store` | `products.store` |
+| GET | `/products/{product}` | `show` | `products.show` |
+| PUT/PATCH | `/products/{product}` | `update` | `products.update` |
+| DELETE | `/products/{product}` | `destroy` | `products.destroy` |
+
+`Route::resource()` adds `create` and `edit` for HTML forms. For APIs, use `apiResource` and skip the form routes.
+
+You can narrow a resource when an action is genuinely unsupported:
+
+```php
+Route::apiResource('products', ProductController::class)
+    ->only(['index', 'show']);
+
+Route::apiResource('suppliers', SupplierController::class)
+    ->except(['destroy']);
+```
+
+Prefer narrowing over leaving a `destroy` method that throws 405. A route that exists but always fails is a lie in the route table.
+
+For nested resources, scope the binding:
+
+```php
+Route::apiResource('suppliers.products', SupplierProductController::class)
+    ->scoped();
+```
+
+`scoped()` ensures the product is resolved within the supplier's relationship. That closes a class of cross-tenant and cross-parent access bugs before authorization even runs.
+
+## Invokable controllers
+
+A single-action controller is a class with `__invoke`:
+
+```php title="app/Http/Controllers/Api/ReserveStockController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Api;
+
+use App\Domain\Inventory\Actions\ReserveStock;
+use App\Http\Requests\ReserveStockRequest;
+use App\Http\Resources\ReservationResource;
+use Illuminate\Http\JsonResponse;
+
+final class ReserveStockController
+{
+    public function __invoke(ReserveStockRequest $request, ReserveStock $reserve): JsonResponse
+    {
+        $reservation = $reserve(
+            product: $request->product(),
+            quantity: $request->integer('quantity'),
+            operator: $request->user(),
+        );
+
+        return ReservationResource::make($reservation)
+            ->response()
+            ->setStatusCode(201);
+    }
+}
+```
+
+Use invokable controllers for actions that do not map to CRUD: approve, cancel, reserve, publish, reconcile. They keep the route file explicit and avoid stuffing a sixth method into a resource controller that no longer describes one resource.
+
+<Callout variant="warning" title="A resource controller with ten methods is not a resource">
+  If `ProductController` has `approve`, `archive`, `duplicate`, `restore` and `export`, it is a namespace, not a resource. Split the custom actions into invokable controllers and let the resource controller keep its five verbs.
+</Callout>
+
+## Route grouping
+
+Groups express shared concerns once:
+
+```php title="routes/api.php"
+Route::middleware(['auth:sanctum', 'throttle:api'])
+    ->prefix('v1')
+    ->name('api.v1.')
+    ->group(function () {
+        Route::apiResource('products', ProductController::class);
+        Route::apiResource('orders', OrderController::class);
+    });
+```
+
+Useful group attributes:
+
+| Attribute | Effect |
+| --- | --- |
+| `prefix` | Prepends a URI segment |
+| `name` | Prepends a route-name prefix |
+| `middleware` | Applies middleware to every route |
+| `domain` | Restricts to a hostname |
+| `controller` | Default controller for child routes |
+| `where` | Default parameter constraints |
+
+Nested groups compose. A `v1` group inside an `api` group inherits both prefixes, both middleware stacks and both name prefixes. This is powerful and easy to over-nest; keep the hierarchy to two or three levels.
+
+## Route naming and URL generation
+
+Names decouple code from URLs:
+
+```php
+Route::get('/products/{product}', [ProductController::class, 'show'])
+    ->name('products.show');
+
+// Later, in a controller, job or test:
+$url = route('api.v1.products.show', ['product' => $product]);
+```
+
+Rules that prevent pain:
+
+- **Name every route you generate.** Unnamed routes force callers to hard-code URLs.
+- **Prefix by area and version.** `api.v1.products.show` is unambiguous and survives a v2 alongside v1.
+- **Use the resource name, not the controller name.** Names describe the resource, so refactoring controllers does not break callers.
+- **Never build URLs by string concatenation.** Use `route()` and `url()`.
+
+A useful test asserts that a named route exists and points where you expect:
+
+```php title="tests/Feature/RouteContractTest.php"
+<?php
+
+it('exposes the product show route', function () {
+    expect(route('api.v1.products.show', ['product' => 1]))
+        ->toBe('http://localhost/api/v1/products/1');
+});
+```
+
+That test is a contract: renaming the route or changing the prefix fails before a client does.
+
+## Versioning the surface
+
+URL versioning (`/api/v1/...`) is the simplest and most common strategy. Header versioning is valid but harder to test and cache. Whatever you choose, do it once and document it.
+
+The hard part of versioning is not the URL; it is the contract. A v1 endpoint promises a response shape. Changing a field name, removing a field or changing a status code is a breaking change even if the URL stays the same.
+
+Practical rules:
+
+- Add fields; do not remove or rename them in place.
+- Introduce `/v2` only when a breaking change is unavoidable.
+- Keep v1 alive for a documented deprecation window.
+- Share controllers when the behaviour is identical and only the representation differs.
+
+<Callout variant="note" title="Version the contract, not the code">
+  Two routes can point at the same controller with different resources. The version belongs to the representation your clients depend on, not to a new copy of the business logic.
+</Callout>
+
+## Keeping controllers thin
+
+A controller should do five things and no more:
+
+1. Receive a validated request.
+2. Resolve the subject (via binding or an explicit lookup).
+3. Authorize the action.
+4. Call one application service or action.
+5. Return a response.
+
+```php title="app/Http/Controllers/Api/ProductController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Api;
+
+use App\Domain\Catalog\Actions\CreateProduct;
+use App\Domain\Catalog\Actions\UpdateProduct;
+use App\Http\Requests\StoreProductRequest;
+use App\Http\Requests\UpdateProductRequest;
+use App\Http\Resources\ProductResource;
+use App\Models\Product;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+
+final class ProductController
+{
+    public function index(): AnonymousResourceCollection
+    {
+        return ProductResource::collection(
+            Product::query()->with('stockLevel')->paginate(25),
+        );
+    }
+
+    public function store(StoreProductRequest $request, CreateProduct $create): JsonResponse
+    {
+        $product = $create($request->toData());
+
+        return ProductResource::make($product)
+            ->response()
+            ->setStatusCode(201);
+    }
+
+    public function show(Product $product): ProductResource
+    {
+        return ProductResource::make($product->load('stockLevel'));
+    }
+
+    public function update(
+        UpdateProductRequest $request,
+        Product $product,
+        UpdateProduct $update,
+    ): ProductResource {
+        return ProductResource::make(
+            $update($product, $request->toData()),
+        );
+    }
+
+    public function destroy(Product $product): JsonResponse
+    {
+        $this->authorize('delete', $product);
+        $product->delete();
+
+        return response()->json(null, 204);
+    }
+}
+```
+
+Notice what is not there: no validation arrays, no transaction management, no job dispatch, no formatting logic. Each of those has a home elsewhere.
+
+<Callout variant="danger" title="Do not put business rules in the route file">
+  A closure that creates a product, dispatches an event and returns JSON is a use case with no name. It cannot be reused by a console command or a job, and it cannot be tested without HTTP. Move it to an action.
+</Callout>
+
+## Authorization placement
+
+Authorization can live in a form request, a policy call in the controller, or a route middleware. Each is appropriate in a different place:
+
+- **Form request `authorize()`** for "can this user perform this request at all?"
+- **Policy check in the controller** for "can this user act on this specific model?"
+- **Route middleware (`can:`)** for a simple gate check that does not need the model.
+
+```php
+Route::delete('/products/{product}', [ProductController::class, 'destroy'])
+    ->middleware('can:delete,product');
+```
+
+That middleware resolves the policy with the bound model. It keeps the controller free of an authorization line and fails before the handler runs.
+
+Whichever you choose, authorize before doing work. A controller that mutates first and authorizes later is a security bug waiting for a refactor.
+
+## Testing the route surface
+
+Feature tests are the right level for routing:
+
+```php title="tests/Feature/ProductRoutesTest.php"
+<?php
+
+use App\Models\Product;
+use App\Models\User;
+
+it('lists products for an authenticated user', function () {
+    Product::factory()->count(3)->create();
+
+    $this->actingAs(User::factory()->create())
+        ->getJson('/api/v1/products')
+        ->assertOk()
+        ->assertJsonCount(3, 'data');
+});
+
+it('requires authentication', function () {
+    $this->getJson('/api/v1/products')->assertUnauthorized();
+});
+
+it('returns 404 for a missing product', function () {
+    $this->actingAs(User::factory()->create())
+        ->getJson('/api/v1/products/999999')
+        ->assertNotFound();
+});
+```
+
+These three tests cover the route's contract: success, authentication and not-found. They do not test the domain; they test the wiring. Add a `route:list` snapshot test if you want to catch accidental surface changes.
+
+<Hint title="Read the route table before debugging">
+  `php artisan route:list --path=products -v` shows method, URI, name, action and middleware. Most "wrong controller" bugs are visible there in seconds. Add `--except-vendor` to hide package routes.
+</Hint>
+
+<Steps>
+  <Step title="Name the resource">
+    Decide whether the endpoint is CRUD over a resource or a state transition. That determines the controller shape.
+  </Step>
+  <Step title="Choose the route shape">
+    Resource for CRUD, invokable for actions, closure only for trivial health or webhook endpoints.
+  </Step>
+  <Step title="Group shared concerns">
+    Put version, prefix, middleware and name prefix on one group. Do not repeat them per route.
+  </Step>
+  <Step title="Move validation out">
+    A route or controller should receive a form request, not build a rules array inline.
+  </Step>
+  <Step title="Return a resource">
+    Shape the response explicitly so columns cannot leak by accident.
+  </Step>
+  <Step title="Test the contract">
+    Success, auth failure and not-found for every resource. Add a name/URL contract test.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Resource controllers",
+      strengths: "Conventional, predictable, easy to generate and review",
+      costs: "Encourages stuffing custom actions into the same class",
+      useWhen: "Genuine CRUD over one resource",
+    },
+    {
+      approach: "Invokable controllers",
+      strengths: "One route, one use case, explicit name",
+      costs: "More files for small actions",
+      useWhen: "State transitions and custom commands",
+    },
+    {
+      approach: "Closure routes",
+      strengths: "Fast, local, no ceremony",
+      costs: "No reuse, hard to test, hides logic in the route file",
+      useWhen: "Health checks and one-line webhooks",
+    },
+    {
+      approach: "Deep route groups",
+      strengths: "Shared middleware and prefixes in one place",
+      costs: "Hard to see the effective stack; easy to over-nest",
+      useWhen: "Two or three levels of shared concerns",
+    },
+    {
+      approach: "URL versioning",
+      strengths: "Explicit, cacheable, easy to route",
+      costs: "Duplicated routes during a migration",
+      useWhen: "Public APIs with external consumers",
+    },
+  ]}
+  caption="Route shape is API design. Choose the smallest shape that expresses the resource or action honestly."
+/>
+
+## Common mistakes
+
+- **A resource controller with custom actions bolted on.** Split invokable controllers for state transitions.
+- **Unnamed routes.** Callers hard-code URLs and break on every refactor.
+- **Validation inside route closures.** It cannot be reused or tested without HTTP.
+- **Returning models directly.** Columns leak and the contract changes with the schema.
+- **Forgetting `scoped()` on nested resources.** Cross-parent access becomes possible.
+- **Authorizing after mutating.** Check first, then act.
+- **Repeating middleware on every route in a group.** Put it on the group.
+- **Versioning by copying controllers.** Share behaviour; version the representation.
+- **A route that exists only to return 405.** Narrow the resource instead.
+- **Not testing the route table.** A renamed route breaks clients silently.
+
+## Summary
+
+Routes describe the public surface; controllers adapt HTTP to one application call. Resource routes fit CRUD, invokable controllers fit state transitions and closures fit genuinely trivial endpoints. Groups carry shared middleware, prefixes and names so the route file stays a table of contents rather than a program.
+
+The discipline is to keep the controller to five steps and push everything else — validation, authorization rules, transactions, formatting — to the layer that owns it. The next lesson goes deeper into middleware, where most of the remaining HTTP surprises live.
+
+<KeyTakeaways
+  items={[
+    "Resource routes for CRUD, invokable controllers for actions, closures only for trivial endpoints.",
+    "Name every generated route with an area and version prefix.",
+    "Group shared middleware, prefixes and names instead of repeating them.",
+    "Narrow resources with `only` or `except` rather than shipping failing actions.",
+    "Use `scoped()` on nested resources to close cross-parent access.",
+    "Controllers receive validation, authorize, call one action and return a resource.",
+    "Feature tests cover the route contract: success, auth and not-found.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Routing](https://laravel.com/docs/routing) — resources, groups, naming and bindings
+- Laravel docs: [Controllers](https://laravel.com/docs/controllers) — resource and invokable controllers
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization) — policies and `can` middleware
+- Laravel docs: [API resources](https://laravel.com/docs/eloquent-resources)
+- Article: "Resource controllers are not a license to cram" — search for writing on thin controllers
+- Book: *Laravel: Up & Running* by Matt Stauffer — routing and controllers

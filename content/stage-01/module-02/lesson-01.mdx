@@ -1,0 +1,533 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A class name in PHP is not a path. It is a string that the runtime looks up in a table of declared classes. When the name is not there, PHP asks a stack of autoloaders to turn that string into a file and execute it. Composer is the autoloader almost every Laravel application uses, and PSR-4 is the convention that tells it where to look.
+
+That indirection is easy to forget because it usually disappears. You write `new StockLedger(...)`, the editor resolves the import, the class loads, and nothing visible happens. Then a deploy fails with `Class "App\Domain\Inventory\StockLedger" not found`, or a new class works locally but not in the container, and the abstraction becomes very visible at the worst possible moment.
+
+This lesson makes the mechanism concrete. You will follow a class name from the `new` keyword through Composer's generated maps, learn the exact PSR-4 rules, and build a diagnostic routine for the failures that production actually produces.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain the difference between a namespace, a directory and a fully qualified class name.
+- Trace `new App\Domain\Inventory\StockLedger()` through Composer's `ClassLoader`.
+- Apply PSR-4 correctly to application code, test code and internal packages.
+- Choose between PSR-4, an optimised classmap and an authoritative classmap.
+- Diagnose the five common autoload failures, including the case-sensitivity trap.
+- Write a deploy step that proves the production autoloader can load every class it needs.
+
+## The real-world problem: it works on the laptop
+
+RetailOS is being split into a small internal package for inventory value objects. A developer moves `StockLedger` from `app/Services` to `app/Domain/Inventory` and updates the namespace. Everything is green locally. The pull request merges, CI builds, and the staging deploy fails on the first request:
+
+```text
+Error: Class "App\Domain\Inventory\StockLedger" not found
+in app/Http/Controllers/StockController.php:24
+```
+
+The file exists. The namespace is correct. The import in the controller is correct. The problem is that staging installs dependencies with Composer's classmap optimisation enabled, and the classmap in the deployed `vendor/composer` directory was generated before the new file appeared. PSR-4 would have found it at runtime. The optimised classmap does not scan the filesystem; it trusts a list built at `composer dump-autoload` time.
+
+The same class of failure appears in several disguises:
+
+- The file is named `Stockledger.php` but the class is `StockLedger`. macOS and Windows are case-insensitive by default; Linux is not.
+- Two packages define the same class. One wins silently, depending on autoload order.
+- `composer install --no-dev` is run in production and a class is imported from a `require-dev` package.
+- A path repository points at a directory that was not copied into the image.
+- OPcache is serving a stale file after a deploy because `opcache.validate_timestamps=0` and the process was not restarted.
+
+None of these are framework bugs. They are all failures of the same model: a class name must resolve to exactly one file, and the map that resolves it must match the code that is actually deployed.
+
+<Callout variant="insight" title="The one-sentence model">
+  Composer does not "load namespaces". It registers a callable that maps a fully qualified class name to a file path using configuration generated from `composer.json`. Everything else follows from that sentence.
+</Callout>
+
+## Namespaces are names, not folders
+
+A namespace is a lexical prefix for symbols. It prevents collisions between classes that have the same short name, and it gives humans a hint about ownership. It does not create a module boundary, enforce visibility, or require a matching directory structure. PSR-4 adds the directory convention on top.
+
+```php title="app/Domain/Inventory/StockLedger.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Inventory;
+
+final class StockLedger
+{
+    // The fully qualified name is App\Domain\Inventory\StockLedger.
+}
+```
+
+The short name is `StockLedger`. The namespace is `App\Domain\Inventory`. The fully qualified class name is the namespace plus the short name. Inside another namespace you can import it:
+
+```php
+namespace App\Http\Controllers;
+
+use App\Domain\Inventory\StockLedger;
+
+final class StockController
+{
+    public function __construct(private readonly StockLedger $ledger) {}
+}
+```
+
+Three details matter in practice:
+
+1. **`use` is compile-time aliasing, not loading.** `use App\Domain\Inventory\StockLedger;` tells the compiler how to resolve the short name. It does not touch the filesystem or trigger the autoloader. Loading happens when the class is first referenced in a way that requires it.
+2. **Names are case-insensitive for resolution, but file systems are not.** PHP class names are case-insensitive (though style guides require exact case), so a reference to `stockledger` may resolve to `StockLedger` if the class is already loaded. PSR-4 path derivation uses the written name, which is where case-sensitive failures begin.
+3. **A namespace does not have to map to a directory.** You can put ten namespaces in one file, or one namespace across five directories. PSR-4 is a convention that makes the common case predictable, not a language rule.
+
+`namespace\` and `self::` are useful but easy to confuse. `namespace\Foo` resolves relative to the current namespace. `self` refers to the current class, not the namespace. Neither has anything to do with autoloading until a class is actually needed.
+
+## The class-name lifecycle
+
+When PHP encounters a class reference, it performs a short sequence:
+
+<FlowDiagram
+  title="From class reference to loaded class"
+  steps={[
+    { title: "Check declared classes", detail: "Is the fully qualified name already in the class table for this request?" },
+    { title: "Check internal classes", detail: "Classes and interfaces provided by extensions are registered at startup." },
+    { title: "Run autoloaders", detail: "Registered callables are invoked in reverse registration order until one loads the class." },
+    { title: "Composer maps the name", detail: "The ClassLoader checks classmap, PSR-4 prefixes and fallback directories." },
+    { title: "Include the file", detail: "The file is executed; the class declaration becomes visible to the runtime." },
+    { title: "Fail loudly", detail: "If every autoloader declines, PHP throws an Error for the missing class." },
+  ]}
+  caption="The class table is per request in PHP-FPM. Under Octane or a worker, classes stay loaded for the life of the process, which changes the failure mode."
+/>
+
+The per-request table explains a subtle production behaviour. Under PHP-FPM, a class that was loaded in a previous request is gone in the next one, so a hidden autoload failure reappears on every request. Under Octane, a worker may keep the class from an earlier deploy, masking the problem until the worker restarts. Both behaviours are consistent with the same rule: the class table belongs to the process, not to the application.
+
+Composer registers its loader early, usually through `vendor/autoload.php`, which is required by the application's front controller. Laravel's `public/index.php` does exactly that. The loader is registered with `prepend = true`, so it runs before most other autoloaders. That ordering is intentional: Composer should win for the classes it knows about, and third-party autoloaders should be a fallback.
+
+## Inside Composer's generated maps
+
+Composer reads `composer.json` and generates a set of PHP files under `vendor/composer/`. The important ones are:
+
+| File | Purpose |
+| --- | --- |
+| `autoload_real.php` | Bootstraps the loader, registers prefixes and classmaps |
+| `autoload_psr4.php` | Maps namespace prefixes to one or more directories |
+| `autoload_classmap.php` | Maps exact class names to files (generated classes, optimized code) |
+| `autoload_files.php` | Lists files to include eagerly on every request |
+| `autoload_static.php` | Static version of the maps used by the fast path |
+| `installed.php` / `installed.json` | Installed package metadata and versions |
+
+A simplified PSR-4 map from RetailOS might look like this:
+
+```php title="vendor/composer/autoload_psr4.php (illustrative)"
+<?php
+
+return [
+    'App\\' => [__DIR__ . '/../..' . '/app'],
+    'Database\\Factories\\' => [__DIR__ . '/../..' . '/database/factories'],
+    'Database\\Seeders\\' => [__DIR__ . '/../..' . '/database/seeders'],
+    'RetailOS\\Money\\' => [__DIR__ . '/../..' . '/packages/money/src'],
+    'Tests\\' => [__DIR__ . '/../..' . '/tests'],
+];
+```
+
+When Composer's loader receives `App\Domain\Inventory\StockLedger`, it does four things:
+
+1. Normalise the class name by trimming a leading backslash.
+2. Look for the longest matching PSR-4 prefix. Here it is `App\`.
+3. Remove the prefix and turn the remainder into a relative path: `Domain/Inventory/StockLedger.php`.
+4. Append that path to each directory registered for the prefix and include the first file that exists.
+
+The longest-prefix rule is what lets `RetailOS\Money\` and `App\` coexist without ambiguity. It is also why an overly broad prefix such as an empty string or `\` is dangerous: it will try to resolve every unknown class under one directory.
+
+<Callout variant="warning" title="Prefixes must end with a backslash">
+  PSR-4 prefixes in `composer.json` are written with a trailing `\\` inside JSON: `"App\\": "app/"`. A prefix without the trailing separator can match a sibling namespace by accident. Composer normalises some cases, but the explicit form is the only one that is easy to review.
+</Callout>
+
+You can inspect the live loader rather than guessing. This snippet is a useful debugging tool in a container or on a staging host:
+
+```php title="Dump the loader's configuration"
+<?php
+
+/** @var Composer\Autoload\ClassLoader $loader */
+$loader = require __DIR__ . '/vendor/autoload.php';
+
+foreach ($loader->getPrefixesPsr4() as $prefix => $directories) {
+    echo $prefix, ' => ', implode(', ', $directories), PHP_EOL;
+}
+
+var_dump($loader->findFile(App\Domain\Inventory\StockLedger::class));
+```
+
+`findFile()` returns the path Composer would include, or `false` if no mapping matches. If it returns `false` while the file exists, the map or the path is wrong. If it returns a path that is not the file you expect, you have a duplicate or a stale map.
+
+## PSR-4, precisely
+
+PSR-4 is a small specification with large consequences. The rules are:
+
+1. A fully qualified class name has the form `<Namespace>\<Class>`.
+2. A namespace prefix maps to a base directory.
+3. The sub-namespace after the prefix maps to subdirectories. Namespace separators become directory separators.
+4. The class name maps to a file with a `.php` suffix.
+5. The file name must match the class name exactly, including case.
+6. The file must contain the class, with no side effects beyond declarations.
+
+For the mapping `"App\\": "app/"`, the class `App\Domain\Inventory\StockLedger` resolves to `app/Domain/Inventory/StockLedger.php`. For `"RetailOS\\Money\\": "packages/money/src/"`, the class `RetailOS\Money\Money` resolves to `packages/money/src/Money.php`.
+
+A prefix can map to multiple directories. Composer tries them in order:
+
+```json title="composer.json"
+{
+  "autoload": {
+    "psr-4": {
+      "App\\": ["app/", "src/"]
+    }
+  }
+}
+```
+
+Multiple directories are useful during a migration, but they make the source of a class ambiguous. Prefer one directory per prefix unless you are deliberately layering overrides.
+
+`autoload-dev` follows the same rules but is only included when dev dependencies are installed. Keep test namespaces there so production images do not carry test code:
+
+```json title="composer.json"
+{
+  "autoload": {
+    "psr-4": {
+      "App\\": "app/",
+      "RetailOS\\Money\\": "packages/money/src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Tests\\": "tests/",
+      "RetailOS\\Money\\Tests\\": "packages/money/tests/"
+    }
+  }
+}
+```
+
+<Callout variant="note" title="PSR-0 is history">
+  Older packages may still use PSR-0, where underscores in the class name map to directories. PSR-4 is the modern convention and the only one you should choose for new code. Composer supports both, but mixing them in one namespace is a reliable way to create duplicate-class bugs.
+</Callout>
+
+## Optimised and authoritative classmaps
+
+PSR-4 does a small amount of work per class: string comparison, path construction and a filesystem check. For a large application that can add up, so Composer can generate a classmap that maps every class to its file.
+
+```bash
+composer dump-autoload --optimize
+# or, with the short flag
+composer dump-autoload -o
+```
+
+The optimised loader still honours PSR-4 for classes that are not in the classmap. That is the safe default: known classes are fast, and newly added classes still resolve. The trade-off is that the classmap can be stale without breaking resolution, which hides deployment mistakes until you enable the next level.
+
+```bash
+composer dump-autoload --classmap-authoritative
+```
+
+Authoritative mode disables PSR-4 fallback entirely. If a class is not in the classmap, it does not exist as far as the loader is concerned. This is the fastest and most predictable production mode, and it is also the mode that turns "I forgot to regenerate the autoloader" into an immediate, visible failure.
+
+| Mode | New class without dump | Speed | Typical use |
+| --- | --- | --- | --- |
+| PSR-4 only | Works | Baseline | Local development |
+| Optimised (`-o`) | Works via PSR-4 fallback | Faster | Most deployments |
+| Authoritative | Fails | Fastest | Immutable production images |
+| APCu cache | Works, cached misses | Fast, shared memory | Long-lived hosts with APCu |
+
+There is also an APCu mode:
+
+```bash
+composer dump-autoload --apcu
+```
+
+It caches lookups in shared memory. The cache is per host and survives requests, so a deploy must clear or restart APCu along with the application. Do not enable it unless you have a deployment step that clears it.
+
+<Callout variant="danger" title="The authoritative deploy trap">
+  If you build an image with `--classmap-authoritative` and then copy new application files into a running container, the new classes will not load. The classmap is part of the image. Treat the autoloader as build output, not as mutable state.
+</Callout>
+
+## Eager files and side effects
+
+Composer also supports `autoload.files`, a list of files included on every request before any class is used. Laravel's helper functions historically relied on this mechanism.
+
+```json title="composer.json"
+{
+  "autoload": {
+    "files": ["src/helpers.php"]
+  }
+}
+```
+
+Every file in the list is included eagerly by `vendor/autoload.php`, in dependency order. That means:
+
+- The file runs on every request, even when its functions are never called.
+- It must not assume application state, configuration or a database connection.
+- It must be safe to include more than once in long-lived processes.
+- It can slow down boot if it does real work.
+
+Use `files` for function definitions and constants that cannot be autoloaded, and nothing else. If you find yourself putting class definitions or service registration there, you are fighting the autoloader.
+
+## Laravel's mapping
+
+A standard Laravel `composer.json` maps the application, factories and seeders:
+
+```json title="composer.json (Laravel excerpt)"
+{
+  "autoload": {
+    "psr-4": {
+      "App\\": "app/",
+      "Database\\Factories\\": "database/factories/",
+      "Database\\Seeders\\": "database/seeders/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Tests\\": "tests/"
+    }
+  }
+}
+```
+
+Laravel itself is a set of Composer packages under the `Illuminate\` namespace. The framework's service providers are discovered from installed package metadata, not from an application registry. That is why adding a package can register new behaviour without editing `config/app.php`: Composer's installed metadata tells Laravel which providers to load.
+
+This has an autoload consequence. Package discovery reads `vendor/composer/installed.json`. If you build a production image with `--no-dev`, only production packages are present, so only their providers are discovered. A provider from a dev-only package will simply not exist in production, which is correct until application code imports a class from that package.
+
+## Diagnosing autoload failures
+
+When a class is not found, work from the outside in. The goal is to answer one question: does the loader in this process map this exact class name to the file that should define it?
+
+<Steps>
+  <Step title="Confirm the fully qualified name">
+    Check the namespace declaration in the file and the reference in the caller. A typo in either place produces a different string, and the loader is not wrong.
+  </Step>
+  <Step title="Confirm the file name and case">
+    On Linux, `StockLedger.php` and `Stockledger.php` are different files. Compare the class name, file name and namespace segment character by character.
+  </Step>
+  <Step title="Inspect the generated map">
+    Run the loader dump above inside the failing environment. `findFile()` is the ground truth for what Composer will do in that process.
+  </Step>
+  <Step title="Regenerate and retry">
+    If the class is new, run `composer dump-autoload -o` locally. In a container, rebuild the image so the generated maps are part of the artifact.
+  </Step>
+  <Step title="Check for duplicates">
+    If `findFile()` points at the wrong file, search `vendor/composer/autoload_classmap.php` and `autoload_psr4.php` for the class and namespace. Two packages defining the same symbol is a dependency problem, not an autoload problem.
+  </Step>
+  <Step title="Check OPcache and worker state">
+    If the map is correct and the file exists, restart PHP-FPM or the Octane workers. With `opcache.validate_timestamps=0`, the engine will keep serving the old file until the process recycles.
+  </Step>
+</Steps>
+
+A useful shell check for a production image runs inside the same PHP version and user as the application:
+
+```bash title="scripts/check-autoload.php"
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../vendor/autoload.php';
+
+$classes = [
+    App\Domain\Inventory\StockLedger::class,
+    App\Domain\Inventory\Quantity::class,
+    RetailOS\Money\Money::class,
+];
+
+$failed = false;
+
+foreach ($classes as $class) {
+    if (!class_exists($class)) {
+        fwrite(STDERR, "Missing class: {$class}\n");
+        $failed = true;
+    }
+}
+
+exit($failed ? 1 : 0);
+```
+
+Wire it into the deploy after `composer install` and before traffic shifts. It catches the expensive failures without booting the whole application.
+
+<Hint title="A faster local diagnosis">
+  If `php artisan` works but the web request fails, compare the PHP binary and the working directory. A CLI using a different `vendor/autoload.php` can hide a broken web autoloader, and a missing working directory changes relative paths in some configurations.
+</Hint>
+
+## Common mistakes
+
+- **Relying on the editor.** The IDE has its own index. It can resolve a class that the runtime cannot, especially after a move.
+- **Committing `vendor/` inconsistently.** Some environments have it, some do not. The generated maps then differ from the source.
+- **Running `composer install` without `dump-autoload` after adding a classmap-only file.** With PSR-4 this is usually fine, with authoritative mode it is not.
+- **Using `--no-dev` in CI for tests that need dev dependencies.** The failure looks like a missing class, not a missing dependency.
+- **Assuming case-insensitivity.** It works on a laptop and fails on the first Linux container.
+- **Putting classes in `files`.** Eager files are for functions and constants. Classes belong in PSR-4 or the classmap.
+- **Editing generated files.** `vendor/composer/*.php` is build output. Change `composer.json` and regenerate.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "PSR-4 only",
+      strengths: "Simple, no build step for new classes, easy to debug",
+      costs: "Slightly slower lookups, filesystem checks on every miss",
+      useWhen: "Local development and small applications",
+    },
+    {
+      approach: "Optimised classmap",
+      strengths: "Fast for known classes, still supports new classes",
+      costs: "Map can be stale, extra build step",
+      useWhen: "Most production deployments",
+    },
+    {
+      approach: "Authoritative classmap",
+      strengths: "Fastest resolution and a hard guarantee that the image is complete",
+      costs: "New classes fail until the image is rebuilt",
+      useWhen: "Immutable containers with a rebuild-based deploy",
+    },
+    {
+      approach: "Multiple PSR-4 directories",
+      strengths: "Useful during a migration or for overrides",
+      costs: "Ambiguous ownership, order-dependent resolution",
+      useWhen: "A short-lived migration with a removal date",
+    },
+  ]}
+  caption="Choose the strictest mode your deployment process can support. Strictness converts hidden deployment mistakes into visible failures."
+/>
+
+## Testing the autoloader
+
+Autoloading is infrastructure, so test it as infrastructure. A unit test for a class does not prove the production loader can find it, because the test process already has the class loaded.
+
+Three checks are worth having:
+
+```php title="tests/Architecture/AutoloadTest.php"
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Architecture;
+
+use App\Domain\Inventory\StockLedger;
+use PHPUnit\Framework\TestCase;
+use RetailOS\Money\Money;
+
+final class AutoloadTest extends TestCase
+{
+    public function test_production_classes_resolve_to_files(): void
+    {
+        foreach ([StockLedger::class, Money::class] as $class) {
+            self::assertTrue(class_exists($class), "{$class} is not autoloadable");
+        }
+    }
+}
+```
+
+That test still runs in a process where Composer is available, so pair it with a container-level check:
+
+```bash
+docker run --rm retailos:test php scripts/check-autoload.php
+```
+
+Finally, keep a CI job that installs with the production flags:
+
+```yaml title=".github/workflows/ci.yml (excerpt)"
+- name: Production dependency install
+  run: composer install --no-dev --prefer-dist --classmap-authoritative --no-interaction
+
+- name: Verify autoload
+  run: php scripts/check-autoload.php
+```
+
+The first command builds the same loader shape production uses. The second proves the classes that matter are in it. Together they catch the failure that local development cannot.
+
+<Exercise title="Map a namespace by hand" difficulty="warm-up">
+  Given the mapping `"RetailOS\\Inventory\\": "packages/inventory/src/"`, write the file path for `RetailOS\Inventory\Stock\Ledger`. Then add a second mapping `"RetailOS\\": "packages/"` and explain which prefix wins and why.
+</Exercise>
+
+<Exercise title="Reproduce the stale classmap" difficulty="applied">
+  Create a class, dump an authoritative autoloader, add a second class without dumping, and confirm the second class fails. Then regenerate and confirm it loads. Record the exact error and the command that fixes it.
+</Exercise>
+
+<Challenge
+  title="Build an autoload smoke check for RetailOS"
+  deliverables={[
+    "A script that resolves every domain class in app/Domain from the production autoloader",
+    "A CI step that installs with --no-dev --classmap-authoritative and runs the script",
+    "A short README note explaining when to regenerate the autoloader",
+  ]}
+>
+  Extend the check to walk `app/Domain` recursively, derive the expected class name from each file, and fail if any class is missing. Treat the file system as the source of truth for what should exist, and the autoloader as the thing under test.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="A new class works locally but fails in a container built with --classmap-authoritative. What is the most likely cause?"
+  options={[
+    "PHP does not support namespaces in containers.",
+    "The classmap was generated before the class was added, so the loader has no entry for it.",
+    "The class name is too long for the classmap.",
+    "Composer requires the class to be in the global namespace.",
+  ]}
+  answer={1}
+  explanation="Authoritative mode disables PSR-4 fallback. The loader only knows the classes recorded in the generated classmap, so a class added after the dump cannot resolve. Rebuild the image or regenerate the autoloader in the build step."
+/>
+
+<KnowledgeCheck
+  question="What does `use App\Domain\Inventory\StockLedger;` do at runtime?"
+  options={[
+    "It includes the class file immediately.",
+    "It registers the class with Composer.",
+    "It creates a compile-time alias for the short name; loading happens later, on first use.",
+    "It copies the class into the current namespace.",
+  ]}
+  answer={2}
+  explanation="`use` is an aliasing declaration. It tells the compiler how to resolve a short name but does not load anything. The autoloader runs when the class is first needed, for example when it is instantiated or when a static method is called."
+/>
+
+<KnowledgeCheck
+  question="Why does a class file that works on macOS fail on a Linux production host?"
+  options={[
+    "Linux does not support PSR-4.",
+    "The file name or directory case does not match the class name, and Linux file systems are case-sensitive.",
+    "Composer generates different maps on macOS.",
+    "PHP class names are case-sensitive on Linux only.",
+  ]}
+  answer={1}
+  explanation="PSR-4 derives a case-sensitive path from the class name. macOS is usually case-insensitive, so `Stockledger.php` can satisfy `StockLedger` locally. Linux is case-sensitive, so the same lookup fails. Match file and class case exactly."
+/>
+
+## Summary
+
+Autoloading is a lookup, not magic. A namespace is a name; PSR-4 is a prefix-to-directory convention; Composer generates a loader from `composer.json`; the loader maps a fully qualified class name to a file and includes it. Once you hold that model, the failure modes become ordinary: wrong name, wrong case, stale map, duplicate class, missing package, stale opcode cache.
+
+The production rule is simple. Build the autoloader as part of the artifact, use the strictest mode your deploy can support, and prove that the artifact can resolve the classes it needs before traffic arrives. That is a five-minute check that prevents a class of outages.
+
+<KeyTakeaways
+  items={[
+    "A namespace is a symbol prefix; PSR-4 is the convention that maps it to directories.",
+    "Composer's loader resolves the longest matching prefix and includes the first existing file.",
+    "`use` aliases a name at compile time; it does not load a class.",
+    "Optimised classmaps add a build step; authoritative classmaps remove the PSR-4 fallback.",
+    "Case mismatches work on macOS and fail on Linux, which is why they escape local testing.",
+    "Eager `autoload.files` are for functions and constants, not classes.",
+    "Deploy a production-flag install plus an autoload smoke check before shifting traffic.",
+  ]}
+/>
+
+## Further reading
+
+- PHP Manual: [Autoloading classes](https://www.php.net/manual/en/language.oop5.autoload.php) and [Namespaces](https://www.php.net/manual/en/language.namespaces.php)
+- PSR-4: [Autoloader specification](https://www.php-fig.org/psr/psr-4/)
+- Composer docs: [Autoloading](https://getcomposer.org/doc/04-schema.md#autoload) and [Optimising the autoloader](https://getcomposer.org/doc/articles/autoloader-optimization.md)
+- Composer docs: [The composer.json schema](https://getcomposer.org/doc/04-schema.md)
+- Laravel docs: [Package discovery](https://laravel.com/docs/packages#package-discovery)
+- Article: "Composer's autoloader, explained" by the Composer maintainers (search the Composer blog)

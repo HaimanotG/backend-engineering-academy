@@ -1,0 +1,318 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Normalization is usually taught as a set of forms to memorize. That framing misses the point. The normal forms are a way of asking one question: does every fact have exactly one home? When the answer is yes, updates cannot contradict each other. When it is no, every write is a chance to create inconsistent data.
+
+This lesson applies the forms to realistic RetailOS schemas, chooses keys deliberately, and then goes beyond normalization to the constraints that make invalid states unrepresentable.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Apply 1NF through 3NF to a schema proposal and explain each violation.
+- Choose natural versus surrogate keys with a clear rationale.
+- Use primary, foreign, unique, check and exclusion constraints as correctness tools.
+- Decide when a constraint belongs in the database versus the application.
+- Review a schema for update, insert and delete anomalies.
+
+## The real-world problem: the supplier address that disagreed with itself
+
+RetailOS stores supplier information in the purchase orders table: `supplier_name`, `supplier_email`, `supplier_address`. It is convenient because an order is a document and the data is right there.
+
+Then a supplier changes its address. Orders created before the change still show the old address — which is correct for a historical document, but the team also uses the order table as the supplier directory. Two sources of truth disagree, and support cannot tell which is current.
+
+The team splits the data: a `suppliers` table owns current contact details, and `purchase_orders` keeps a snapshot of the address at issue time for the printed document. Now there is one owner for "current" and one deliberate copy for "historical."
+
+The bug was not duplication itself. It was duplication with no owner and no rule. Normalization is the discipline of naming the owner.
+
+<Callout variant="insight" title="Normalization is about ownership">
+  Each fact should have one authoritative row. If the same fact appears in two places, one must be a deliberate snapshot with a documented rule. Otherwise the copies drift.
+</Callout>
+
+## The normal forms, practically
+
+<FlowDiagram
+  title="A practical normalization pass"
+  steps={[
+    { title: "1NF", detail: "Every column holds one atomic value; no repeating groups." },
+    { title: "2NF", detail: "Every non-key column depends on the whole primary key." },
+    { title: "3NF", detail: "No non-key column depends on another non-key column." },
+    { title: "Beyond 3NF", detail: "BCNF and 4NF for overlapping keys and multivalued facts." },
+    { title: "Then denormalize", detail: "Only with a measured reason and an owner for each copy." },
+  ]}
+  caption="The forms are a checklist for anomalies, not a destination. Stop when each fact has one home."
+/>
+
+### First normal form
+
+A table is in 1NF when each column contains a single atomic value and there are no repeating groups. A `phone_numbers text` column holding `"555-0100, 555-0101"` violates 1NF. So does a set of columns `line_1_sku`, `line_2_sku`, `line_3_sku`.
+
+The fix is a child table:
+
+```sql
+CREATE TABLE supplier_contacts (
+    supplier_id bigint NOT NULL REFERENCES suppliers (id) ON DELETE CASCADE,
+    kind        text NOT NULL CHECK (kind IN ('phone', 'email')),
+    value       text NOT NULL,
+    PRIMARY KEY (supplier_id, kind, value)
+);
+```
+
+PostgreSQL arrays and JSONB are legitimate exceptions when the value is genuinely a single document, such as an event payload. They are not a way to avoid a child table for entities you query and join.
+
+### Second normal form
+
+2NF applies to composite keys: every non-key column must depend on the whole key. In a table keyed by `(order_id, product_id)`, a column `product_name` depends only on `product_id`, so it violates 2NF.
+
+The fix is to store the name where it belongs — the product — or, for a historical document, store it as an intentional snapshot with a name that says so:
+
+```sql
+CREATE TABLE purchase_order_lines (
+    order_id          bigint NOT NULL REFERENCES purchase_orders (id) ON DELETE CASCADE,
+    product_id        bigint NOT NULL REFERENCES products (id),
+    product_name_snapshot text NOT NULL,
+    quantity          integer NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (order_id, product_id)
+);
+```
+
+The `_snapshot` suffix is not decoration. It tells the next engineer that this value is intentionally frozen and must not be updated when the product is renamed.
+
+### Third normal form
+
+3NF forbids transitive dependencies: a non-key column that depends on another non-key column. In a `products` table with `supplier_id`, `supplier_name` and `supplier_email`, the contact details depend on `supplier_id`, not on the product key.
+
+The fix is a `suppliers` table and a foreign key. The same pattern appears with `category_name`, `warehouse_city` and `tax_rate_label`.
+
+A useful test: for every column, ask "what does this value describe?" If the answer is another non-key column, it belongs in a different table.
+
+## Keys
+
+### Natural versus surrogate
+
+A natural key is a value from the domain: an ISO country code, a supplier's account number, a SKU. A surrogate key is generated: an identity column or UUID.
+
+| Choice | Strengths | Costs |
+| --- | --- | --- |
+| Natural | Meaningful, no extra column, prevents duplicates | Can change; may be wide; sometimes not unique |
+| Surrogate | Stable, narrow, easy to join | Requires a unique constraint on the natural key |
+| Both | Surrogate for joins, natural as unique | Slightly more storage |
+
+The pragmatic default is a surrogate primary key plus a unique constraint on the natural identifier:
+
+```sql
+CREATE TABLE products (
+    id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id bigint NOT NULL REFERENCES tenants (id),
+    sku       text NOT NULL,
+    UNIQUE (tenant_id, sku)
+);
+```
+
+Now joins use a stable integer, and the domain rule "SKU is unique within a tenant" is enforced. If the SKU format changes, the primary key does not.
+
+<Callout variant="warning" title="Do not use email or username as a primary key">
+  People change email addresses. A primary key should never change; if it can, it is a natural key masquerading as an identifier. Use a surrogate and a unique constraint.
+</Callout>
+
+### Composite keys
+
+Composite primary keys are correct for join tables and for entities whose identity is the pair:
+
+```sql
+CREATE TABLE stock_levels (
+    warehouse_id bigint NOT NULL REFERENCES warehouses (id),
+    product_id   bigint NOT NULL REFERENCES products (id),
+    quantity     integer NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+    PRIMARY KEY (warehouse_id, product_id)
+);
+```
+
+Column order matters for indexes: the primary key index is `(warehouse_id, product_id)`, so queries filtered by `warehouse_id` alone can use it; queries filtered by `product_id` alone need a separate index.
+
+## Constraints as correctness tools
+
+Normalization shapes the tables. Constraints protect the rows.
+
+| Constraint | Enforces | Example |
+| --- | --- | --- |
+| `NOT NULL` | Presence | Every order has a supplier |
+| `UNIQUE` | No duplicates | One SKU per tenant |
+| `PRIMARY KEY` | Identity and uniqueness | Row identity |
+| `FOREIGN KEY` | Referential integrity | Lines belong to an order |
+| `CHECK` | A row-level predicate | Quantity is positive |
+| `EXCLUDE` | No overlapping ranges | No double-booked warehouse slot |
+
+### Check constraints
+
+```sql
+ALTER TABLE purchase_order_lines
+    ADD CONSTRAINT quantity_positive CHECK (quantity > 0),
+    ADD CONSTRAINT unit_cost_non_negative CHECK (unit_cost_minor >= 0);
+```
+
+Checks are cheap and run on every write. Prefer them to application-only validation for invariants that must hold regardless of caller.
+
+### Exclusion constraints
+
+An exclusion constraint prevents overlapping values using an operator. The canonical example is warehouse slot booking:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE warehouse_slots (
+    warehouse_id bigint NOT NULL REFERENCES warehouses (id),
+    slot         tstzrange NOT NULL,
+    order_id     bigint NOT NULL REFERENCES purchase_orders (id),
+    EXCLUDE USING gist (warehouse_id WITH =, slot WITH &&)
+);
+```
+
+That single constraint makes double-booking impossible, even under concurrent writes. Application-level "check then insert" cannot offer the same guarantee without locking.
+
+<Callout variant="note" title="Partial unique indexes enforce conditional uniqueness">
+  Sometimes uniqueness applies only to a subset. A partial unique index expresses that precisely:
+  `CREATE UNIQUE INDEX one_active_order_per_supplier ON purchase_orders (supplier_id) WHERE status = 'submitted';`
+</Callout>
+
+## Anomalies and how to find them
+
+A normalized schema prevents three anomaly classes:
+
+- **Update anomaly.** Changing one fact requires updating many rows, and a missed row creates disagreement.
+- **Insert anomaly.** You cannot record one fact without another that does not exist yet.
+- **Delete anomaly.** Deleting one fact removes unrelated facts.
+
+A review technique: write the facts as sentences.
+
+```text
+A product has one name.
+A product belongs to one tenant.
+A supplier has one current address.
+An order line records the price at the time of order.
+```
+
+For each sentence, identify the table and column that owns it. If a fact appears in two tables, one is a snapshot or a bug.
+
+## Testing constraints
+
+Constraints deserve tests because migrations can remove them:
+
+```php title="tests/Feature/Schema/ConstraintTest.php"
+<?php
+
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+
+it('prevents overlapping warehouse slots', function () {
+    $warehouse = warehouse();
+    $order = order();
+
+    DB::table('warehouse_slots')->insert([
+        'warehouse_id' => $warehouse->id,
+        'slot' => '[2026-01-01 08:00, 2026-01-01 10:00)',
+        'order_id' => $order->id,
+    ]);
+
+    $this->expectException(QueryException::class);
+
+    DB::table('warehouse_slots')->insert([
+        'warehouse_id' => $warehouse->id,
+        'slot' => '[2026-01-01 09:00, 2026-01-01 11:00)',
+        'order_id' => $order->id,
+    ]);
+});
+```
+
+The test documents the invariant and fails if the constraint is dropped.
+
+<Hint title="Ask the database, not the ORM">
+  `\d+ table_name` in psql and `php artisan db:table table_name` show columns, indexes and constraints. When behaviour disagrees with the migration, inspect the actual database.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Fully normalized",
+      strengths: "One home per fact; no update anomalies",
+      costs: "More joins; reporting queries get longer",
+      useWhen: "Transactional core",
+    },
+    {
+      approach: "Snapshot columns",
+      strengths: "Historical documents stay correct",
+      costs: "Duplication that must be named and never updated",
+      useWhen: "Invoices, orders, audit records",
+    },
+    {
+      approach: "Surrogate keys",
+      strengths: "Stable joins; identifiers never change",
+      costs: "Extra column and unique constraint",
+      useWhen: "Almost every entity",
+    },
+    {
+      approach: "Natural keys",
+      strengths: "Meaningful, no extra column",
+      costs: "Values can change or be non-unique",
+      useWhen: "Stable standards such as ISO codes",
+    },
+    {
+      approach: "Database constraints",
+      strengths: "Cannot be bypassed by any caller",
+      costs: "Migrations must manage them; errors surface as exceptions",
+      useWhen: "Every invariant that must always hold",
+    },
+  ]}
+  caption="Normalize the ownership, then constrain the invariants. Snapshots are allowed when they are named and deliberate."
+/>
+
+## Common mistakes
+
+- **Storing a list in a text column.** Violates 1NF and makes queries fragile.
+- **Copying a name into a child table without a snapshot policy.** The copies drift.
+- **Using a mutable natural key as the primary key.** Every related row must change with it.
+- **Relying on the application for uniqueness.** Concurrent requests can both pass a check-then-insert.
+- **Adding a surrogate key and forgetting the natural unique constraint.** Duplicates return.
+- **Composite keys in the wrong column order.** Indexes stop serving the common query.
+- **No exclusion constraint for overlapping ranges.** Double-booking appears under load.
+- **Dropping a constraint in a migration without a test.** The invariant silently disappears.
+
+## Summary
+
+Normalization is a discipline for giving every fact one owner. 1NF removes repeating groups, 2NF removes partial dependencies, and 3NF removes transitive ones. Beyond that, snapshot columns are legitimate when they are named and frozen.
+
+Keys and constraints turn the model into a guarantee. Use a stable surrogate key with a unique natural key, choose composite keys for genuine pairs, and enforce invariants with checks, foreign keys and exclusion constraints. Then test them, because the schema is only as strong as the migration that last touched it.
+
+<KeyTakeaways
+  items={[
+    "Normalization gives every fact one authoritative home.",
+    "1NF: atomic values; 2NF: whole-key dependency; 3NF: no non-key dependencies.",
+    "Snapshot columns are legitimate when named and never updated.",
+    "Use a surrogate primary key plus a unique constraint on the natural identifier.",
+    "Composite key column order determines which queries the index can serve.",
+    "Check and exclusion constraints make invalid states unrepresentable.",
+    "Test constraints so a migration cannot silently remove them.",
+  ]}
+/>
+
+## Further reading
+
+- PostgreSQL docs: [Constraints](https://www.postgresql.org/docs/current/ddl-constraints.html)
+- PostgreSQL docs: [Indexes and constraints](https://www.postgresql.org/docs/current/indexes.html)
+- Laravel docs: [Migrations](https://laravel.com/docs/migrations) — foreign keys and indexes
+- Book: *Database Design for Mere Mortals* by Michael Hernandez
+- Book: *SQL Antipatterns* by Bill Karwin — normalization mistakes
+- Article: "Exclusion constraints in PostgreSQL" — search for range and overlap examples

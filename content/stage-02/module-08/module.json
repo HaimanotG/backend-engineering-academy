@@ -8,7 +8,7 @@
   "description": "Authorization is a domain concern, not a middleware afterthought. This module covers Laravel's gate and policy system, role and permission modelling, tenant-aware checks, and the test matrix required to trust an access-control layer.",
   "level": "intermediate",
   "estimatedHours": 8,
-  "status": "outline",
+  "status": "available",
   "prerequisites": [
     "Module 07 — Authentication and Identity"
   ],
@@ -35,12 +35,38 @@
       "title": "Gates and Policies",
       "summary": "Use the right authorization primitive for global versus model-specific decisions.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Write gates for cross-cutting checks and policies for models.",
         "Use before() hooks and deniesWithResponse deliberately.",
         "Avoid authorization logic hidden in controllers or views."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "gates",
+        "policies",
+        "ability naming",
+        "policy filters",
+        "authorization middleware"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Authorization",
+          "url": "https://laravel.com/docs/authorization"
+        },
+        {
+          "label": "Laravel — Policy filters",
+          "url": "https://laravel.com/docs/authorization#policy-filters"
+        },
+        {
+          "label": "Laravel — Blade directives",
+          "url": "https://laravel.com/docs/blade#authentication-directives"
+        },
+        {
+          "label": "OWASP — Authorization",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html"
+        }
       ]
     },
     {
@@ -49,12 +75,38 @@
       "title": "Roles, Permissions and Capability Models",
       "summary": "Design a permission model that survives product growth.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Compare static roles, granular permissions and hybrid models.",
         "Model organization-scoped assignments.",
         "Avoid role explosion and implicit superuser behavior."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "RBAC",
+        "permissions",
+        "role assignments",
+        "least privilege",
+        "superuser"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Authorization",
+          "url": "https://laravel.com/docs/authorization"
+        },
+        {
+          "label": "OWASP — Access control",
+          "url": "https://owasp.org/Top10/A01_2021-Broken_Access_Control/"
+        },
+        {
+          "label": "NIST — Role-based access control",
+          "url": "https://csrc.nist.gov/projects/role-based-access-control"
+        },
+        {
+          "label": "OWASP — Authorization cheat sheet",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html"
+        }
       ]
     },
     {
@@ -63,12 +115,38 @@
       "title": "Tenant-Aware Authorization",
       "summary": "Ensure a valid user in the wrong tenant is still unauthorized.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Combine tenant membership with resource ownership.",
         "Prevent policy checks that ignore tenant context.",
         "Handle platform administrators without bypassing audit trails."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "tenant isolation",
+        "scoped bindings",
+        "cross-tenant access",
+        "platform support",
+        "row-level security"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Scoped route binding",
+          "url": "https://laravel.com/docs/routing#scoped-route-model-binding"
+        },
+        {
+          "label": "Laravel — Authorization",
+          "url": "https://laravel.com/docs/authorization"
+        },
+        {
+          "label": "PostgreSQL — Row security",
+          "url": "https://www.postgresql.org/docs/current/ddl-rowsecurity.html"
+        },
+        {
+          "label": "OWASP — Insecure direct object references",
+          "url": "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/05-Authorization_Testing/04-Testing_for_Insecure_Direct_Object_References"
+        }
       ]
     },
     {
@@ -77,12 +155,38 @@
       "title": "Testing Authorization Boundaries",
       "summary": "Prove that every denied path stays denied as the product evolves.",
       "durationMinutes": 35,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Build a role-by-endpoint test matrix.",
         "Test cross-tenant access explicitly.",
         "Use policy unit tests for complex rules."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "authorization matrix",
+        "policy tests",
+        "route inventory",
+        "revocation",
+        "cross-tenant fixtures"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Testing",
+          "url": "https://laravel.com/docs/testing"
+        },
+        {
+          "label": "Pest — Datasets",
+          "url": "https://pestphp.com/docs/datasets"
+        },
+        {
+          "label": "OWASP — Authorization testing",
+          "url": "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/05-Authorization_Testing/"
+        },
+        {
+          "label": "OWASP — Access control",
+          "url": "https://owasp.org/Top10/A01_2021-Broken_Access_Control/"
+        }
       ]
     }
   ],

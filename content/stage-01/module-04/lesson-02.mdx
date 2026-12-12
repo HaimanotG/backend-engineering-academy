@@ -1,0 +1,381 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Middleware is where a request picks up context and where a response can be shaped before it reaches the client. It is also where the most confusing Laravel bugs live, because middleware has an order, an execution direction and several ways to short-circuit that are invisible in the controller.
+
+This lesson treats middleware as a small, testable unit with a clear contract. You will learn the onion model precisely, the difference between global, group and route middleware, how priority resolves conflicts, and how to write middleware that fails closed when its precondition is missing.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain the middleware onion and where code runs on the way in and out.
+- Predict the effective order of global, group and route middleware.
+- Use priority and prepend/append deliberately.
+- Write middleware that short-circuits safely and fails closed.
+- Test middleware without a full request cycle.
+- Diagnose auth, tenancy and CORS ordering bugs.
+
+## The real-world problem: the tenant that was set too late
+
+RetailOS adds two middleware. `ResolveTenant` reads the subdomain and binds a tenant into the container. `RequireActiveSubscription` checks the tenant's subscription and returns 402 when it is expired. Both are registered as route middleware on the `api` group, in the order they were written.
+
+The result: a request for an expired tenant returns 500 instead of 402. `RequireActiveSubscription` runs first and calls `app(TenantContext::class)->tenant()`, but the context is still empty because `ResolveTenant` has not run. The exception is a null property access, reported as a server error.
+
+The fix is one line — move `ResolveTenant` before `RequireActiveSubscription` — but the general lesson is bigger. Middleware order is a dependency graph. A middleware that reads context must run after the middleware that establishes it. If the order is implicit, the dependency is invisible until it breaks.
+
+A second incident: CORS headers are missing on error responses. The CORS middleware was appended to the global stack, but the exception handler rendered the error in a way that bypassed it on one code path. The team had assumed "global" meant "always wraps everything." It does, but only if the response is returned through the pipeline; a response produced outside it does not get the headers.
+
+<Callout variant="insight" title="Middleware is a stack, not a list">
+  The first middleware in the stack is the outermost layer. It calls the next, which calls the next, until the router and handler run. The response then travels back out through the same layers in reverse. Order determines both who sees the request first and who sees the response last.
+</Callout>
+
+## The onion model
+
+<LayerDiagram
+  title="One request, nested layers"
+  layers={[
+    {
+      title: "TrustProxies",
+      detail: "global, outermost",
+      items: ["client IP", "scheme", "host"],
+    },
+    {
+      title: "AssignRequestId",
+      detail: "global",
+      items: ["correlation id", "log context"],
+    },
+    {
+      title: "ResolveTenant",
+      detail: "global",
+      items: ["subdomain", "tenant context"],
+    },
+    {
+      title: "auth:sanctum",
+      detail: "group",
+      items: ["token", "user"],
+    },
+    {
+      title: "throttle",
+      detail: "group",
+      items: ["rate limit", "headers"],
+    },
+    {
+      title: "can:update,product",
+      detail: "route",
+      items: ["policy"],
+    },
+    {
+      title: "Controller",
+      detail: "innermost",
+      items: ["use case"],
+    },
+  ]}
+  caption="The request enters at the top; the response exits at the top. A middleware's code after `$next($request)` runs on the way out."
+/>
+
+The shape of every middleware is the same:
+
+```php title="app/Http/Middleware/AssignRequestId.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\Response;
+
+final class AssignRequestId
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $requestId = $request->header('X-Request-Id') ?? (string) Str::uuid();
+
+        $request->attributes->set('request_id', $requestId);
+        app()->instance('request_id', $requestId);
+
+        $response = $next($request);
+
+        $response->headers->set('X-Request-Id', $requestId);
+
+        return $response;
+    }
+}
+```
+
+Everything before `$next($request)` is request-side. Everything after is response-side. An exception thrown by an inner layer skips the response-side code of every outer layer unless it is caught, which is why error responses can lose headers added after `$next`.
+
+## Global, group and route middleware
+
+Laravel has three registration surfaces:
+
+| Surface | Configured in | Applies to | Typical use |
+| --- | --- | --- | --- |
+| Global | `bootstrap/app.php` `append`/`prepend` | Every request | Request ID, trusted proxies, CORS |
+| Group | `bootstrap/app.php` `web`/`api` groups or named groups | Routes in the group | Auth, throttling, session |
+| Route | Route or controller `middleware()` | One route or controller | Policy checks, feature gates |
+
+Global middleware wraps the router, so it runs even for unmatched routes and 404s. Group and route middleware only run when a route matches.
+
+```php title="bootstrap/app.php (excerpt)"
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->prepend(AssignRequestId::class);
+    $middleware->append(ResolveTenant::class);
+
+    $middleware->group('api', [
+        'throttle:api',
+        \Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class,
+        'auth:sanctum',
+    ]);
+
+    $middleware->alias([
+        'tenant' => \App\Http\Middleware\EnsureTenant::class,
+        'subscribed' => \App\Http\Middleware\RequireActiveSubscription::class,
+    ]);
+})
+```
+
+The effective stack for a route is: global middleware, then the group middleware, then the route middleware, with priority rules applied. Within each list, the order is the order you wrote or registered it.
+
+## Ordering and priority
+
+Laravel maintains a middleware priority list that reorders certain middleware regardless of where you put them. This exists to keep `Authenticate`, `ThrottleRequests`, `SubstituteBindings` and similar framework middleware in a working sequence.
+
+The practical rules:
+
+1. **Context producers before context consumers.** Tenant resolution before subscription checks. Request ID before logging.
+2. **Authentication before authorization.** `auth` before `can`.
+3. **Rate limiting before expensive work.** Throttle should reject early.
+4. **Binding before policy checks that need the model.** `SubstituteBindings` before `can:update,product`.
+5. **CORS early enough to decorate error responses.** It must wrap whatever renders the error.
+
+If two middleware conflict, prefer fixing the dependency over reordering globally. Reordering hides the assumption and breaks when a package adds middleware.
+
+<Callout variant="warning" title="prepend and append are relative">
+  `prepend` puts a middleware at the outside of the current list; `append` puts it at the inside. In a group, that is relative to the group's existing stack, not the whole application. When in doubt, log `middleware()` order or read it with `route:list -v`.
+</Callout>
+
+## Short-circuiting
+
+A middleware can stop the request by returning a response without calling `$next`:
+
+```php title="app/Http/Middleware/RequireActiveSubscription.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Middleware;
+
+use App\Domain\Billing\TenantContext;
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+final class RequireActiveSubscription
+{
+    public function __construct(private readonly TenantContext $tenants)
+    {
+    }
+
+    public function handle(Request $request, Closure $next): Response
+    {
+        $tenant = $this->tenants->current();
+
+        if ($tenant === null) {
+            abort(500, 'Tenant context was not resolved.');
+        }
+
+        if (! $tenant->subscription->isActive()) {
+            return response()->json([
+                'error' => 'subscription_inactive',
+                'message' => 'This workspace has no active subscription.',
+            ], 402);
+        }
+
+        return $next($request);
+    }
+}
+```
+
+Two details matter:
+
+- **Fail closed.** If the precondition is missing, return an error instead of continuing with a null. The `abort(500)` above is deliberate: it surfaces a wiring bug immediately rather than leaking data.
+- **Return a contract.** A 402 with a stable JSON shape is better than an exception with a stack trace. The client can act on it.
+
+<Callout variant="danger" title="A silent short-circuit is a security bug">
+  A tenancy middleware that returns `$next($request)` when it cannot resolve a tenant has just let the request through without tenancy. Prefer an explicit denial. If you must allow it for public routes, make that a separate middleware or a route group, not a fallback inside the guard.
+</Callout>
+
+## Middleware and exceptions
+
+An exception thrown inside the pipeline is caught by the kernel and rendered. That has three consequences:
+
+1. Response-side code in outer middleware may not run if the exception escapes past it.
+2. Headers added after `$next` can be missing on error responses.
+3. A middleware that wants to decorate errors must catch or wrap carefully.
+
+CORS is the classic case. The framework's CORS middleware handles the response after `$next`, but if the exception is rendered above it, the headers may be absent. The reliable pattern is to ensure the exception handler renders a response that flows back through the same pipeline, or to add the headers in the exception renderer as well.
+
+```php title="bootstrap/app.php (excerpt)"
+->withExceptions(function (Exceptions $exceptions) {
+    $exceptions->respond(function (Response $response) {
+        $response->headers->set('X-Content-Type-Options', 'nosniff');
+
+        return $response;
+    });
+})
+```
+
+`respond` runs for every rendered exception, which makes it a good place for headers that must survive failures.
+
+## Writing testable middleware
+
+Middleware is a function of request and next. Test it directly for logic, and through a feature test for wiring:
+
+```php title="tests/Unit/Middleware/RequireActiveSubscriptionTest.php"
+<?php
+
+use App\Domain\Billing\TenantContext;
+use App\Http\Middleware\RequireActiveSubscription;
+use Illuminate\Http\Request;
+
+it('rejects an inactive subscription', function () {
+    $tenant = tenantWithSubscription(active: false);
+    $context = new TenantContext($tenant);
+    $middleware = new RequireActiveSubscription($context);
+
+    $response = $middleware->handle(Request::create('/'), fn () => response('ok'));
+
+    expect($response->getStatusCode())->toBe(402);
+});
+
+it('passes an active subscription through', function () {
+    $tenant = tenantWithSubscription(active: true);
+    $middleware = new RequireActiveSubscription(new TenantContext($tenant));
+
+    $response = $middleware->handle(
+        Request::create('/'),
+        fn () => response('ok', 200),
+    );
+
+    expect($response->getContent())->toBe('ok');
+});
+```
+
+The unit test proves the decision. The feature test proves the middleware is attached to the route and ordered correctly:
+
+```php
+it('requires an active subscription for the catalog', function () {
+    $tenant = Tenant::factory()->expired()->create();
+
+    $this->actingAs(User::factory()->for($tenant)->create())
+        ->getJson('http://acme.example.test/api/v1/products')
+        ->assertStatus(402);
+});
+```
+
+Both are necessary. A passing unit test on a middleware that is not registered proves nothing about the application.
+
+## Tenancy, auth and CORS in practice
+
+The three middleware families that cause the most incidents:
+
+**Tenancy.** Resolve the tenant before anything that needs it. Use a global middleware so even 404s and error pages have context. Fail closed. Make the tenant part of the database connection or a global scope, not an ad-hoc `where` per query.
+
+**Authentication.** `auth` should run before authorization and before anything that assumes a user. Sanctum's stateful middleware must run before `auth:sanctum` for cookie-based SPA requests. A route that mixes token and session auth needs both.
+
+**CORS.** CORS must wrap the response that the browser sees, including error responses. If your SPA reports "CORS error" only on failures, the CORS headers are being added above the exception renderer rather than around it. Test an unauthenticated and a validation error, not just a success.
+
+<Hint title="See the real stack">
+  `php artisan route:list -v --path=products` prints the middleware for each route in effective order. If you are debugging precedence, that output is more trustworthy than reading `bootstrap/app.php`.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Global middleware for context",
+      strengths: "Available to every route, including 404s and errors",
+      costs: "Runs on static assets and health checks too",
+      useWhen: "Request ID, tenant, CORS",
+    },
+    {
+      approach: "Group middleware",
+      strengths: "Shared once, visible in the route group",
+      costs: "Can hide a large stack behind a group name",
+      useWhen: "Versioned API areas and admin sections",
+    },
+    {
+      approach: "Route middleware",
+      strengths: "Explicit at the endpoint; easy to audit",
+      costs: "Repetition if many routes need the same check",
+      useWhen: "One-off policy or feature gates",
+    },
+    {
+      approach: "Silent fallback on missing context",
+      strengths: "Requests keep working",
+      costs: "Security holes and data leaks; failures become invisible",
+      useWhen: "Never",
+    },
+    {
+      approach: "Catching errors inside middleware",
+      strengths: "Full control of the response",
+      costs: "Duplicates the exception handler; easy to diverge",
+      useWhen: "Very specific response decoration only",
+    },
+  ]}
+  caption="Placement is a dependency decision. If a middleware needs context, it must run after the middleware that creates it."
+/>
+
+## Common mistakes
+
+- **Registering a context producer after its consumer.** The consumer sees an empty context.
+- **Using `app()->instance()` for per-request state under Octane without scoping.** The value leaks between requests.
+- **Returning `$next($request)` when a required precondition is missing.** Fail closed.
+- **Assuming global middleware runs outside the pipeline.** It wraps the pipeline; code after `$next` can be skipped on exceptions.
+- **Adding CORS headers only on success.** Test error responses too.
+- **Putting authorization in a middleware that also mutates.** Separate the check from the action.
+- **Testing middleware logic but not its registration.** A unit-tested middleware that is not attached is dead code.
+- **Using a deep group stack nobody can read.** Log the effective order and keep it shallow.
+
+## Summary
+
+Middleware is a small, ordered stack around the request. Placement decides what context exists when your code runs, and the direction decides whether your code sees the request or the response. Context producers come first, consumers after, auth before authorization, and errors must still flow through the layers that decorate them.
+
+Write middleware as a guard with a contract: check the precondition, deny explicitly if it is missing, and return a stable response. Test the decision in isolation and the registration through a feature test. The next lesson moves validation to the same kind of boundary: the form request.
+
+<KeyTakeaways
+  items={[
+    "Middleware is an onion: request enters outer-to-inner, response exits inner-to-outer.",
+    "Global wraps every request; group and route middleware only run on matched routes.",
+    "Order is a dependency graph: context producers before consumers, auth before authorization.",
+    "Fail closed when a required precondition is missing.",
+    "Code after `$next` may be skipped when an exception escapes; use the exception responder for headers that must survive.",
+    "Test middleware logic directly and its registration through a feature test.",
+    "Read the effective stack with `route:list -v`, not by guessing.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Middleware](https://laravel.com/docs/middleware) — groups, priority, parameters
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization) — `can` middleware
+- Laravel docs: [Errors](https://laravel.com/docs/errors) — rendering and responding to exceptions
+- Laravel docs: [Octane](https://laravel.com/docs/octane) — request state and middleware
+- Laravel source: [`Illuminate\Foundation\Http\Kernel`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/Http/Kernel.php)
+- Article: "Middleware is a dependency graph" — search for writing on ordered HTTP pipelines

@@ -8,7 +8,7 @@
   "description": "Eloquent rewards engineers who understand the SQL it generates. This module covers model lifecycle, relationships, eager loading, casts, scopes, raw expressions and the patterns that keep large models maintainable.",
   "level": "intermediate",
   "estimatedHours": 11,
-  "status": "outline",
+  "status": "available",
   "prerequisites": [
     "Module 05 — Relational Database Engineering"
   ],
@@ -37,12 +37,38 @@
       "title": "Eloquent Models and the Persistence Lifecycle",
       "summary": "Understand hydration, dirty tracking, events and the cost of treating models as domain objects.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Trace a model from query to hydrated instance and back.",
         "Use casts and fillable/guarded settings deliberately.",
         "Recognise where model events create hidden coupling."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "hydration",
+        "mass assignment",
+        "dirty tracking",
+        "casts",
+        "observers"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Eloquent",
+          "url": "https://laravel.com/docs/eloquent"
+        },
+        {
+          "label": "Laravel — Eloquent events",
+          "url": "https://laravel.com/docs/eloquent#events"
+        },
+        {
+          "label": "Laravel — Soft deletes",
+          "url": "https://laravel.com/docs/eloquent#soft-deleting"
+        },
+        {
+          "label": "Laravel — Custom casts",
+          "url": "https://laravel.com/docs/eloquent-mutators#custom-casts"
+        }
       ]
     },
     {
@@ -51,12 +77,38 @@
       "title": "Relationships and Eager Loading",
       "summary": "Model graphs correctly and load them without multiplying queries.",
       "durationMinutes": 50,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Choose between hasMany, belongsToMany and polymorphic relations.",
         "Use with(), load() and constrained eager loads.",
         "Diagnose relationship cardinality mistakes."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "hasMany",
+        "belongsToMany",
+        "polymorphic relations",
+        "eager loading",
+        "pivot tables"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Eloquent relationships",
+          "url": "https://laravel.com/docs/eloquent-relationships"
+        },
+        {
+          "label": "Laravel — Eager loading",
+          "url": "https://laravel.com/docs/eloquent-relationships#eager-loading"
+        },
+        {
+          "label": "Laravel — Counting related models",
+          "url": "https://laravel.com/docs/eloquent-relationships#counting-related-models"
+        },
+        {
+          "label": "Laravel — Polymorphic relationships",
+          "url": "https://laravel.com/docs/eloquent-relationships#polymorphic-relationships"
+        }
       ]
     },
     {
@@ -65,12 +117,38 @@
       "title": "Query Builder, SQL and Raw Expressions",
       "summary": "Drop a level of abstraction when the ORM obscures the query you need.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Build complex queries with the query builder.",
         "Use raw expressions safely with bindings.",
         "Decide when SQL is clearer than Eloquent."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "query builder",
+        "raw SQL",
+        "bindings",
+        "joins",
+        "aggregates"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Query builder",
+          "url": "https://laravel.com/docs/queries"
+        },
+        {
+          "label": "Laravel — Database",
+          "url": "https://laravel.com/docs/database"
+        },
+        {
+          "label": "PostgreSQL — Window functions",
+          "url": "https://www.postgresql.org/docs/current/tutorial-window.html"
+        },
+        {
+          "label": "OWASP — SQL injection prevention",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html"
+        }
       ]
     },
     {
@@ -79,12 +157,38 @@
       "title": "Casts, Scopes and Attribute Objects",
       "summary": "Encode recurring behavior once instead of repeating it in every caller.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Create custom casts and value objects.",
         "Write composable local and global scopes.",
         "Avoid global scopes that silently change reports and jobs."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "accessors",
+        "mutators",
+        "custom casts",
+        "local scopes",
+        "global scopes"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Mutators and casts",
+          "url": "https://laravel.com/docs/eloquent-mutators"
+        },
+        {
+          "label": "Laravel — Local scopes",
+          "url": "https://laravel.com/docs/eloquent#local-scopes"
+        },
+        {
+          "label": "Laravel — Global scopes",
+          "url": "https://laravel.com/docs/eloquent#global-scopes"
+        },
+        {
+          "label": "Laravel — Serialization",
+          "url": "https://laravel.com/docs/eloquent-serialization"
+        }
       ]
     },
     {
@@ -93,12 +197,38 @@
       "title": "Diagnosing N+1 Problems",
       "summary": "Find and fix the performance bug that hides behind clean-looking code.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Detect N+1 queries with logs and tooling.",
         "Fix N+1 with eager loading and aggregate subqueries.",
         "Prevent regressions with query-count assertions."
+      ],
+      "file": "lesson-05.mdx",
+      "relatedConcepts": [
+        "N+1",
+        "query logging",
+        "lazy loading",
+        "query budgets",
+        "Telescope"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Eager loading",
+          "url": "https://laravel.com/docs/eloquent-relationships#eager-loading"
+        },
+        {
+          "label": "Laravel — Preventing lazy loading",
+          "url": "https://laravel.com/docs/eloquent-relationships#preventing-lazy-loading"
+        },
+        {
+          "label": "Laravel — Query events",
+          "url": "https://laravel.com/docs/database#listening-for-query-events"
+        },
+        {
+          "label": "Laravel Telescope",
+          "url": "https://laravel.com/docs/telescope"
+        }
       ]
     },
     {
@@ -107,12 +237,38 @@
       "title": "Advanced Eloquent Patterns",
       "summary": "Subqueries, upserts, chunking and the limits of the active record model.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Use subqueries and whereHas efficiently.",
         "Stream large datasets with cursor and chunkById.",
         "Recognise when a separate read model is justified."
+      ],
+      "file": "lesson-06.mdx",
+      "relatedConcepts": [
+        "subqueries",
+        "upserts",
+        "chunkById",
+        "cursor",
+        "read models"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Advanced subqueries",
+          "url": "https://laravel.com/docs/eloquent#advanced-subqueries"
+        },
+        {
+          "label": "Laravel — Upserts",
+          "url": "https://laravel.com/docs/queries#upserts"
+        },
+        {
+          "label": "Laravel — Chunking results",
+          "url": "https://laravel.com/docs/queries#chunking-results"
+        },
+        {
+          "label": "Laravel — Lazy collections",
+          "url": "https://laravel.com/docs/collections#lazy-collections"
+        }
       ]
     }
   ],

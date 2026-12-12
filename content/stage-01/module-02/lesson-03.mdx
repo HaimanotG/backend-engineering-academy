@@ -1,0 +1,618 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+PHP is checked at runtime. That is a feature for flexibility and a liability for large codebases: a method call on `null`, a wrong array key or an impossible union member can survive every test that does not happen to execute that exact line. Static analysis adds a second, earlier feedback loop. It reads the code without running it, builds a model of every type, and rejects combinations that cannot work.
+
+PHPStan is the analyser most Laravel teams standardise on. It is not a linter and it is not a formatter. It is a type checker for a language that does not ship one. Used well, it turns implicit assumptions into machine-checked contracts. Used badly, it becomes a thousand-line baseline everyone ignores.
+
+This lesson is about using it well: choosing a level, adopting it incrementally, writing types that carry meaning, and adding rules for the invariants that matter to RetailOS.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain what PHPStan can and cannot prove, and why "no errors" is not "no bugs".
+- Configure a project with a defensible level, baseline and ignore policy.
+- Write generics, array shapes and assertion annotations that remove `mixed` at the edges.
+- Add a custom rule for a domain invariant that no generic analyser knows about.
+- Run analysis in CI and the editor with a fast, reproducible feedback loop.
+- Raise the level over time without stopping the team.
+
+## The real-world problem: the nullable chain that passed review
+
+RetailOS has a controller that returns a product's current stock level:
+
+```php title="app/Http/Controllers/StockController.php"
+public function show(Product $product)
+{
+    return response()->json([
+        'sku' => $product->sku,
+        'available' => $product->stockLevel()->quantity,
+    ]);
+}
+```
+
+`stockLevel()` returns `?StockLevel`. The relation is usually present because the controller eager-loads it, but a product created without a stock row returns `null`. The code passes review because the happy path is obvious and the test fixture always creates a stock row. In production, a product imported from a supplier feed arrives without one, and the endpoint returns a 500.
+
+A second bug is hiding nearby. The import job decodes JSON into an array and passes it to a service:
+
+```php
+$rows = json_decode($payload, true); // mixed
+foreach ($rows as $row) {
+    $importer->import($row['sku'], $row['quantity']);
+}
+```
+
+If the payload uses `qty` instead of `quantity`, the importer receives `null` and the ledger throws a `TypeError` deep inside the domain. The boundary never validated the shape.
+
+Both bugs share a property: they are invisible to a test suite that only exercises valid inputs, and they are visible to an analyser that knows the return type and the shape. PHPStan would flag the first as "cannot call property on `StockLevel|null`" and the second as "offset `quantity` does not exist on `array`". That is the value: it catches the paths you did not think to test.
+
+<Callout variant="insight" title="Static analysis is a compiler you rent">
+  The analysis is not part of the PHP runtime, so it cannot change production behaviour. It is a build-time checker you configure to be as strict as your codebase can support. The goal is not maximum strictness on day one; it is a ratchet that never moves backwards.
+</Callout>
+
+## What PHPStan can and cannot prove
+
+PHPStan builds a conservative model of your program. It understands:
+
+- Declared and inferred types of variables, properties, parameters and returns.
+- Class hierarchies, interfaces, traits, generics expressed in PHPDoc.
+- Control flow: `if`, `match`, early returns, exceptions, `assert()`.
+- Array shapes and list types when you annotate them.
+- Calls into installed libraries through reflection and stubs.
+
+It cannot reliably understand:
+
+- Values that depend on runtime data, configuration or a database.
+- Code generation and dynamic class names without help.
+- Semantics of external systems: what a SQL query returns, what an HTTP API sends.
+- Business invariants such as "a reservation cannot exceed available stock".
+- Whether a type assertion is true; it trusts your annotations.
+
+That boundary is important. Static analysis moves the frontier from "every line is checked at runtime" to "the type-level consequences of every line are checked at build time". You still need tests for behaviour, and you still need runtime validation at trust boundaries.
+
+## How the analyser works
+
+<FlowDiagram
+  title="PHPStan's analysis pipeline"
+  steps={[
+    { title: "Discover files", detail: "Paths and excludes define the analysed set; dependencies are reflected from vendor." },
+    { title: "Parse to AST", detail: "nikic/php-parser produces a syntax tree for each file." },
+    { title: "Build symbols", detail: "Classes, interfaces, traits, enums, functions and constants are reflected into a symbol table." },
+    { title: "Infer types", detail: "Scope and expression resolvers propagate types through control flow." },
+    { title: "Apply rules", detail: "Built-in and custom rules inspect nodes and report errors with identifiers." },
+    { title: "Cache and report", detail: "Results are cached by file and configuration; output is rendered for humans or CI." },
+  ]}
+  caption="The cache is keyed by file contents, PHPStan version and configuration. A stale cache is rare but a `--clear-result-cache` run is a useful first step when results look impossible."
+/>
+
+The analysis is per file but not isolated. PHPStan reflects the whole project and its dependencies to know what a method returns and which interface a class implements. That is why analysing only the changed file still catches cross-file type errors, and why a change to a shared interface can surface errors far away.
+
+## Choosing and ratcheting a level
+
+PHPStan levels are cumulative. Higher levels enable more rules, not a different analyser.
+
+| Level | What it adds | Practical meaning |
+| --- | --- | --- |
+| 0 | Basic syntax, unknown classes and functions | The code parses and symbols exist |
+| 1 | Undefined variables | Obvious scope mistakes |
+| 2 | Unknown methods, PHPDoc validation | Calls exist on the receiver type |
+| 3 | Return and property assignment types | Declared types match reality |
+| 4 | Basic dead code | Impossible branches and unused code |
+| 5 | Argument types | Calls receive compatible values |
+| 6 | Missing type hints | Public API has explicit types |
+| 7 | Partially wrong union types | Every union member is handled |
+| 8 | Nullable calls, stricter checks | The nullable chain bug is caught |
+| 9 | Strict `mixed` | `mixed` must be narrowed before use |
+| 10 | Maximum strictness | The analyser assumes very little |
+
+Most Laravel applications can reach level 8 with focused work. Level 9 and 10 are valuable for new code and domain layers; retrofitting them across a legacy application can produce a large, low-value backlog. Choose a target that fits the codebase's age and the team's appetite, then move one level at a time.
+
+<Callout variant="warning" title="Do not start at max and baseline the world">
+  Generating a ten-thousand-entry baseline on day one teaches the team to ignore the tool. Start where the code is, fix the highest-signal errors, and ratchet. A small baseline with an owner and a burn-down date is healthy; a permanent wall of suppressed errors is not.
+</Callout>
+
+## Configuration that survives review
+
+A minimal configuration for a Laravel application using Larastan:
+
+```neon title="phpstan.neon"
+includes:
+  - vendor/larastan/larastan/extension.neon
+  - phpstan-baseline.neon
+
+parameters:
+  level: 8
+  paths:
+    - app
+    - config
+    - database
+    - routes
+    - tests
+  excludePaths:
+    - app/Support/legacy/*
+  tmpDir: var/phpstan
+  parallel:
+    maximumNumberOfProcesses: 4
+  reportUnmatchedIgnoredErrors: true
+  treatPhpDocTypesAsCertain: false
+```
+
+A few decisions in that file matter more than the rest:
+
+- **`paths`** should include the code you own, not `vendor`. Analysing dependencies wastes time and produces errors you cannot fix.
+- **`excludePaths`** should be temporary and justified. Generated code is a legitimate exclusion; a difficult service is not.
+- **`reportUnmatchedIgnoredErrors: true`** makes stale ignores fail. When a bug is fixed, its suppression must be removed.
+- **`treatPhpDocTypesAsCertain: false`** acknowledges that a PHPDoc type can be wrong. It reduces false confidence and some noisy "always true" errors. Choose the value deliberately and document it.
+- **`tmpDir`** should be inside the project's ignored build directory so CI caches can persist it.
+
+The baseline is a separate file:
+
+```bash
+vendor/bin/phpstan analyse --generate-baseline
+```
+
+It records existing errors with their file and message. Commit it, review it, and make it shrink. A useful team rule is: the baseline may only change in a pull request that also fixes or explicitly re-scopes an entry. New code must be clean at the target level.
+
+<Callout variant="note" title="Ignoring is not always bad">
+  There are legitimate reasons to suppress a finding: a framework magic method the analyser cannot see, a generated class, a deliberate `@phpstan-ignore` with an identifier and a comment. The problem is suppressing without a reason. Every ignore should name the rule and explain why the code is correct.
+</Callout>
+
+PHPStan 2 uses error identifiers, which make ignores precise:
+
+```php
+// @phpstan-ignore argument.type (Laravel's container resolves this string to a class.)
+$service = app(SomeService::class);
+```
+
+Prefer an identifier over a message. Messages change between versions; identifiers are stable. Prefer a one-line ignore over a file exclusion, and prefer a fix over either.
+
+## The type vocabulary
+
+PHPStan extends PHPDoc with a precise type language. The most useful constructs for application code are:
+
+| Type | Meaning | Example |
+| --- | --- | --- |
+| `list<T>` | Sequential array with integer keys from 0 | `list<StockMovement>` |
+| `array<K, V>` | Keyed array | `array<string, int>` |
+| `array{sku: string, qty: int}` | Array shape with required keys | Import rows |
+| `non-empty-string` | String that is not `""` | SKU, code |
+| `positive-int` | Integer greater than zero | Quantity |
+| `class-string<T>` | String that names a class of `T` | Container keys |
+| `callable(T): U` | Callable signature | Sort comparators |
+| `Closure(T): U` | Closure with a signature | Pipeline steps |
+| `never` | Function never returns | Fail-fast helpers |
+| `mixed` | Unknown; must be narrowed | `json_decode` result |
+
+Use the narrowest type that is true. `string` is often too broad for a SKU; `non-empty-string` is better, and a `Sku` value object is better still. The analyser can prove more when the type carries more information.
+
+### Generics in PHPDoc
+
+PHP has no runtime generics, but PHPStan understands them. A repository is the canonical example:
+
+```php title="app/Domain/Support/Repository.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Support;
+
+/**
+ * @template T of object
+ */
+interface Repository
+{
+    /**
+     * @param  class-string<T>  $type
+     * @return T|null
+     */
+    public function find(string $id, string $type): ?object;
+
+    /**
+     * @param  class-string<T>  $type
+     * @return list<T>
+     */
+    public function all(string $type): array;
+}
+```
+
+A concrete implementation can bind the template:
+
+```php
+/**
+ * @implements Repository<StockMovement>
+ */
+final class InMemoryStockLedger implements Repository
+{
+    /** @var array<string, StockMovement> */
+    private array $movements = [];
+
+    public function find(string $id, string $type): ?object
+    {
+        return $this->movements[$id] ?? null;
+    }
+
+    public function all(string $type): array
+    {
+        return array_values($this->movements);
+    }
+}
+```
+
+Now `$ledger->all(StockMovement::class)` is inferred as `list<StockMovement>`, not `array`. That is the difference between an analyser that knows your collection and one that only knows it is an array.
+
+### Array shapes at the boundary
+
+Array shapes are especially valuable for JSON and CSV input, where PHP's type system gives you nothing:
+
+```php
+/**
+ * @param array{
+ *     sku: non-empty-string,
+ *     quantity: positive-int,
+ *     unit_cost_minor: int
+ * } $row
+ */
+function importRow(array $row): void
+{
+    // PHPStan checks that the keys exist and have the declared types.
+}
+```
+
+The annotation is a contract, not validation. If the data comes from outside the process, validate it at runtime first, then pass the validated shape inward. A common pattern is:
+
+```php
+/** @var array{sku: string, quantity: int}|null $decoded */
+$decoded = json_decode($payload, true, flags: JSON_THROW_ON_ERROR);
+
+if ($decoded === null) {
+    throw new InvalidArgumentException('Payload must be an object.');
+}
+
+$row = RowValidator::validate($decoded); // returns a typed DTO
+$importer->import($row);
+```
+
+The `@var` assertion tells the analyser what `json_decode` returned. It does not make the data safe; the validator does. Keep the assertion next to the validation so a reader cannot mistake one for the other.
+
+### Assertions and narrowing
+
+PHPStan understands ordinary control flow. Prefer code it can reason about:
+
+```php
+if (! $product->stockLevel() instanceof StockLevel) {
+    throw new DomainException('Product has no stock level.');
+}
+
+return $product->stockLevel()->quantity;
+```
+
+You can teach it about custom assertions:
+
+```php
+/**
+ * @phpstan-assert positive-int $value
+ */
+function assertPositive(int $value): void
+{
+    if ($value <= 0) {
+        throw new InvalidArgumentException('Expected a positive integer.');
+    }
+}
+```
+
+After `assertPositive($quantity)`, the analyser treats `$quantity` as `positive-int`. The runtime check is real; the annotation explains it to the analyser.
+
+For predicates, use conditional assertions:
+
+```php
+/**
+ * @phpstan-assert-if-true StockLevel $level
+ */
+private function hasStock(Product $product, ?StockLevel $level): bool
+{
+    return $level !== null;
+}
+```
+
+The analyser now narrows inside the `if`. This is how you get high-level analysis without scattering `@var` annotations through the code.
+
+<Callout variant="warning" title="assert() can be disabled">
+  PHP's native `assert()` may be disabled by `zend.assertions` in production. Do not rely on it for validation. Use an explicit `if` and throw. Use `@phpstan-assert` on a real function that always runs.
+</Callout>
+
+## Custom rules for domain invariants
+
+Generic rules know about types. They do not know that RetailOS stores money in integer minor units, or that `env()` must only be called from `config/`. Those are project rules, and PHPStan lets you encode them.
+
+A rule is a class that declares the node type it inspects and returns errors:
+
+```php title="phpstan/Rules/NoFloatInMoneyRule.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOS\Phpstan\Rules;
+
+use PhpParser\Node;
+use PhpParser\Node\Expr\BinaryOp;
+use PHPStan\Analyser\Scope;
+use PHPStan\Rules\Rule;
+use PHPStan\Rules\RuleErrorBuilder;
+
+/**
+ * @implements Rule<BinaryOp>
+ */
+final class NoFloatInMoneyRule implements Rule
+{
+    public function getNodeType(): string
+    {
+        return BinaryOp::class;
+    }
+
+    public function processNode(Node $node, Scope $scope): array
+    {
+        if (! $node instanceof BinaryOp) {
+            return [];
+        }
+
+        $type = $scope->getType($node);
+
+        if (! $type->isFloat()->yes()) {
+            return [];
+        }
+
+        return [
+            RuleErrorBuilder::message(
+                'Money must be represented in integer minor units; floating point is not allowed.'
+            )
+                ->identifier('retailos.money.float')
+                ->build(),
+        ];
+    }
+}
+```
+
+The rule is narrow on purpose. It catches float arithmetic in files you care about, with a stable identifier that can be ignored in the rare legitimate case. A broader rule that tries to understand the entire money model will be noisy and eventually disabled.
+
+Register rules in the config:
+
+```neon title="phpstan.neon (excerpt)"
+services:
+  - class: RetailOS\Phpstan\Rules\NoFloatInMoneyRule
+    tags:
+      - phpstan.rules.rule
+```
+
+Test the rule like production code:
+
+```php title="tests/Phpstan/NoFloatInMoneyRuleTest.php"
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Phpstan;
+
+use PHPStan\Testing\RuleTestCase;
+use RetailOS\Phpstan\Rules\NoFloatInMoneyRule;
+
+/**
+ * @extends RuleTestCase<NoFloatInMoneyRule>
+ */
+final class NoFloatInMoneyRuleTest extends RuleTestCase
+{
+    protected function getRule(): NoFloatInMoneyRule
+    {
+        return new NoFloatInMoneyRule();
+    }
+
+    public function test_reports_float_arithmetic(): void
+    {
+        $this->analyse([__DIR__ . '/fixtures/float.php'], [
+            ['Money must be represented in integer minor units; floating point is not allowed.', 3],
+        ]);
+    }
+}
+```
+
+A custom rule is worth writing when the invariant has three properties: it is important, it is mechanically checkable, and code review has already missed it at least once. Otherwise, a test is usually cheaper.
+
+## CI and editor integration
+
+The analyser is only useful if it runs where people work. Two surfaces matter:
+
+**Editor.** Most PHP IDEs and VS Code extensions shell out to PHPStan and display errors inline. Point them at the same `phpstan.neon` and `php` binary as CI, or you will get different results. Keep the editor on the project's Composer binary, not a globally installed PHPStan.
+
+**CI.** Run analysis on every pull request, with the result cache persisted between runs:
+
+```yaml title=".github/workflows/static-analysis.yml (excerpt)"
+- name: Cache PHPStan
+  uses: actions/cache@v4
+  with:
+    path: var/phpstan
+    key: phpstan-${{ runner.os }}-${{ hashFiles('composer.lock', 'phpstan.neon') }}
+
+- name: Analyse
+  run: vendor/bin/phpstan analyse --no-progress --error-format=github
+```
+
+`--error-format=github` renders annotations on the pull request diff. `--no-progress` keeps logs clean. Add `--memory-limit=1G` if the project is large; the default can be low in containers.
+
+For a gradual rollout, run the target level on changed files first, or maintain a second configuration for new code. The important thing is that the ratchet is visible: a pull request that adds an error must fail, even if the baseline covers older files.
+
+<Hint title="When analysis is mysteriously wrong">
+  Clear the result cache with `vendor/bin/phpstan clear-result-cache`, then run with `--debug` to disable parallelism and get a deterministic trace. If a magic method is involved, add a stub or a `@method` annotation. If a package has no types, write a small stub file and include it under `scanFiles` or `stubFiles`.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "No static analysis",
+      strengths: "No setup, no false positives, no maintenance",
+      costs: "Type bugs reach production; refactoring is guesswork; review carries the whole burden",
+      useWhen: "A throwaway prototype, and only then",
+    },
+    {
+      approach: "Level 5 with a large baseline",
+      strengths: "Quick to adopt; catches argument mistakes",
+      costs: "Baseline becomes permanent noise; nullable and mixed bugs still escape",
+      useWhen: "A legacy migration's first month",
+    },
+    {
+      approach: "Level 8 with a small baseline",
+      strengths: "Catches the high-value null and type errors; manageable cost",
+      costs: "Requires annotations at boundaries and some cleanup",
+      useWhen: "Most production Laravel applications",
+    },
+    {
+      approach: "Level 10 plus custom rules",
+      strengths: "Very strong guarantees for new code and domain layers",
+      costs: "High annotation cost; diminishing returns on framework glue",
+      useWhen: "Domain-heavy code with a team that maintains the rules",
+    },
+  ]}
+  caption="Strictness is a budget. Spend it where a type error is expensive: domain logic, money, permissions and persistence boundaries."
+/>
+
+## Common mistakes
+
+- **Analysing `vendor`.** You cannot fix dependency code and the noise drowns your own.
+- **Baselining every error on day one.** The baseline becomes a permanent suppression layer and the team stops reading output.
+- **Using `@var` to silence an error instead of fixing the type.** The annotation must be true; otherwise you have moved the lie into the analyser.
+- **Ignoring by message.** Use identifiers. Messages change across versions.
+- **Forgetting `reportUnmatchedIgnoredErrors`.** Stale ignores accumulate and hide regressions.
+- **Treating PHPDoc as validation.** A shape annotation describes data; it does not check it. Validate at the boundary.
+- **Running PHPStan only in CI with a different PHP version.** Editor and CI disagree, and developers stop trusting the editor.
+- **Writing a custom rule before the basics are clean.** A precise rule on top of an untyped codebase is noise.
+
+## Testing the analyser configuration
+
+Static analysis is infrastructure; test it like infrastructure.
+
+1. **A known-bad fixture.** Keep a test that intentionally calls a nullable method and assert that analysis fails. If the level is accidentally lowered, the test catches it.
+2. **A known-good fixture.** Keep a file that must pass to detect over-strict ignores or broken stubs.
+3. **Rule tests.** Use `RuleTestCase` for every custom rule.
+4. **CI parity.** Run the same PHP version and extensions locally and in CI. Larastan reflects Laravel internals, so a different framework version can change results.
+5. **Baseline growth.** Review the baseline diff in every pull request. A growing baseline is a silent quality regression.
+
+A simple contract test can live in CI as a script:
+
+```bash
+# The bad fixture must fail analysis.
+if vendor/bin/phpstan analyse tests/Phpstan/fixtures/bad --level=8 --no-progress > /dev/null 2>&1; then
+  echo "Expected analysis to fail on the bad fixture."
+  exit 1
+fi
+
+echo "Static analysis contract holds."
+```
+
+That is a guardrail on the guardrail. It is worth the ten lines when a misconfigured path or include could silently disable the check.
+
+<Exercise title="Fix a nullable chain" difficulty="warm-up">
+  Write a small controller that calls a property on a nullable relation. Run PHPStan at level 8 and read the error. Fix it with an early guard and a domain-appropriate exception, then confirm the error is gone without using `@var` or an ignore.
+</Exercise>
+
+<Exercise title="Type an import boundary" difficulty="applied">
+  Take a JSON import that uses `json_decode(..., true)`. Add a runtime validator that returns a typed DTO, annotate the decoded value, and pass the DTO inward. Show the before and after PHPStan output at level 9.
+</Exercise>
+
+<Challenge
+  title="Add a domain rule to RetailOS"
+  deliverables={[
+    "A PHPStan rule that enforces one RetailOS invariant, with a stable identifier",
+    "A RuleTestCase with at least one passing and one failing fixture",
+    "CI wiring and a short note in the engineering handbook explaining the rule and its exceptions",
+  ]}
+>
+  Good candidates: no `float` in `app/Domain/Finance`, no `env()` outside `config/`, no direct `DB::` calls in HTTP controllers, or no `now()` in pure domain services. Choose one that has already caused a real bug, and keep the rule narrow enough that the team will keep it enabled.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="What does PHPStan level 8 add over level 7?"
+  options={[
+    "It checks SQL queries against the schema.",
+    "It reports calls on nullable types and applies stricter checks, catching the nullable chain bug.",
+    "It enforces formatting and code style.",
+    "It runs the application's tests.",
+  ]}
+  answer={1}
+  explanation="Level 8 adds nullable method/property checks and stricter analysis. Formatting is Pint or PHP-CS-Fixer's job; SQL schema checks require a separate tool or extension; PHPStan does not execute tests."
+/>
+
+<KnowledgeCheck
+  question="Why is `@var array{sku: string}` on a decoded JSON payload not validation?"
+  options={[
+    "PHPStan ignores array shapes.",
+    "The annotation tells the analyser what the value is; it does not check the runtime data, so a missing key still fails at runtime.",
+    "Array shapes only work for lists.",
+    "JSON decoding always returns a typed object.",
+  ]}
+  answer={1}
+  explanation="PHPDoc is a claim about types, not a runtime guard. If the payload does not match the shape, PHP will still produce a missing-key warning or a `TypeError`. Validate at the boundary, then narrow with the annotation."
+/>
+
+<KnowledgeCheck
+  question="What is the healthiest way to adopt PHPStan in a large legacy application?"
+  options={[
+    "Set level 10, generate a baseline for every error, and never look at it again.",
+    "Start at a level the code can pass, fix high-value errors, commit a small baseline, and ratchet upward while keeping new code clean.",
+    "Analyse only new files forever and never analyse the existing code.",
+    "Disable `reportUnmatchedIgnoredErrors` so old ignores do not fail the build.",
+  ]}
+  answer={1}
+  explanation="A ratchet preserves momentum. A permanent wall of suppressions trains the team to ignore output; never analysing existing code leaves the riskiest paths unchecked. Keep the baseline small, owned and shrinking."
+/>
+
+<KnowledgeCheck
+  question="When is a custom PHPStan rule justified?"
+  options={[
+    "Whenever a check is possible, regardless of value.",
+    "When an invariant is important, mechanically checkable, and has already escaped review or tests.",
+    "Only for third-party packages.",
+    "When you want to replace the test suite.",
+  ]}
+  answer={1}
+  explanation="Rules are code with maintenance cost. Write them for valuable, checkable invariants that generic analysis cannot express. A rule that duplicates a test or produces noise will be disabled. Rules complement tests; they do not replace them."
+/>
+
+## Summary
+
+PHPStan is a type checker you run before the code runs. It is strongest at the mistakes humans are worst at spotting in review: nullable chains, impossible unions, wrong array shapes, missing return paths and calls to methods that do not exist. It is weakest at runtime semantics and business rules, which is why validation, tests and custom rules still matter.
+
+The adoption strategy is a ratchet. Pick a level the codebase can reach, keep a small and shrinking baseline, type the boundaries, and add rules only for invariants that have already hurt you. Then run it everywhere: editor, pull request and CI, with the same configuration and the same PHP version.
+
+<KeyTakeaways
+  items={[
+    "Static analysis moves type errors from production to the build, but it cannot prove runtime or business correctness.",
+    "Choose a defensible level and ratchet upward; do not start at max and baseline the world.",
+    "`list<T>`, array shapes, `class-string<T>` and generics let the analyser understand your collections and boundaries.",
+    "Annotations assert; they do not validate. Validate untrusted data at the edge, then narrow.",
+    "Custom rules encode project invariants that generic analysis cannot see; keep them narrow and test them.",
+    "Use error identifiers for ignores, enable `reportUnmatchedIgnoredErrors`, and review baseline growth.",
+    "Run the same configuration in the editor and CI so developers trust the feedback.",
+  ]}
+/>
+
+## Further reading
+
+- PHPStan docs: [Getting started](https://phpstan.org/user-guide/getting-started) and [Rule levels](https://phpstan.org/user-guide/rule-levels)
+- PHPStan docs: [PHPDoc types](https://phpstan.org/writing-php-code/phpdoc-types) and [Generics](https://phpstan.org/blog/generics-by-examples)
+- PHPStan docs: [Custom rules](https://phpstan.org/developing-extensions/rules) and [Testing rules](https://phpstan.org/developing-extensions/testing-rules)
+- Larastan: [GitHub repository](https://github.com/larastan/larastan) and documentation
+- PHPStan blog: "PHPStan 2.0" — error identifiers, levels and configuration changes
+- Article: "Parse, don't validate" by Alexis King — the boundary discipline that makes analysis effective

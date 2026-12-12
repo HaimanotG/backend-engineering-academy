@@ -1,0 +1,533 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Facades are the most visible Laravel feature and the most misunderstood. They look like static calls, so people assume they are static. They are not. A facade is a proxy: the static-looking call resolves an object from the container and forwards the call to it. That design gives concise syntax and real testability, but only if you know what is being resolved and when.
+
+Configuration and environment are the other half of this lesson. They are the inputs every facade and provider ultimately reads. Getting their lifecycle right is what makes a deployment reproducible: the same code, the same configuration, a predictable environment. Getting it wrong produces the classic "works locally, wrong in production" bug.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Explain how a facade resolves its underlying instance.
+- Decide when a facade is appropriate and when constructor injection is better.
+- Fake and swap facades in tests without weakening the assertion.
+- Structure configuration so it can be cached safely.
+- Keep environment access in configuration files and out of domain code.
+- Diagnose stale-cache and environment-mismatch failures.
+
+## The real-world problem: the cache that ignored the environment
+
+RetailOS caches product listings for sixty seconds. The cache store is configured with `env('CACHE_STORE', 'redis')` in `config/cache.php`. Staging runs Redis; a developer's machine falls back to the database driver because Redis is not installed. That is expected.
+
+Then the team adds a new setting directly in a service:
+
+```php title="app/Services/Catalog/CatalogCache.php (broken)"
+final class CatalogCache
+{
+    private int $ttl;
+
+    public function __construct()
+    {
+        $this->ttl = (int) env('CATALOG_CACHE_TTL', 60);
+    }
+}
+```
+
+Locally it works. In production, the value is always `60`. The deployment runs `php artisan config:cache`, which stops loading `.env`; `env()` outside config files returns null, so the default wins. The team changes the environment variable, redeploys, and nothing happens.
+
+The second problem is testing. A feature test wants to assert that a product is cached, but the cache driver is whatever the test environment says. The test passes or fails depending on the developer's `.env`. The facade is not the problem; the configuration boundary is.
+
+The fix is a small refactor: move the setting into `config/catalog.php`, read `config('catalog.cache_ttl')` in the service (or inject it), and set the test cache store explicitly with `Cache::fake()` or the `array` driver. Now the value is cacheable, the test is deterministic, and the environment is read in exactly one place.
+
+<Callout variant="insight" title="env() is a build-time input, config() is a runtime value">
+  `.env` feeds configuration during boot. After `config:cache`, configuration is a frozen array and `.env` is not consulted. Any `env()` call outside `config/*.php` is a latent production bug.
+</Callout>
+
+## What a facade actually is
+
+A facade class extends `Illuminate\Support\Facades\Facade` and implements a single method:
+
+```php title="Illuminate\Support\Facades\Cache (simplified)"
+class Cache extends Facade
+{
+    protected static function getFacadeAccessor(): string
+    {
+        return 'cache';
+    }
+}
+```
+
+When you write `Cache::get('key')`, PHP calls `Cache::__callStatic('get', ['key'])`. The base facade resolves `'cache'` from the container, caches the resolved instance on the facade, and forwards the call:
+
+```text
+Cache::get('key')
+  -> Facade::__callStatic('get', ['key'])
+  -> resolve 'cache' from the container
+  -> $instance->get('key')
+```
+
+That is the whole mechanism. It is a service locator with a friendly syntax and a per-facade cache. The resolution is lazy: the first call resolves the instance; later calls reuse it.
+
+<FlowDiagram
+  title="A facade call"
+  steps={[
+    { title: "Static call", detail: "Cache::get('key') invokes __callStatic." },
+    { title: "Accessor lookup", detail: "getFacadeAccessor() returns the container key, 'cache'." },
+    { title: "Resolution", detail: "The container builds or returns the cache manager." },
+    { title: "Caching", detail: "The facade stores the resolved instance for subsequent calls." },
+    { title: "Forwarding", detail: "The call is forwarded to the real object." },
+  ]}
+  caption="A facade is a proxy, not a static API. The underlying object is a normal container-resolved service."
+/>
+
+### Real-time facades
+
+A real-time facade lets you treat any class as a facade by prefixing its namespace with `Facades\`:
+
+```php
+use Facades\App\Domain\Pricing\PriceCalculator;
+
+$total = PriceCalculator::calculate($order);
+```
+
+Laravel generates a facade for the class at runtime. It is convenient for quick scripts and dangerous in application code: it bypasses constructor injection, hides the dependency, and makes the call harder to trace. Use it sparingly, and prefer injection in anything that will be maintained.
+
+<Callout variant="warning" title="Facades are not static state">
+  Because the resolved instance is cached on the facade, two calls in the same request share it. Under Octane, the facade cache is flushed between requests. Do not assume a facade call constructs a fresh object, and do not store request data on the resolved singleton.
+</Callout>
+
+## When to use a facade
+
+Facades are appropriate when:
+
+- The service is a framework-wide utility with no meaningful alternative: `Log`, `Cache`, `DB` in a migration, `Storage` in a command.
+- You are writing a controller, command or job where the container is already the composition root.
+- The call is a single, obvious operation and injecting the whole manager would add noise.
+
+Constructor injection is better when:
+
+- The dependency is part of the class's identity and behaviour.
+- You want the dependency visible in the signature and enforced by static analysis.
+- The class is domain logic that should not depend on the framework.
+- You need to substitute a fake in a unit test without booting Laravel.
+
+| Situation | Prefer |
+| --- | --- |
+| Controller stores an upload | `Storage` facade or injected `FilesystemManager` |
+| Domain service computes tax | Injected `TaxRates` interface |
+| Job logs progress | `Log` facade |
+| Repository reads config | Injected value or config object |
+| Test needs a fake clock | Injected clock or `Carbon::setTestNow` |
+| Package service provider | Constructor injection into the provider |
+
+<Callout variant="note" title="Facades are testable, but fakes are sharper">
+  `Cache::shouldReceive('get')` works, but it asserts a method call on a mock. `Cache::fake()` or an in-memory store asserts behaviour. Prefer the fake when the framework provides one, and assert the outcome rather than the call.
+</Callout>
+
+## Testing with facades
+
+Laravel's fakes replace the facade root with a test double and record interactions:
+
+```php title="tests/Feature/CatalogCacheTest.php"
+<?php
+
+use Illuminate\Support\Facades\Cache;
+
+it('caches a product listing for the configured ttl', function () {
+    Cache::fake();
+
+    $this->getJson('/api/v1/products')->assertOk();
+
+    Cache::assertHas('catalog:products');
+});
+```
+
+`Cache::fake()` swaps the cache manager for an array-backed fake. The application still calls `Cache::put`, but the call is recorded and inspectable. That is stronger than a mock: the real code path runs.
+
+For facades without a built-in fake, use `shouldReceive`:
+
+```php
+use Illuminate\Support\Facades\Log;
+
+it('logs a warning when stock is low', function () {
+    Log::shouldReceive('warning')
+        ->once()
+        ->withArgs(fn (string $message) => str_contains($message, 'low stock'));
+
+    $this->postJson('/api/v1/products/1/reservations', ['quantity' => 9]);
+});
+```
+
+Use this sparingly. A mock on a facade couples the test to the exact method and message. Assert the observable effect where possible.
+
+## Configuration as an input
+
+Configuration files return plain arrays. They are evaluated once during boot and, in production, cached:
+
+```php title="config/catalog.php"
+<?php
+
+return [
+    'cache_ttl' => (int) env('CATALOG_CACHE_TTL', 60),
+    'page_size' => (int) env('CATALOG_PAGE_SIZE', 25),
+    'featured_limit' => 6,
+];
+```
+
+Three rules make configuration safe:
+
+1. **`env()` only in config files.** Everywhere else reads `config()`.
+2. **Every key has a safe default.** A missing environment variable should not break boot.
+3. **No logic that depends on runtime state.** Config is evaluated before requests, users and tenants exist.
+
+```php title="app/Services/Catalog/CatalogCache.php"
+final class CatalogCache
+{
+    public function __construct(
+        private readonly Repository $cache,
+        private readonly int $ttl,
+    ) {
+    }
+}
+```
+
+Bind the primitive in a provider so the class stays framework-free:
+
+```php title="app/Providers/CatalogServiceProvider.php"
+$this->app->when(CatalogCache::class)
+    ->needs('$ttl')
+    ->give(fn () => (int) config('catalog.cache_ttl'));
+```
+
+Now the class can be constructed in a unit test with `new CatalogCache($cache, 60)` and the production value comes from configuration.
+
+<Callout variant="danger" title="config:cache freezes values">
+  In a cached deployment, changing `.env` does nothing until `php artisan config:cache` runs again. Treat configuration as part of the release artifact: build it in the image, version it with the deploy, and never edit `.env` on a running server expecting a change.
+</Callout>
+
+## The configuration cache lifecycle
+
+```text
+deploy:
+  composer install
+  php artisan config:cache
+  php artisan route:cache
+  php artisan view:cache
+  php artisan event:cache
+serve:
+  read bootstrap/cache/config.php
+```
+
+The cache files are build artifacts. They should be generated by the release process, not committed and not edited. A common failure is a container image that caches configuration at build time with build-time secrets, then runs with different runtime secrets. The cached values win, and the application uses the wrong credentials.
+
+<FlowDiagram
+  title="Where configuration comes from"
+  steps={[
+    { title: ".env file", detail: "Loaded only when configuration is not cached." },
+    { title: "config/*.php", detail: "Evaluated with env() values and defaults." },
+    { title: "config:cache", detail: "Merged into bootstrap/cache/config.php." },
+    { title: "Runtime config()", detail: "Reads the merged array, never .env." },
+    { title: "config:clear", detail: "Removes the cache so .env is consulted again." },
+  ]}
+  caption="The cache is a snapshot. Deployments should rebuild it after environment values are set."
+/>
+
+## Environment handling
+
+Laravel determines the environment from `APP_ENV`. That value drives service provider behaviour, error reporting, debugging and test configuration. Treat it as a small, closed set:
+
+- `local` for development machines.
+- `testing` for the test runner.
+- `staging` for a production-like pre-release environment.
+- `production` for live traffic.
+
+Avoid branching on environment in domain code. If behaviour must vary, express it as configuration:
+
+```php title="config/services.php (excerpt)"
+'search' => [
+    'driver' => env('SEARCH_DRIVER', 'database'),
+    'host' => env('SEARCH_HOST'),
+],
+```
+
+Then a provider binds the implementation based on the configured driver, not on `app()->environment()`. Configuration is explicit, testable and cacheable; environment checks are implicit and spread through the code.
+
+<Callout variant="warning" title="Do not use APP_DEBUG as a feature flag">
+  `APP_DEBUG` controls error detail, not application behaviour. Enabling it in production leaks stack traces and environment values. Gate features with explicit config keys, never with debug mode.
+</Callout>
+
+## Secrets
+
+`.env` is for local development and for injecting values into a deployment environment. It is not a secret manager for a running system. In production:
+
+- Inject secrets through the platform's secret store or environment, not a committed file.
+- Never commit `.env`. Commit `.env.example` with safe placeholders.
+- Do not log configuration values; a single `config:show` can leak credentials.
+- Rotate secrets on a schedule and after any suspected exposure.
+
+```bash title=".env.example (excerpt)"
+APP_ENV=local
+APP_DEBUG=true
+APP_KEY=
+
+DB_CONNECTION=pgsql
+DB_HOST=127.0.0.1
+DB_DATABASE=retailos
+DB_USERNAME=retailos
+DB_PASSWORD=
+
+CACHE_STORE=redis
+QUEUE_CONNECTION=redis
+```
+
+A missing `APP_KEY` should fail fast. Laravel's encryption and session handling depend on it, and a misconfigured key produces confusing errors far from the cause.
+
+## Configuration in tests
+
+Tests should not depend on the developer's `.env`. Laravel loads `.env.testing` when it exists, and `phpunit.xml` can set environment variables explicitly:
+
+```xml title="phpunit.xml (excerpt)"
+<php>
+    <env name="APP_ENV" value="testing"/>
+    <env name="DB_CONNECTION" value="pgsql"/>
+    <env name="DB_DATABASE" value="retailos_test"/>
+    <env name="CACHE_STORE" value="array"/>
+    <env name="QUEUE_CONNECTION" value="sync"/>
+    <env name="MAIL_MAILER" value="array"/>
+</php>
+```
+
+That block makes the suite deterministic: an in-memory cache, a synchronous queue, a real test database, and a mail transport that does not send. It is the difference between a suite that passes on one machine and a suite that passes everywhere.
+
+## Configuration objects
+
+As configuration grows, arrays with string keys become hard to trace. A typed configuration object helps:
+
+```php title="app/Support/Config/CatalogConfig.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Support\Config;
+
+final readonly class CatalogConfig
+{
+    public function __construct(
+        public int $cacheTtl,
+        public int $pageSize,
+        public int $featuredLimit,
+    ) {
+    }
+
+    public static function fromArray(array $config): self
+    {
+        return new self(
+            cacheTtl: (int) ($config['cache_ttl'] ?? 60),
+            pageSize: (int) ($config['page_size'] ?? 25),
+            featuredLimit: (int) ($config['featured_limit'] ?? 6),
+        );
+    }
+}
+```
+
+Bind it once and inject the object:
+
+```php
+$this->app->singleton(CatalogConfig::class, fn ($app) => CatalogConfig::fromArray($app['config']->get('catalog', [])));
+```
+
+Now consumers depend on a typed value object, static analysis sees the fields, and tests construct it directly. This is the configuration equivalent of replacing a stringly-typed array with a class.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Facades in controllers and commands",
+      strengths: "Concise, familiar, testable with fakes",
+      costs: "Hides dependencies; easy to overuse",
+      useWhen: "Composition roots and framework utilities",
+    },
+    {
+      approach: "Constructor injection everywhere",
+      strengths: "Explicit, statically analysable, easy unit tests",
+      costs: "More ceremony in simple handlers",
+      useWhen: "Domain and application services",
+    },
+    {
+      approach: "Real-time facades",
+      strengths: "Any class usable without wiring",
+      costs: "Hidden dependency, harder debugging",
+      useWhen: "Scripts and one-off tooling",
+    },
+    {
+      approach: "env() in application code",
+      strengths: "None that survive config caching",
+      costs: "Null values in production; non-deterministic tests",
+      useWhen: "Never outside config files",
+    },
+    {
+      approach: "Typed configuration objects",
+      strengths: "Static analysis, defaults in one place, easy tests",
+      costs: "An extra class and binding",
+      useWhen: "Configuration with more than a few keys",
+    },
+  ]}
+  caption="Facades and configuration are tools for the edges. Domain code should receive explicit values, not reach for globals."
+/>
+
+## Common mistakes
+
+- **Calling `env()` outside `config/*.php`.** It returns null after `config:cache`.
+- **Assuming `config:cache` reads `.env` at runtime.** It does not; the cache is a snapshot.
+- **Using `APP_DEBUG` to gate features.** It is a diagnostics flag, not a feature toggle.
+- **Caching configuration with build-time secrets and running with runtime secrets.** The build-time values win.
+- **Mocking facade methods instead of using fakes.** It couples tests to implementation details.
+- **Real-time facades in long-lived application code.** They hide dependencies and bypass static analysis.
+- **Branching on `app()->environment()` in domain logic.** Express variation as configuration.
+- **Committing `.env` or logging config values.** Both leak secrets.
+- **Letting tests inherit the developer's `.env`.** Set the test environment explicitly.
+
+## Verifying configuration in a deployment
+
+A short checklist catches most environment problems before they reach users:
+
+<Steps>
+  <Step title="Confirm the environment">
+    `php artisan about` shows `APP_ENV`, cache drivers, queue connection and package versions.
+  </Step>
+  <Step title="Prove the cache is fresh">
+    Deploy should run `php artisan config:cache` after environment values are set. Compare a known value with `php artisan config:show catalog`.
+  </Step>
+  <Step title="Check for env() leaks">
+    Search application code outside `config/` for `env(`. Any hit is a latent bug in a cached deployment.
+  </Step>
+  <Step title="Verify the key">
+    `APP_KEY` must be present and identical across nodes. A mismatched key breaks sessions and encrypted payloads.
+  </Step>
+  <Step title="Boot the real image">
+    Run a health endpoint and one queue job in the built image, with production-like environment, before promoting.
+  </Step>
+</Steps>
+
+```bash title="Deployment check excerpt"
+php artisan about
+php artisan config:show catalog
+grep -rn "env(" app/ --include="*.php" | grep -v "config/"
+```
+
+The grep is intentionally blunt. It finds the calls a reviewer would otherwise miss.
+
+<Hint title="When config changes do not apply">
+  Ask three questions in order: Is the config cached? Was the cache rebuilt after the value changed? Is the value read through `config()` or through `env()`? Those three cover most "the environment variable is ignored" reports.
+</Hint>
+
+<Exercise title="Move a setting into config" difficulty="warm-up">
+  Find an `env()` call in application code. Move it into a config file with a default, read it through `config()`, run `php artisan config:cache`, and prove the value still resolves. Then change the environment variable and observe that it does not take effect until the cache is rebuilt.
+</Exercise>
+
+<Exercise title="Fake a facade" difficulty="applied">
+  Write a feature test that asserts a cache entry is written, first with `Cache::shouldReceive` and then with `Cache::fake`. Compare what each test proves and which one breaks when the implementation changes but the behaviour does not.
+</Exercise>
+
+<Challenge
+  title="Audit RetailOS configuration"
+  deliverables={[
+    "A list of every env() call outside config/, with a config key for each",
+    "A typed configuration object for the catalog module and its binding",
+    "A phpunit.xml environment block that makes the suite deterministic",
+    "A deployment checklist that proves the cached configuration matches the runtime environment",
+  ]}
+>
+  Include secrets handling: where values come from, how they are rotated, and what must never be committed. The result should make a fresh environment reproducible from the repository plus a secret store.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="What does a facade do when you call a method statically?"
+  options={[
+    "It runs the method on a static instance of the facade class.",
+    "It resolves the accessor from the container and forwards the call to the resolved object.",
+    "It creates a new instance for every call.",
+    "It calls the method on the application object.",
+  ]}
+  answer={1}
+  explanation="`__callStatic` resolves the accessor key, caches the instance on the facade, and forwards the call. The underlying service is a normal container-resolved object, not static state."
+/>
+
+<KnowledgeCheck
+  question="Why does `env()` return null in production after `config:cache`?"
+  options={[
+    "Laravel deletes `.env` during deployment.",
+    "The cached configuration replaces runtime `.env` loading, and `env()` outside config files is not evaluated with the file.",
+    "Composer removes the environment helper.",
+    "`env()` only works in tests.",
+  ]}
+  answer={1}
+  explanation="When configuration is cached, Laravel reads `bootstrap/cache/config.php` and does not load `.env` for runtime calls. Configuration files are evaluated during the cache build, so `env()` belongs only there."
+/>
+
+<KnowledgeCheck
+  question="Which is the strongest test for code that writes to the cache?"
+  options={[
+    "A mock asserting `put` was called with exact arguments.",
+    "A fake cache plus an assertion that the expected key exists with the expected value.",
+    "A unit test that checks the facade class exists.",
+    "A comment explaining the cache behaviour.",
+  ]}
+  answer={1}
+  explanation="A fake runs the real application path and records state, so the assertion is about behaviour. A mock asserts a method call, which is implementation detail and breaks on refactors that preserve behaviour."
+/>
+
+<KnowledgeCheck
+  question="What is the safest way to vary behaviour between environments?"
+  options={[
+    "Branch on `app()->environment()` throughout the code.",
+    "Express the variation as a configuration key and bind the implementation from config.",
+    "Use `APP_DEBUG` as a flag.",
+    "Commit a different `.env` per environment.",
+  ]}
+  answer={1}
+  explanation="Configuration is explicit, cacheable and testable. Environment checks spread implicit branches through the code, and `APP_DEBUG` is a diagnostics flag. Committing `.env` files leaks secrets and breaks reproducibility."
+/>
+
+## Summary
+
+Facades are proxies with pleasant syntax. They resolve a service from the container and forward calls to it, which makes them testable and convenient at the edges. The design question is not "facade or injection" in the abstract; it is whether the dependency belongs to the class's identity or is a framework utility used at a composition root.
+
+Configuration and environment are the inputs that make a deployment reproducible. `env()` belongs in `config/*.php`, every key needs a default, and the cache is a build artifact that must be rebuilt when environment values change. Keep secrets out of the repository, set the test environment explicitly, and prefer typed configuration objects as the surface grows. Done well, the application behaves the same in every environment except where configuration says otherwise.
+
+<KeyTakeaways
+  items={[
+    "A facade resolves its accessor from the container and forwards calls; it is a proxy, not static state.",
+    "Use facades at composition roots and constructor injection in domain services.",
+    "Prefer framework fakes over facade mocks; assert behaviour, not method calls.",
+    "`env()` belongs only in `config/*.php`; everything else reads `config()`.",
+    "`config:cache` freezes values; rebuild it after environment changes.",
+    "Set the test environment explicitly in `phpunit.xml` for deterministic tests.",
+    "Express environment variation as configuration keys, not environment checks scattered through code.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Facades](https://laravel.com/docs/facades) — how they work and when to use them
+- Laravel docs: [Configuration](https://laravel.com/docs/configuration) — caching, environment, secrets
+- Laravel docs: [Testing](https://laravel.com/docs/testing) — environment configuration in `phpunit.xml`
+- Laravel docs: [Deployment](https://laravel.com/docs/deployment) — cache commands and optimization
+- Laravel source: [`Illuminate\Support\Facades\Facade`](https://github.com/laravel/framework/blob/12.x/src/Illuminate/Support/Facades/Facade.php)
+- Article: "Configuration as code" — search for writing on immutable deploys and twelve-factor configuration
+- Book: *The Twelve-Factor App* by Adam Wiggins — config, build/release/run and disposability

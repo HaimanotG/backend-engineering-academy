@@ -1,0 +1,423 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Between the controller and the database sits a decision that shapes more of the codebase than any framework choice: where does the logic that fulfils a use case live? A single-purpose action, a cohesive service, or a repository behind an interface? Each is a tool with a cost, and most teams pick one and apply it everywhere, which is how a codebase ends up with 200 actions named `Create`, `Update` and `Delete`.
+
+This lesson compares the three patterns on the axes that matter: lifecycle, transaction boundary, testability and the cost of change. The goal is not to pick a favourite; it is to place each pattern where it earns its keep.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Decide between an action, a service and a repository for a given use case.
+- Put transaction boundaries at the use-case edge.
+- Evaluate whether a repository abstraction pays for itself.
+- Keep actions small and composable.
+- Avoid service classes that become god objects.
+- Test the orchestration independently of HTTP.
+
+## The real-world problem: the service that became a namespace
+
+RetailOS introduced `OrderService` to move logic out of controllers. Its first methods were `create`, `cancel` and `duplicate`. Within a year it had 43 public methods and injected 12 collaborators: pricing, stock, notifications, invoices, payments, audit, files, config, a PDF generator and three repositories.
+
+Nothing about it was wrong individually — each method was reasonable. But the class had become a namespace with a constructor. It could not be tested without mocking twelve things, it was merged on every feature branch, and no one could say what its responsibility was.
+
+The team's diagnosis was not "services are bad". It was that `OrderService` had no lifecycle: it served read, write, reporting and integration use cases. The refactor split it by *use case*, not by entity:
+
+- `PlaceOrder`, `CancelOrder`, `DuplicateOrder` — actions.
+- `InvoiceGenerator` — a cohesive service with one job.
+- `OrderRepository` — removed; Eloquent was already the persistence boundary.
+
+The result was more files and far less coupling. A new feature touched one action, not a 43-method class.
+
+<Callout variant="insight" title="Name the use case, not the entity">
+  `OrderService` groups by noun; `PlaceOrder` groups by the thing a user is trying to do. Use-case names stay small, testable and independent, which nouns do not.
+</Callout>
+
+## The three patterns
+
+| Pattern | Shape | Owns | Best for |
+| --- | --- | --- | --- |
+| Action | One class, one `__invoke` | One use case and its transaction | Writes, commands, workflows |
+| Service | A class with several related methods | A cohesive capability | Multi-step domain operations |
+| Repository | An interface over persistence | Data access for an aggregate | Swappable storage or test seams |
+
+### Actions
+
+```php title="app/Actions/PlaceOrder.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Actions;
+
+use App\Domain\Orders\Order;
+use App\Domain\Orders\Money;
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+
+final readonly class PlaceOrder
+{
+    public function __construct(
+        private PriceOrder $price,
+        private ReserveStock $reserveStock,
+    ) {
+    }
+
+    /** @param list<array{product_id: int, quantity: int}> $lines */
+    public function __invoke(User $customer, array $lines): Order
+    {
+        return DB::transaction(function () use ($customer, $lines) {
+            $priced = $this->price($lines);
+
+            $this->reserveStock($priced);
+
+            return Order::create([
+                'customer_id' => $customer->id,
+                'organization_id' => $customer->current_organization_id,
+                'status' => 'submitted',
+                'total' => $priced->total,
+            ]);
+        });
+    }
+}
+```
+
+An action is easy to name, easy to test and easy to find. Its `__invoke` signature documents the inputs, and its body is the transaction boundary. When the use case changes, exactly one file changes.
+
+### Services
+
+A service is warranted when several operations share cohesive state or logic and are always used together:
+
+```php title="app/Services/InvoiceGenerator.php"
+final readonly class InvoiceGenerator
+{
+    public function __construct(
+        private TaxCalculator $tax,
+        private PdfRenderer $pdf,
+        private InvoiceNumberSequence $numbers,
+    ) {
+    }
+
+    public function forOrder(Order $order): Invoice
+    {
+        // ...
+    }
+
+    public function preview(Order $order): string
+    {
+        // ...
+    }
+}
+```
+
+`InvoiceGenerator` has one capability — rendering invoices — with two entry points that share tax and PDF logic. That is cohesion, not a namespace.
+
+The failure mode is a service that accumulates unrelated use cases. A useful threshold: if a service's methods do not share most of its dependencies, it is several services wearing one constructor.
+
+<Callout variant="warning" title="Constructor size is a cohesion signal">
+  A constructor with eight dependencies usually means eight responsibilities. Before splitting methods into actions, check whether the class is actually several classes. The number of collaborators is a cheap diagnostic.
+</Callout>
+
+## Repositories
+
+A repository abstracts persistence for an aggregate. Whether it pays depends on what it protects.
+
+```php title="app/Domain/Orders/OrderRepository.php"
+interface OrderRepository
+{
+    public function get(int $id): Order;
+
+    public function save(Order $order): void;
+
+    /** @return list<Order> */
+    public function openForOrganization(int $organizationId): array;
+}
+```
+
+Three cases justify a repository:
+
+- **The storage genuinely varies** (SQL now, event store later), so the interface protects a real boundary.
+- **The domain must not depend on Eloquent**, as in a full clean-architecture module.
+- **Tests need a seam** that is cheaper than the database, such as an in-memory implementation.
+
+Three cases do not:
+
+- **CRUD over one table** that will never move. Eloquent is already a repository; wrapping it adds a layer of calls without changing behaviour.
+- **A repository per model** as a rule, which produces 40 interfaces with one implementation each.
+- **A repository that exposes query-builder methods**, leaking Eloquent's API through the abstraction.
+
+| Situation | Repository? | Why |
+| --- | --- | --- |
+| Ledger with strict invariants | Yes | Protects the domain from ORM details |
+| Catalog CRUD | No | Eloquent is sufficient; no variation |
+| Third-party data source | Yes | Genuinely different storage |
+| Reporting queries | No | Read models and query objects fit better |
+| Testing seam | Maybe | Only if a fake is cheaper and trustworthy |
+
+<Hint title="A repository that returns Eloquent builders is not an abstraction">
+  If the interface exposes `where`, `with` or `orderBy`, the caller still depends on Eloquent. A repository that does not hide the query API is a naming convention, not a boundary.
+</Hint>
+
+## Transaction boundaries
+
+The transaction belongs at the use-case edge, not inside every repository call. An action opens a transaction, coordinates its collaborators, and commits when the whole use case succeeds.
+
+```php
+return DB::transaction(function () use ($request) {
+    $order = $this->placeOrder($request->user(), $request->lines());
+    $this->reserveStock($order);
+    $this->recordAudit($order);
+
+    return $order;
+});
+```
+
+Rules:
+
+- **One transaction per use case** unless there is a reason to split (an external call that must not roll back a write).
+- **Do not nest transactions** unless you understand savepoints; a nested `DB::transaction` inside an outer one is often a copy-paste mistake.
+- **External calls inside a transaction are dangerous.** A slow payment call holds row locks. Reserve or persist, call outside, then compensate.
+- **Events dispatched inside a transaction** may fire before commit; prefer after-commit dispatch for side effects.
+
+<Callout variant="danger" title="A transaction that waits on a network call holds locks">
+  If an HTTP call to a payment provider sits inside a transaction, the row locks are held for the duration of that call. Under load, unrelated requests queue behind it and time out. Keep external I/O outside the transaction, or use a reservation plus compensation.
+</Callout>
+
+## Actions versus services in practice
+
+| Signal | Lean toward |
+| --- | --- |
+| One clear command with a name | Action |
+| Several operations sharing logic | Service |
+| Needs a transaction boundary | Action |
+| Long-lived state or caching | Service |
+| Called from jobs, console and HTTP | Either, keeping framework at the edge |
+| Growing past ~5 methods | Split into actions |
+
+A common, durable structure is **actions for writes, query objects for reads, services for cohesive capabilities, and no repositories unless a boundary demands them**. It is not the only structure, but it avoids both the god service and the interface explosion.
+
+<FlowDiagram
+  title="Choosing the unit"
+  steps={[
+    { title: "Name the use case", detail: "A verb a user would recognise: place order, refund payment." },
+    { title: "Check the lifecycle", detail: "One command → action. Shared capability → service." },
+    { title: "Place the transaction", detail: "At the use-case edge, around the whole operation." },
+    { title: "Check the storage boundary", detail: "Repository only if storage varies or the domain must not see the ORM." },
+    { title: "Test the orchestration", detail: "Call the action directly; assert effects, not HTTP." },
+  ]}
+  caption="Use-case names keep units small. Transactions wrap the whole command. Repositories appear only at real seams."
+/>
+
+## Testing the orchestration
+
+Actions are testable without HTTP:
+
+```php title="tests/Feature/Actions/PlaceOrderTest.php"
+<?php
+
+use App\Actions\PlaceOrder;
+use App\Models\Product;
+use App\Models\User;
+
+it('reserves stock and creates a submitted order', function () {
+    $customer = User::factory()->create();
+    $product = Product::factory()->create(['price' => 1200, 'stock' => 10]);
+
+    $order = app(PlaceOrder::class)($customer, [
+        ['product_id' => $product->id, 'quantity' => 2],
+    ]);
+
+    expect($order->status)->toBe('submitted')
+        ->and($order->total->amount)->toBe(2400);
+
+    $this->assertDatabaseHas('stock_items', [
+        'product_id' => $product->id,
+        'reserved' => 2,
+    ]);
+});
+```
+
+Test the outcome and its side effects, not the internal call sequence. Mocking every collaborator produces tests that pass while the use case is broken.
+
+<Steps>
+  <Step title="Name use cases">
+    List the commands in verb form. Each is a candidate action.
+  </Step>
+  <Step title="Group shared capabilities">
+    Where methods share logic and dependencies, keep them as a service.
+  </Step>
+  <Step title="Place transactions">
+    Wrap each command in one transaction at the action boundary.
+  </Step>
+  <Step title="Question every repository">
+    Keep it only for a real storage boundary or a cheaper test seam.
+  </Step>
+  <Step title="Keep framework at the edge">
+    Controllers map input; actions take domain and scalar arguments.
+  </Step>
+  <Step title="Watch the size">
+    A service past five methods or eight dependencies is several units.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Actions",
+      strengths: "Small, named, testable, clear transaction",
+      costs: "Many classes; discovery needs convention",
+      useWhen: "Writes and commands",
+    },
+    {
+      approach: "Services",
+      strengths: "Shared capability in one place",
+      costs: "Can grow into a god object",
+      useWhen: "Cohesive multi-step capabilities",
+    },
+    {
+      approach: "Repositories",
+      strengths: "Swappable storage; domain isolation",
+      costs: "Boilerplate; leaks if not well hidden",
+      useWhen: "Real storage boundary or test seam",
+    },
+    {
+      approach: "Repository per model",
+      strengths: "Uniform structure",
+      costs: "Interfaces with one implementation; no benefit",
+      useWhen: "Rarely",
+    },
+    {
+      approach: "Eloquent directly",
+      strengths: "Least code; idiomatic",
+      costs: "No seam if storage or testing needs one",
+      useWhen: "CRUD and simple domains",
+    },
+  ]}
+  caption="Actions for commands, services for capabilities, repositories only at real boundaries, and Eloquent for everything in between."
+/>
+
+## Common mistakes
+
+- **A service per entity.** The noun groups unrelated use cases.
+- **A repository per model.** Interfaces without variation.
+- **A repository that returns builders.** Eloquent leaks through.
+- **Transactions inside repositories.** The use case cannot span multiple operations.
+- **External calls inside a transaction.** Locks held across the network.
+- **Mocks for every collaborator.** Tests pass while behaviour is broken.
+- **Actions that take a `Request`.** Framework leaks into the use case.
+- **Nested transactions by accident.** Confusing commit and rollback semantics.
+- **Events dispatched before commit.** Side effects fire on rolled-back data.
+- **No convention for discovery.** Hundreds of actions with no index.
+
+## Summary
+
+Choose the unit by the use case: actions for commands with a clear name and a single transaction, services for cohesive capabilities with shared logic, repositories only where storage genuinely varies or the domain must not see the ORM. Put the transaction at the use-case edge, keep external calls outside it, and test the outcome rather than the call sequence.
+
+A service past five methods or eight dependencies is several units in one file. The next lesson applies these units to the largest boundary of all: splitting RetailOS into modules.
+
+<KnowledgeCheck
+  question="When is an action a better fit than a service?"
+  options={[
+    "When several methods share state.",
+    "When there is one clear command with its own transaction boundary.",
+    "When the class needs a repository.",
+    "When the operation is read-only.",
+  ]}
+  answer={1}
+  explanation="Actions model single use cases. They are small, named and own one transaction, which keeps them easy to find and test."
+/>
+
+<KnowledgeCheck
+  question="What is a sign that a service has become a god object?"
+  options={[
+    "It has a constructor.",
+    "It has many methods that do not share most of its dependencies.",
+    "It uses dependency injection.",
+    "It is called from a controller.",
+  ]}
+  answer={1}
+  explanation="Cohesion is shared logic and dependencies. Methods that use different collaborators belong in different units."
+/>
+
+<KnowledgeCheck
+  question="When does a repository abstraction pay for itself?"
+  options={[
+    "For every Eloquent model.",
+    "When storage genuinely varies or the domain must not depend on the ORM.",
+    "Whenever there is a database transaction.",
+    "When the model has many columns.",
+  ]}
+  answer={1}
+  explanation="A repository protects a real boundary. Wrapping one table that will never move adds boilerplate without changing behaviour."
+/>
+
+<KnowledgeCheck
+  question="Why should external HTTP calls be kept outside a database transaction?"
+  options={[
+    "They are not allowed in PHP.",
+    "They hold row locks for the duration of the call, causing contention and timeouts.",
+    "They always fail.",
+    "They bypass validation.",
+  ]}
+  answer={1}
+  explanation="A transaction holds locks until commit. A slow network call inside it blocks other requests for the whole duration."
+/>
+
+## Challenge
+
+<Challenge
+  title="Refactor a god service"
+  deliverables={[
+    "A list of the service's use cases and their dependencies.",
+    "Actions for each command, each with a clear transaction boundary.",
+    "A cohesive service kept for shared capability, if any.",
+    "Removed repositories that had no real boundary.",
+    "Tests that assert outcomes rather than call sequences.",
+  ]}
+>
+  Take a service with many methods and a large constructor. Name each use case, group the ones that share logic, and split the rest into actions. Remove repositories that only wrapped Eloquent. Prove behaviour is unchanged with outcome-based tests, and document the convention new code should follow.
+</Challenge>
+
+<Exercise title="Count the collaborators" difficulty="warm-up">
+  Open three service classes and count constructor dependencies. For any with more than five, list the distinct responsibilities and propose a split.
+</Exercise>
+
+<Exercise title="Move the transaction" difficulty="applied">
+  Find logic split across several repository calls with no explicit transaction. Wrap the use case in one transaction, move external calls out, and write a test that proves a failure rolls back every write.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Name units by use case, not by entity.",
+    "Actions own one command and one transaction.",
+    "Services are for cohesive capabilities with shared logic.",
+    "A large constructor signals low cohesion.",
+    "Repositories pay only at real storage boundaries or test seams.",
+    "A repository that returns builders is not an abstraction.",
+    "Transactions belong at the use-case edge, outside external calls.",
+    "Test outcomes and side effects, not call sequences.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Database transactions](https://laravel.com/docs/database#database-transactions)
+- Laravel docs: [Service container](https://laravel.com/docs/container)
+- Martin Fowler: [Repository](https://martinfowler.com/eaaCatalog/repository.html)
+- Martin Fowler: [Anemic domain model](https://martinfowler.com/bliki/AnemicDomainModel.html)
+- Book: *Patterns of Enterprise Application Architecture* by Martin Fowler
+- Book: *Get Your Hands Dirty on Clean Architecture* by Tom Hombergs

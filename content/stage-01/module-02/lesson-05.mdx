@@ -1,0 +1,772 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Extracting an internal package is an architecture decision disguised as a repository chore. The mechanical part — a `composer.json`, a `src/` directory, a tag — takes an afternoon. The expensive part is deciding what belongs behind the boundary, who owns it, how it is versioned, and what happens when it changes.
+
+Most teams get this backwards. They extract too early, package something that is still changing, put Eloquent models inside it, and then discover that every application must upgrade in lockstep. The result is a distributed monolith with worse tooling: all the coupling of one codebase, all the coordination cost of many repositories.
+
+This lesson is about the opposite: extracting a small, stable, well-tested piece of shared behaviour, wiring it into local development and CI, and versioning it so consumers can upgrade on their own schedule.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Decide when an internal package is justified and when a namespace is enough.
+- Write a package `composer.json` that works as a library and as a Laravel package.
+- Develop against a path repository and ship from a tagged VCS repository.
+- Version, deprecate and support a package without surprising consumers.
+- Run a CI matrix that proves the package works across PHP and Laravel versions.
+- Avoid the distributed-monolith failure mode.
+
+## The real-world problem: three copies of Money
+
+RetailOS starts as one Laravel application. The `Money` value object lives in `app/Domain/Finance`. It has integer minor units, a currency enum, rounding rules and equality. It is covered by tests and used by the catalog, procurement and reporting modules.
+
+Six months later, a small reporting service is extracted to handle heavy read queries. It needs `Money`. Copy one. A supplier integration is deployed as a separate worker. It needs `Money`. Copy two. The copies drift: one rounds half-up, one rounds half-even, and one stores a float "just for reporting." Finance notices that the same invoice totals differ by a cent depending on which screen produced it.
+
+The second attempt overcorrects. The team creates `retailos/core` containing `Money`, every Eloquent model, the service providers and a shared database schema. Now every application must upgrade together. A nullable column added to `purchase_orders` requires a new major version of `core`, a migration in three services and a coordinated deploy. The package is not a library; it is a distributed monolith with a version number.
+
+The lesson is not "never extract." It is "extract the stable, shared semantics, and keep the volatile, application-specific parts local."
+
+<Callout variant="insight" title="A package is an API, not a folder">
+  The moment another repository depends on your package, its public classes become a contract. Every public method, exception type and constructor signature is something you may need to support. Extract less than you think you should.
+</Callout>
+
+## What a Composer package actually is
+
+A Composer package is a directory with a `composer.json` manifest, distributed through a repository. The repository can be:
+
+- **Packagist**, the public default.
+- **A VCS repository**, such as a private GitHub or GitLab repository.
+- **A path repository**, a local directory used during development.
+- **A Composer repository**, such as Satis or Private Packagist, which serves metadata and archives.
+- **An inline `package` repository**, a manifest embedded in the root `composer.json` (useful for a one-off, painful at scale).
+
+A package has a name, a version (from a tag or branch), dependencies and autoload rules. When another project requires it, Composer downloads the archive or clones the repository, installs its dependencies into the shared `vendor/` tree and registers its autoload rules. There is no runtime isolation: all packages share one PHP process, one class table and one set of installed dependency versions.
+
+<LayerDiagram
+  title="How a package reaches an application"
+  layers={[
+    { title: "Source repository", detail: "Git tags, branch aliases, CI artifacts", items: ["v1.2.3", "main", "CHANGELOG.md"] },
+    { title: "Composer repository", detail: "metadata and dist archives", items: ["Packagist", "Private Packagist", "Satis", "path"] },
+    { title: "Application require", detail: "constraint and stability", items: ["retailos/money:^1.2"] },
+    { title: "Installed vendor tree", detail: "one shared dependency graph", items: ["vendor/retailos/money", "vendor/composer"] },
+    { title: "Runtime autoload", detail: "PSR-4 prefix and classmap", items: ["RetailOS\\Money\\"] },
+  ]}
+  caption="There is no process boundary. A package shares the application's PHP version, extensions, autoloader and dependency graph."
+/>
+
+## When to extract
+
+Use a package when all or most of these are true:
+
+- **More than one consumer** needs the same behaviour, and the behaviour is not trivial.
+- **The contract is stable enough** that you can support it for a release cycle.
+- **It has independent value**: value objects, contracts, a client for an external system, a reusable Laravel integration.
+- **It has a clear owner** and a test suite that can run without the consuming application.
+- **It can be versioned independently** without forcing every consumer to upgrade at once.
+- **It does not leak application-specific persistence or framework wiring** into the public API.
+
+Do not extract when:
+
+- There is one consumer and no concrete plan for a second.
+- The API is still moving every week.
+- The code depends on the application's Eloquent models, global helpers or service container internals.
+- The package would need to know about the database schema shared by every consumer.
+- Ownership is unclear, so nobody will maintain it.
+- The only goal is a cleaner folder structure. A namespace does that for free.
+
+<Callout variant="warning" title="Premature extraction is a tax">
+  A package adds a release process, a versioning policy, a support burden and a second test environment. If the code is still being designed, a namespace inside the application is cheaper. Extract when the boundary has stopped moving, not to discover where it should be.
+</Callout>
+
+## Anatomy of a package
+
+A small, well-formed package looks like this:
+
+```text
+packages/money/
+  composer.json
+  README.md
+  CHANGELOG.md
+  LICENSE
+  phpstan.neon
+  pint.json
+  src/
+    Money.php
+    Currency.php
+    InvalidMoney.php
+  tests/
+    MoneyTest.php
+    CurrencyTest.php
+  .github/workflows/ci.yml
+  .gitattributes
+```
+
+The manifest is the contract with Composer:
+
+```json title="packages/money/composer.json"
+{
+  "name": "retailos/money",
+  "description": "Immutable money value object with integer minor units and ISO currencies.",
+  "type": "library",
+  "license": "proprietary",
+  "require": {
+    "php": "^8.4"
+  },
+  "require-dev": {
+    "phpstan/phpstan": "^2.1",
+    "phpunit/phpunit": "^11.5",
+    "laravel/pint": "^1.18"
+  },
+  "autoload": {
+    "psr-4": {
+      "RetailOS\\Money\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "RetailOS\\Money\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit",
+    "analyse": "phpstan analyse",
+    "format": "pint"
+  },
+  "config": {
+    "sort-packages": true
+  },
+  "minimum-stability": "stable",
+  "prefer-stable": true
+}
+```
+
+A few fields deserve explanation:
+
+- **`name`** must be `vendor/package`, lowercase, and should match the namespace root. `retailos/money` maps to `RetailOS\Money`.
+- **`type`** is usually `library`. `metapackage` is for a package that only declares dependencies. `composer-plugin` is for plugins that hook into Composer itself.
+- **`require`** is the production contract. Keep it minimal; every dependency you add becomes a constraint on every consumer.
+- **`require-dev`** is for the package's own tooling. It is ignored when the package is installed as a dependency, so consumers do not inherit PHPStan or PHPUnit.
+- **`autoload-dev`** is also ignored by consumers. Test namespaces stay out of production images.
+- **`license`** matters even for private code. "Proprietary" is a valid signal to tools and humans.
+- **`config.sort-packages`** keeps diffs stable when dependencies change.
+
+`README.md`, `CHANGELOG.md` and a licence file are not decoration. They are how a consumer answers "what does this do, what changed, and am I allowed to use it?" A package without a changelog is a package that will be upgraded blindly.
+
+A `.gitattributes` file keeps tests and CI configuration out of distribution archives:
+
+```gitattributes title=".gitattributes"
+/tests export-ignore
+/.github export-ignore
+/phpstan.neon export-ignore
+/pint.json export-ignore
+/.gitattributes export-ignore
+```
+
+Composer uses `export-ignore` when building a dist archive from a VCS tag. Smaller archives install faster and leak less internal configuration.
+
+## Laravel package integration
+
+A Laravel package adds a service provider and, optionally, configuration, migrations, routes, views, translations and commands. The pattern is the same as an application provider, with one rule: the package must not assume it is the only package in the application.
+
+```php title="src/MoneyServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOS\Money;
+
+use Illuminate\Support\ServiceProvider;
+
+final class MoneyServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->mergeConfigFrom(__DIR__ . '/../config/money.php', 'money');
+
+        $this->app->singleton(CurrencyConverter::class, function ($app) {
+            return new CurrencyConverter(
+                rates: $app['config']->get('money.rates', []),
+            );
+        });
+    }
+
+    public function boot(): void
+    {
+        $this->publishes([
+            __DIR__ . '/../config/money.php' => config_path('money.php'),
+        ], 'money-config');
+
+        $this->loadMigrationsFrom(__DIR__ . '/../database/migrations');
+        $this->loadTranslationsFrom(__DIR__ . '/../lang', 'money');
+        $this->loadViewsFrom(__DIR__ . '/../resources/views', 'money');
+
+        if ($this->app->runningInConsole()) {
+            $this->commands([
+                ReconcileRatesCommand::class,
+            ]);
+        }
+    }
+}
+```
+
+Register it for package discovery:
+
+```json title="composer.json (excerpt)"
+{
+  "extra": {
+    "laravel": {
+      "providers": [
+        "RetailOS\\Money\\MoneyServiceProvider"
+      ],
+      "aliases": {
+        "Money": "RetailOS\\Money\\Facades\\Money"
+      }
+    }
+  }
+}
+```
+
+Laravel reads this metadata from `vendor/composer/installed.json` and registers the provider automatically. Consumers can opt out with `extra.laravel.dont-discover` in their own `composer.json`. Do not require consumers to edit `config/app.php`; discovery is the modern default.
+
+### Package configuration
+
+Configuration keys should be namespaced:
+
+```php title="config/money.php"
+<?php
+
+return [
+    'default_currency' => env('MONEY_DEFAULT_CURRENCY', 'USD'),
+    'rates' => [],
+];
+```
+
+`env()` in a package config file is acceptable because the file is loaded during configuration boot, before the config cache is built. `env()` in package classes is not acceptable: it bypasses the config cache and makes the package untestable. Publish the config file under a tag, merge safe defaults, and document every key.
+
+### Migrations and routes
+
+`loadMigrationsFrom()` tells Laravel where the package's migrations live. They run with the application's migrations. That is convenient and risky:
+
+- Migration timestamps can collide with application migrations. Prefix them with a package-specific timestamp range or use a consistent convention.
+- A package migration changes a shared database schema, which couples consumers to the package's release cadence.
+- Consumers may want to publish and edit the migration. Support that path with `publishes()` and a documented upgrade process.
+
+For routes, `loadRoutesFrom()` is appropriate for package-owned endpoints. Prefix names and add middleware; never register a global route that can collide with the application.
+
+<Callout variant="note" title="Octane changes the provider contract">
+  Under Octane, the application boots once and handles many requests. Do not store request data in singleton properties, and prefer `scoped` bindings for request-specific services. A package that assumes a fresh container per request will leak state across users.
+</Callout>
+
+## Local development with a path repository
+
+You do not want to tag a release for every local change. A path repository points Composer at a directory:
+
+```json title="composer.json (application, local development)"
+{
+  "repositories": [
+    {
+      "type": "path",
+      "url": "../packages/money",
+      "options": {
+        "symlink": true
+      }
+    }
+  ],
+  "require": {
+    "retailos/money": "^1.2"
+  }
+}
+```
+
+With `symlink: true`, the application's `vendor/retailos/money` is a symlink to `../packages/money`, so edits are visible immediately. You still need to refresh the autoloader when classes are added, and you still need to satisfy the version constraint.
+
+Path packages need a version. Either declare one in the package manifest, or use a branch alias:
+
+```json title="packages/money/composer.json (excerpt)"
+{
+  "extra": {
+    "branch-alias": {
+      "dev-main": "1.x-dev"
+    }
+  }
+}
+```
+
+Then the application can require `retailos/money:^1.2` while the path repository provides `1.x-dev`. For a reproducible CI install, use a VCS repository and a tag, not a path. The path repository is a development convenience, not a distribution strategy.
+
+<FlowDiagram
+  title="From local path to tagged release"
+  steps={[
+    { title: "Develop in packages/money", detail: "Edit the package and run its own tests and static analysis." },
+    { title: "Consume through a path repository", detail: "The application symlinks vendor/retailos/money to the working copy." },
+    { title: "Run the application suite", detail: "Prove the integration, not just the package unit tests." },
+    { title: "Tag a release", detail: "Create v1.2.0 with a changelog entry and a signed or annotated tag." },
+    { title: "Switch CI to the VCS repository", detail: "Install the tagged version from the private repository." },
+    { title: "Upgrade consumers deliberately", detail: "Each application updates its constraint and lockfile on its own schedule." },
+  ]}
+  caption="The path repository accelerates the inner loop. The tag is what makes the package a real dependency."
+/>
+
+## Versioning, releases and deprecation
+
+Use semantic versioning for the package's public API:
+
+- **Patch** for bug fixes that do not change behaviour or signatures.
+- **Minor** for backwards-compatible additions.
+- **Major** for breaking changes: removed classes, changed constructor signatures, changed exception types, changed default behaviour.
+
+Tags are the release mechanism:
+
+```bash
+git tag -a v1.2.0 -m "Add Currency::isSupported"
+git push origin v1.2.0
+```
+
+Consumers require a range:
+
+```json
+{
+  "require": {
+    "retailos/money": "^1.2"
+  }
+}
+```
+
+A package that lives on `dev-main` forever is not versioned; it is a shared working directory with extra steps. Production consumers must resolve to tags.
+
+Deprecate before removing:
+
+```php
+/**
+ * @deprecated since 1.3.0, use Money::ofMinor() instead.
+ */
+public static function fromMinor(int $amount, Currency $currency): self
+{
+    @trigger_error(
+        'Money::fromMinor() is deprecated; use Money::ofMinor().',
+        E_USER_DEPRECATED,
+    );
+
+    return self::ofMinor($amount, $currency);
+}
+```
+
+The annotation tells static analysis; the runtime notice tells anyone who missed the changelog. Keep the old method for at least one minor release, document the replacement, and remove it only in the next major.
+
+<Callout variant="danger" title="A major version is a promise">
+  If you call a release major, consumers expect to read a migration guide and change their code. Do not ship a major for a cosmetic change, and do not sneak a breaking change into a minor because "nobody uses that method." Check with your consumers first.
+</Callout>
+
+## Private distribution and authentication
+
+Most internal packages are private. The common options are:
+
+| Mechanism | How it works | Best for |
+| --- | --- | --- |
+| Private VCS | Composer clones or downloads from a private Git host | A handful of packages, simple setup |
+| Satis | A static Composer repository generated from tags | Many packages, controlled metadata |
+| Private Packagist | Hosted repository with access control, teams and SSO | Organisations that want a managed service |
+| Path repository | Local directory | Development only |
+
+A private VCS repository is declared explicitly:
+
+```json title="composer.json (excerpt)"
+{
+  "repositories": [
+    {
+      "type": "vcs",
+      "url": "git@github.com:retailos/money.git"
+    }
+  ]
+}
+```
+
+Authentication belongs in `auth.json` or the environment, never in `composer.json`:
+
+```json title="auth.json (never commit)"
+{
+  "github-oauth": {
+    "github.com": "ghp_example"
+  },
+  "http-basic": {
+    "packages.retailos.example": {
+      "username": "ci",
+      "password": "secret"
+    }
+  }
+}
+```
+
+In CI, inject `COMPOSER_AUTH` as a secret:
+
+```bash
+export COMPOSER_AUTH='{"github-oauth":{"github.com":"'"$GITHUB_TOKEN"'"}}'
+```
+
+Add `auth.json` to `.gitignore`. Rotate tokens. Use a machine account with read-only access to the package repositories, not a personal token with broad permissions.
+
+## CI for a package
+
+A package's CI must prove it works on its own, across the versions it claims to support. A matrix is the standard tool:
+
+```yaml title="packages/money/.github/workflows/ci.yml"
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.3", "8.4"]
+        dependencies: ["lowest", "highest"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+      - run: composer validate --strict
+      - name: Install lowest
+        if: matrix.dependencies == 'lowest'
+        run: composer update --prefer-lowest --prefer-stable --no-interaction
+      - name: Install highest
+        if: matrix.dependencies == 'highest'
+        run: composer update --no-interaction
+      - run: composer test
+      - run: composer analyse
+```
+
+For a Laravel package, add framework versions and use Orchestra Testbench for integration tests:
+
+```json title="composer.json (Laravel package excerpt)"
+{
+  "require": {
+    "php": "^8.4",
+    "illuminate/support": "^11.0 || ^12.0"
+  },
+  "require-dev": {
+    "orchestra/testbench": "^9.0 || ^10.0"
+  }
+}
+```
+
+Testbench boots a minimal Laravel application so the provider, config, routes and migrations can be exercised without installing a full application.
+
+Add a backwards-compatibility check on pull requests:
+
+```bash
+vendor/bin/roave-backward-compatibility-check --from=v1.2.0
+```
+
+The tool compares the public API against the last release and fails on removed or changed symbols. It is not perfect, but it catches the most expensive mistakes before a tag is cut.
+
+## Governance: contracts versus implementations
+
+The most important design decision is what the package owns.
+
+A healthy split for RetailOS:
+
+- **`retailos/money`** — immutable value objects and currency rules. No framework, no database, no HTTP.
+- **`retailos/inventory-contracts`** — interfaces, DTOs and domain events shared by services. No implementations, no persistence.
+- **The application** — Eloquent models, controllers, jobs, migrations and adapters. These are application-specific and change frequently.
+- **Optional adapter packages** — a client for a supplier API, a storage implementation, a Laravel integration. These depend on contracts, not on each other.
+
+<Callout variant="warning" title="Do not package your database">
+  Shared Eloquent models create a distributed monolith. Every schema change becomes a coordinated release, and every consumer is forced onto the same persistence layer. Share contracts and value objects; keep persistence in the application or in a dedicated adapter with an explicit API.
+</Callout>
+
+Dependency direction matters:
+
+```text
+contracts  <-- money
+    ^
+    |
+adapters  --> applications
+```
+
+Contracts must not depend on implementations. If two packages need each other, the boundary is wrong or the shared concept belongs in a third package. Cyclic dependencies in Composer are possible but always a design smell.
+
+Ownership matters too. Every package should have:
+
+- A named owning team or maintainer.
+- A support policy: which versions receive fixes, and for how long.
+- A review process for public API changes.
+- A deprecation and removal policy.
+- A security contact.
+
+Internal open source works when these are explicit. Without them, a package becomes nobody's problem until it breaks.
+
+## Extracting Money from RetailOS
+
+<Steps>
+  <Step title="Freeze the contract">
+    List the public classes and methods. Remove anything that is application-specific: Eloquent casts, HTTP resources, config helpers. Decide which exceptions are part of the API.
+  </Step>
+  <Step title="Create the package skeleton">
+    Add `composer.json`, `src/`, `tests/`, a README, a changelog and a licence. Run `composer validate --strict`.
+  </Step>
+  <Step title="Move the code and tests">
+    Use `git mv` so history follows the files. Update namespaces from `App\Domain\Finance` to `RetailOS\Money`. Keep the package's tests independent of the application.
+  </Step>
+  <Step title="Add the path repository">
+    In the application, add the path repository and require `retailos/money:^1.0`. Run the application suite against the symlinked package.
+  </Step>
+  <Step title="Tag the first release">
+    Tag `v1.0.0`. Publish the tag to the private VCS repository. Switch CI to install from the tag, not the path.
+  </Step>
+  <Step title="Remove the duplicate copies">
+    Replace the reporting service's and the supplier worker's copies with the package. Add a contract test that asserts the same rounding behaviour across consumers.
+  </Step>
+  <Step title="Document the upgrade path">
+    Add a changelog, a support policy and a deprecation process. The first major version after extraction is where governance is tested.
+  </Step>
+</Steps>
+
+A minimal package test proves the value object without Laravel:
+
+```php title="packages/money/tests/MoneyTest.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOS\Money\Tests;
+
+use PHPUnit\Framework\TestCase;
+use RetailOS\Money\Currency;
+use RetailOS\Money\Money;
+
+final class MoneyTest extends TestCase
+{
+    public function test_it_adds_amounts_in_the_same_currency(): void
+    {
+        $total = Money::ofMinor(1_250, Currency::USD)
+            ->add(Money::ofMinor(750, Currency::USD));
+
+        self::assertSame(2_000, $total->minorUnits());
+    }
+
+    public function test_it_rejects_mixed_currencies(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        Money::ofMinor(100, Currency::USD)
+            ->add(Money::ofMinor(100, Currency::EUR));
+    }
+}
+```
+
+The test has no database, no container and no HTTP. That is the point: the package's correctness is independent of the application's infrastructure.
+
+<Hint title="Keep the first release boring">
+  Resist the urge to add a plugin system, a facade and five extension points to v1.0.0. A small public API is easier to support and cheaper to change. You can add extension points later; removing a bad one is a major version.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Copy the code",
+      strengths: "No release process, no repository, immediate",
+      costs: "Divergence, duplicated bugs, inconsistent behaviour",
+      useWhen: "A throwaway prototype or a one-off script",
+    },
+    {
+      approach: "Shared namespace inside one app",
+      strengths: "Cheap, easy to refactor, one test suite",
+      costs: "No independent versioning; other services cannot consume it",
+      useWhen: "One consumer and a moving design",
+    },
+    {
+      approach: "Small domain package",
+      strengths: "Independent releases, clear contract, reusable across services",
+      costs: "Release, support and versioning overhead",
+      useWhen: "Stable semantics with multiple consumers",
+    },
+    {
+      approach: "Shared core with models and schema",
+      strengths: "One place to change everything",
+      costs: "Lockstep releases, tight coupling, distributed monolith",
+      useWhen: "Almost never",
+    },
+    {
+      approach: "Monorepo with split packages",
+      strengths: "Atomic changes across packages, one CI pipeline",
+      costs: "Tooling complexity, split jobs, versioning discipline",
+      useWhen: "Many packages with one owning team",
+    },
+  ]}
+  caption="The right boundary is the one that lets consumers upgrade independently without duplicating semantics."
+/>
+
+## Common mistakes
+
+- **Extracting a package with no second consumer.** You pay the maintenance cost for a hypothetical benefit.
+- **Putting Eloquent models in the package.** Every consumer inherits the schema and loses the ability to evolve independently.
+- **Requiring `dev-main` in production.** Pin to a tag and a constraint; branches are for development.
+- **Leaking application config or `env()` into package classes.** Use a published config file with safe defaults.
+- **Shipping tests and CI config in the dist archive.** Use `.gitattributes` with `export-ignore`.
+- **Forgetting `autoload-dev` is ignored by consumers.** Test helpers must be dependencies or explicit dev requirements, not magically available.
+- **Tagging without a changelog.** Consumers cannot assess the risk of an upgrade.
+- **Making a breaking change in a minor release.** It destroys trust in the versioning contract.
+- **Letting two packages depend on each other.** Move the shared concept to a contracts package or merge the packages.
+- **Using a personal token with broad access for CI.** Use a scoped machine account and rotate it.
+
+## Testing a package
+
+A package needs three kinds of proof:
+
+1. **Unit tests** for the behaviour it owns. These run without Laravel or a database.
+2. **Integration tests** for its framework wiring: provider registration, config merge, routes, migrations, commands. Use Testbench or a minimal application.
+3. **Installation tests** for the manifest: `composer validate --strict`, a lowest-dependency install, a highest-dependency install and a `composer install` from a tag.
+
+Add a contract test when the package defines an interface that consumers implement. The test should be reusable by implementers, not tied to one implementation.
+
+For a package with a service provider, test the container:
+
+```php title="tests/MoneyServiceProviderTest.php"
+<?php
+
+use RetailOS\Money\CurrencyConverter;
+use RetailOS\Money\MoneyServiceProvider;
+
+it('registers the currency converter', function () {
+    $app = app();
+
+    $app->register(MoneyServiceProvider::class);
+
+    expect($app->make(CurrencyConverter::class))
+        ->toBeInstanceOf(CurrencyConverter::class);
+});
+```
+
+That test proves the wiring, not the conversion maths. Keep both: a provider test and a focused unit test for the converter.
+
+<Exercise title="Decide whether to extract" difficulty="warm-up">
+  Take three pieces of code from a project you know: a value object, a repository interface and an Eloquent model. For each, decide whether it belongs in a package, a contracts package or the application. Write one sentence per decision.
+</Exercise>
+
+<Exercise title="Wire a path repository" difficulty="applied">
+  Create a tiny package with one class and a PHPUnit test. Add it to an application through a path repository, require it, and use the class. Then tag it and install the tag from a VCS repository. Record the differences in `composer.lock`.
+</Exercise>
+
+<Challenge
+  title="Extract retailos/money safely"
+  deliverables={[
+    "A package with a minimal public API, tests, static analysis, README and changelog",
+    "A path-repository setup for local development and a tagged release for CI",
+    "A migration note for the reporting service and the supplier worker, including the rollback plan",
+  ]}
+>
+  Do not include Eloquent casts or application-specific helpers in the first release. If a consumer needs one, add it in the application layer around the package. The goal is a package that can be understood and tested without either application.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="When is an internal package most justified?"
+  options={[
+    "As soon as a class is used in two files.",
+    "When stable shared behaviour has multiple consumers, a clear owner and a contract that can be versioned independently.",
+    "Whenever the application has more than one namespace.",
+    "When you want to avoid writing tests in the application.",
+  ]}
+  answer={1}
+  explanation="Packages add release and support overhead. They pay off when the behaviour is stable, shared across consumers and can evolve on its own schedule. Two files in one application are a namespace problem, not a distribution problem."
+/>
+
+<KnowledgeCheck
+  question="Why is a path repository unsuitable as a production distribution mechanism?"
+  options={[
+    "It cannot autoload classes.",
+    "It points at a local directory, so a build machine may not have the path or the same contents; it is a development convenience.",
+    "It does not support version constraints.",
+    "It prevents running tests.",
+  ]}
+  answer={1}
+  explanation="Path repositories are for the inner loop. Production builds need a reproducible source: a tagged VCS repository or a Composer repository. A path that exists on one laptop is not a distribution artifact."
+/>
+
+<KnowledgeCheck
+  question="What makes a shared package become a distributed monolith?"
+  options={[
+    "Using semantic versioning.",
+    "Sharing volatile application internals such as Eloquent models and schema, forcing consumers to upgrade in lockstep.",
+    "Publishing a changelog.",
+    "Running tests in a matrix.",
+  ]}
+  answer={1}
+  explanation="A package becomes a distributed monolith when its boundary does not isolate change. Sharing persistence models and schema couples every consumer's release. Contracts and stable value objects preserve independent evolution."
+/>
+
+<KnowledgeCheck
+  question="Why is `require-dev` in a package ignored by consumers?"
+  options={[
+    "Composer cannot install dev dependencies from packages.",
+    "Dev dependencies belong to the package's own development; consumers install only its production requirements to avoid tooling conflicts.",
+    "It is a bug in Composer.",
+    "Consumers must copy the package's dev dependencies manually.",
+  ]}
+  answer={1}
+  explanation="Composer installs only the root package's dev dependencies. A dependency's `require-dev` is not installed, which is desirable: consumers should not inherit PHPStan, PHPUnit or a test framework version from a library."
+/>
+
+<KnowledgeCheck
+  question="What is the safest way to introduce a breaking change to a package?"
+  options={[
+    "Ship it in a patch release and mention it in the changelog.",
+    "Deprecate the old API in a minor release, provide a migration path, then remove it in a major release.",
+    "Delete the old API immediately and update all consumers in one deploy.",
+    "Change the package name without changing the version.",
+  ]}
+  answer={1}
+  explanation="Deprecation gives consumers a warning and a replacement before removal. A major release is the place for the removal. Silent breakage in a patch or minor destroys trust in the versioning contract."
+/>
+
+## Summary
+
+Packages are boundaries. A good boundary isolates stable, shared semantics and lets consumers change on their own schedule. A bad boundary couples everything and calls it reuse. The mechanics — `composer.json`, PSR-4, path repositories, tags, private auth, CI matrices — are learnable in an afternoon. The judgement is in what to put behind the boundary and how to support it.
+
+Extract small things: money, identifiers, contracts, a client for one external system. Keep Eloquent models, migrations and application wiring local. Version with tags, document changes, deprecate before removing, and prove the package works on its own. That is how a package becomes an asset instead of a second monolith.
+
+<KeyTakeaways
+  items={[
+    "A package is a public API and a support commitment, not just a folder.",
+    "Extract stable, shared semantics with multiple consumers; keep volatile application code local.",
+    "A clean package has a minimal `require`, a namespaced PSR-4 mapping, its own tests and a changelog.",
+    "Laravel packages integrate through a service provider, namespaced config and package discovery.",
+    "Path repositories speed up local development; tagged VCS or Composer repositories are for production.",
+    "Semantic versioning, deprecation and a support policy let consumers upgrade independently.",
+    "Never package shared Eloquent models and schema; that is how a distributed monolith is born.",
+  ]}
+/>
+
+## Further reading
+
+- Composer docs: [Package name and schema](https://getcomposer.org/doc/04-schema.md) and [Repositories](https://getcomposer.org/doc/05-repositories.md)
+- Composer docs: [Private packages and authentication](https://getcomposer.org/doc/articles/handling-private-packages.md)
+- Laravel docs: [Package development](https://laravel.com/docs/packages) — providers, config, migrations, routes and assets
+- Orchestra Testbench: [Package testing for Laravel](https://packages.tools/testbench)
+- Semantic Versioning: [semver.org](https://semver.org/)
+- Roave: [Backward compatibility check](https://github.com/Roave/BackwardCompatibilityCheck)
+- Book: *Software Architecture: The Hard Parts* by Neal Ford et al. — boundaries, coupling and distributed monoliths
+- Article: "Internal open source" — search for the patterns used by companies that run many private packages

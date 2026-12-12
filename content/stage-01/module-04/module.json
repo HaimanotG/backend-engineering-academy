@@ -8,7 +8,7 @@
   "description": "This is the working vocabulary of every Laravel application. The module focuses on the boundaries that keep controllers thin: request validation, middleware ordering, explicit error responses, model binding and environment configuration.",
   "level": "intermediate",
   "estimatedHours": 9,
-  "status": "outline",
+  "status": "available",
   "prerequisites": [
     "Module 03 — Laravel Architecture and Internals"
   ],
@@ -35,12 +35,38 @@
       "title": "Routing and Controllers",
       "summary": "Design route surfaces that mirror resources and controllers that stay thin.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Choose between resource, invokable and grouped routes.",
         "Apply route naming and URL generation consistently.",
         "Keep controllers limited to transport concerns."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "resource routes",
+        "invokable controllers",
+        "route groups",
+        "route names",
+        "API versioning"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Routing",
+          "url": "https://laravel.com/docs/routing"
+        },
+        {
+          "label": "Laravel — Controllers",
+          "url": "https://laravel.com/docs/controllers"
+        },
+        {
+          "label": "Laravel — API resources",
+          "url": "https://laravel.com/docs/eloquent-resources"
+        },
+        {
+          "label": "Laravel — Authorization",
+          "url": "https://laravel.com/docs/authorization"
+        }
       ]
     },
     {
@@ -49,12 +75,38 @@
       "title": "Middleware and the HTTP Pipeline",
       "summary": "Understand ordering, short-circuiting and the difference between request and response middleware.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Explain the onion model and middleware priority.",
         "Write middleware that fails closed and is easy to test.",
         "Diagnose ordering bugs affecting auth, tenancy and CORS."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "middleware onion",
+        "middleware priority",
+        "short-circuiting",
+        "tenancy",
+        "CORS"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Middleware",
+          "url": "https://laravel.com/docs/middleware"
+        },
+        {
+          "label": "Laravel — Errors",
+          "url": "https://laravel.com/docs/errors"
+        },
+        {
+          "label": "Laravel — Octane",
+          "url": "https://laravel.com/docs/octane"
+        },
+        {
+          "label": "Laravel source — HTTP Kernel",
+          "url": "https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/Http/Kernel.php"
+        }
       ]
     },
     {
@@ -63,12 +115,38 @@
       "title": "Form Requests and Validation",
       "summary": "Turn validation into a typed boundary instead of a pile of controller conditionals.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Design form requests with authorization and custom rules.",
         "Normalize input before validation without hiding it.",
         "Test validation behavior independently of controllers."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "form requests",
+        "validation rules",
+        "custom rules",
+        "partial updates",
+        "DTOs"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Validation",
+          "url": "https://laravel.com/docs/validation"
+        },
+        {
+          "label": "Laravel — Authorization",
+          "url": "https://laravel.com/docs/authorization"
+        },
+        {
+          "label": "Laravel source — FormRequest",
+          "url": "https://github.com/laravel/framework/blob/12.x/src/Illuminate/Foundation/Http/FormRequest.php"
+        },
+        {
+          "label": "Parse, don't validate",
+          "url": "https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/"
+        }
       ]
     },
     {
@@ -77,12 +155,38 @@
       "title": "Responses, Exceptions and Error Contracts",
       "summary": "Make every failure a deliberate, documented response.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Map domain and infrastructure exceptions to HTTP semantics.",
         "Use API resources and problem-details-style payloads.",
         "Avoid leaking internals through debug responses."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "HTTP semantics",
+        "error contracts",
+        "exception rendering",
+        "API resources",
+        "pagination"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Errors",
+          "url": "https://laravel.com/docs/errors"
+        },
+        {
+          "label": "Laravel — API resources",
+          "url": "https://laravel.com/docs/eloquent-resources"
+        },
+        {
+          "label": "RFC 9457 — Problem Details for HTTP APIs",
+          "url": "https://www.rfc-editor.org/rfc/rfc9457"
+        },
+        {
+          "label": "MDN — HTTP response status codes",
+          "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status"
+        }
       ]
     },
     {
@@ -91,12 +195,38 @@
       "title": "Route Model Binding and Implicit Resolution",
       "summary": "Use binding for clarity, while keeping tenancy and authorization explicit.",
       "durationMinutes": 35,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Compare implicit, explicit and scoped binding.",
         "Prevent cross-tenant binding leaks.",
         "Decide when binding is the wrong abstraction."
+      ],
+      "file": "lesson-05.mdx",
+      "relatedConcepts": [
+        "implicit binding",
+        "scoped binding",
+        "route keys",
+        "global scopes",
+        "soft deletes"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Route model binding",
+          "url": "https://laravel.com/docs/routing#route-model-binding"
+        },
+        {
+          "label": "Laravel — Global scopes",
+          "url": "https://laravel.com/docs/eloquent#global-scopes"
+        },
+        {
+          "label": "Laravel — Soft deletes",
+          "url": "https://laravel.com/docs/eloquent#soft-deleting"
+        },
+        {
+          "label": "Laravel source — ImplicitRouteBinding",
+          "url": "https://github.com/laravel/framework/blob/12.x/src/Illuminate/Routing/ImplicitRouteBinding.php"
+        }
       ]
     },
     {
@@ -105,12 +235,38 @@
       "title": "Configuration and Environment Management",
       "summary": "Treat configuration as deployable code with explicit defaults and no hidden fallbacks.",
       "durationMinutes": 35,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Separate environment input from application configuration.",
         "Cache configuration safely in production.",
         "Detect configuration drift early."
+      ],
+      "file": "lesson-06.mdx",
+      "relatedConcepts": [
+        "environment matrix",
+        "config caching",
+        "configuration drift",
+        "feature flags",
+        "secrets"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Configuration",
+          "url": "https://laravel.com/docs/configuration"
+        },
+        {
+          "label": "Laravel — Deployment",
+          "url": "https://laravel.com/docs/deployment"
+        },
+        {
+          "label": "The Twelve-Factor App — Config",
+          "url": "https://12factor.net/config"
+        },
+        {
+          "label": "The Twelve-Factor App — Build, release, run",
+          "url": "https://12factor.net/build-release-run"
+        }
       ]
     }
   ],

@@ -1,0 +1,465 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Authorization tests are unusual: the happy path is the least interesting case. What matters is that every denied path stays denied after a refactor, a new role, a new endpoint or a new tenant. A test suite that only proves admins can act is a suite that will let a viewer delete an order.
+
+This lesson is about building an access-control matrix and keeping it honest. You will test policies directly, endpoints through HTTP, and the gaps that neither catches: routes without middleware, bulk paths, and stale permissions.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Build a role-by-resource-by-action test matrix.
+- Test policies directly for complex rules.
+- Prove every protected route denies an unauthorized actor.
+- Cover cross-tenant, bulk and export paths.
+- Detect routes that skipped authentication or authorization.
+- Keep the matrix maintainable as roles and routes grow.
+
+## The real-world problem: the test that proved the wrong thing
+
+RetailOS has a policy test suite. Every policy has a test that an admin can perform the action. The suite is green, coverage looks good, and the team trusts it.
+
+A viewer deletes a purchase order in production. The policy's `delete` method checks `$user->can('orders.delete')`, but the controller calls `$this->authorize('destroy', $order)` — a typo. Laravel's policy has no `destroy` method, so the gate returns false… except the base policy's `before()` returns true for anyone with `is_staff`, and viewers are staff. The admin test passed because admins have every permission; the typo and the bypass were invisible.
+
+The suite had three gaps:
+
+- It tested only the allowed case.
+- It tested the policy method by name, not the ability the route actually used.
+- It never tested a role that should be denied.
+
+<Callout variant="insight" title="Denied paths are the contract">
+  An authorization test that only asserts success proves the application is permissive. The valuable assertions are the ones that fail when a check is removed, widened or wired to the wrong ability.
+</Callout>
+
+## The matrix
+
+A useful matrix has four dimensions:
+
+| Dimension | Values |
+| --- | --- |
+| Actor | owner, admin, member, viewer, outsider, platform support |
+| Resource | own, same tenant, other tenant, missing |
+| Action | view, create, update, delete, export, bulk |
+| Expected | 200/201, 403, 404 |
+
+Not every combination needs a test. Cover each *decision boundary*:
+
+- Each role that should be denied a high-risk action.
+- Each role that should be allowed.
+- Ownership within a tenant.
+- Same role in a different tenant.
+- Platform support with and without the capability.
+- Missing or soft-deleted resources.
+
+```php title="tests/Feature/Authorization/OrderAccessMatrixTest.php"
+<?php
+
+use App\Models\Organization;
+use App\Models\PurchaseOrder;
+use App\Models\User;
+
+dataset('order actors', [
+    'owner' => ['owner', 200],
+    'admin' => ['admin', 200],
+    'member' => ['member', 403],
+    'viewer' => ['viewer', 403],
+    'outsider' => [null, 403],
+]);
+
+it('enforces the update matrix for a draft order', function (?string $role, int $expected) {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+
+    if ($role !== null) {
+        assignRole($user, $organization, $role);
+    }
+
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+
+    $this->actingAs($user)
+        ->putJson("/organizations/{$organization->slug}/orders/{$order->id}", ['notes' => 'x'])
+        ->assertStatus($expected);
+})->with('order actors');
+```
+
+The dataset makes the matrix explicit and reviewable. Adding a role forces a decision about every row.
+
+<Callout variant="warning" title="Do not assert only `assertForbidden`">
+  A 404 is also a denial, and it is often the correct one for another tenant's resource. Assert the status the product intends, because mixing 403 and 404 leaks existence in aggregate.
+</Callout>
+
+## Policy unit tests
+
+Policy tests are fast and isolate the rule from routing:
+
+```php title="tests/Unit/Policies/PurchaseOrderPolicyTest.php"
+<?php
+
+use App\Models\Organization;
+use App\Models\PurchaseOrder;
+use App\Models\User;
+use App\Policies\PurchaseOrderPolicy;
+
+it('allows an owner to update a draft in their tenant', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'owner');
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+
+    expect((new PurchaseOrderPolicy(tenant($organization)))->update($user, $order))->toBeTrue();
+});
+
+it('denies a member from updating a draft', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'member');
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+
+    expect((new PurchaseOrderPolicy(tenant($organization)))->update($user, $order))->toBeFalse();
+});
+
+it('denies an update when the order is submitted', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'owner');
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'submitted']);
+
+    expect((new PurchaseOrderPolicy(tenant($organization)))->update($user, $order))->toBeFalse();
+});
+```
+
+Three rules to test at this level:
+
+- **Allowed case:** the intended actor succeeds.
+- **Denied actor:** a lower role fails.
+- **Denied state:** a status or ownership condition fails.
+
+The third is the one teams forget. A policy that returns true for an actor regardless of state is a policy that permits edits after submission.
+
+## Feature tests prove the wiring
+
+A unit test proves the rule. A feature test proves the route calls it:
+
+```php title="tests/Feature/Authorization/OrderRouteTest.php"
+<?php
+
+it('wires the update ability to the route', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'viewer');
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+
+    $this->actingAs($user)
+        ->putJson("/organizations/{$organization->slug}/orders/{$order->id}", ['notes' => 'x'])
+        ->assertForbidden();
+});
+
+it('does not accept a body-supplied organization id', function () {
+    $organization = Organization::factory()->create();
+    $other = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'admin');
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+
+    $this->actingAs($user)
+        ->putJson("/organizations/{$organization->slug}/orders/{$order->id}", [
+            'organization_id' => $other->id,
+            'notes' => 'x',
+        ])
+        ->assertOk();
+
+    expect($order->fresh()->organization_id)->toBe($organization->id);
+});
+```
+
+The second test is subtle and valuable: the client should not be able to move a resource between tenants by sending a different ID, even if the policy for the current route would allow the update.
+
+## The route inventory test
+
+Policies can be perfect and still unused. Add a test that enumerates routes and asserts each protected one has the expected middleware:
+
+```php title="tests/Feature/Authorization/RouteInventoryTest.php"
+<?php
+
+use Illuminate\Support\Facades\Route;
+
+it('protects every api route with authentication', function () {
+    $public = [
+        'api/v1/login',
+        'api/v1/register',
+        'api/v1/forgot-password',
+        'api/v1/reset-password',
+    ];
+
+    $unprotected = collect(Route::getRoutes())
+        ->filter(fn ($route) => str_starts_with($route->uri(), 'api/'))
+        ->reject(fn ($route) => in_array($route->uri(), $public, true))
+        ->reject(fn ($route) => in_array('auth:sanctum', $route->gatherMiddleware(), true))
+        ->map(fn ($route) => $route->uri())
+        ->values();
+
+    expect($unprotected)->toBeEmpty();
+});
+```
+
+This catches the new endpoint that forgot `auth`. A second inventory test can assert that model-bound write routes carry a `can:` middleware or are covered by an explicit allow-list of controller-level authorizations. Neither test proves correctness, but both catch omission.
+
+<Callout variant="danger" title="An unauthenticated route is an authorization bypass">
+  A policy never runs if the route has no actor. Inventory tests are cheap and catch the most common regression: a new controller route added outside the protected group.
+</Callout>
+
+## Bulk, export and indirect paths
+
+These paths deserve their own tests because they bypass the single-resource pattern:
+
+```php
+it('does not cancel orders from another tenant in a bulk request', function () {
+    $organization = Organization::factory()->create();
+    $other = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'admin');
+
+    $own = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+    $foreign = PurchaseOrder::factory()->for($other)->create(['status' => 'draft']);
+
+    $this->actingAs($user)
+        ->postJson('/api/v1/orders/bulk-cancel', ['ids' => [$own->id, $foreign->id]])
+        ->assertForbidden();
+
+    expect($own->fresh()->status)->toBe('draft')
+        ->and($foreign->fresh()->status)->toBe('draft');
+});
+
+it('does not let an expired download link outlive access', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'viewer');
+
+    $url = URL::temporarySignedRoute('orders.export', now()->addMinute(), ['organization' => $organization->id]);
+
+    revokeRoles($user, $organization);
+
+    $this->actingAs($user)->get($url)->assertForbidden();
+});
+```
+
+The bulk test asserts the fail-closed behaviour: neither order changes. The download test asserts that the signed URL is not a substitute for authorization. If the product intends signed URLs to be self-authorizing, that decision should be explicit, time-limited and documented.
+
+## Permissions change over time
+
+Access control is not static. Test revocation:
+
+```php
+it('denies immediately after a role is revoked', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'admin');
+
+    $this->actingAs($user)
+        ->getJson("/organizations/{$organization->slug}/orders")
+        ->assertOk();
+
+    revokeRoles($user, $organization);
+
+    $this->actingAs($user)
+        ->getJson("/organizations/{$organization->slug}/orders")
+        ->assertForbidden();
+});
+```
+
+If this fails, permissions are cached beyond the request or baked into a token claim that outlives the assignment. Both are real designs; both need invalidation.
+
+<Hint title="Test with a fresh request">
+  Permissions cached on the user model can persist across `actingAs` calls within one test. Use separate requests, or refresh the application state, to prove the decision is made per request.
+</Hint>
+
+## Keeping the matrix maintainable
+
+A matrix grows quickly. Three practices keep it useful:
+
+- **One dataset per decision, not per endpoint.** Share the actor definitions; vary the resource and expected status.
+- **Name the rows.** `'viewer cannot update a submitted order'` is a better failure message than `data set 14`.
+- **Test boundaries, not every combination.** Ownership, tenant, state and role are the axes that matter.
+
+| What to test | Why | Frequency |
+| --- | --- | --- |
+| Each role against each high-risk action | Prevents privilege creep | On role change |
+| Same role in a second tenant | Catches ambient context | Every protected model |
+| Policy unit rules | Fast feedback on logic | Every policy method |
+| Route inventory | Catches missing middleware | CI |
+| Bulk and export paths | Bypass single-resource patterns | Every bulk endpoint |
+| Revocation | Catches stale caches and claims | Every permission model |
+
+<FlowDiagram
+  title="The authorization test pyramid"
+  steps={[
+    { title: "Policy unit tests", detail: "Fast, isolate the rule and its state conditions." },
+    { title: "Feature matrix", detail: "Prove the route uses the policy and the tenant matches." },
+    { title: "Inventory", detail: "Prove no protected route skipped authentication." },
+    { title: "Bulk and export", detail: "Prove per-item and time-bound checks." },
+    { title: "Revocation", detail: "Prove changes take effect on the next request." },
+  ]}
+  caption="Each layer catches a different omission. The feature matrix is the one that proves wiring, not just intent."
+/>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Happy-path policy tests",
+      strengths: "Fast, easy to write",
+      costs: "Proves permissiveness, not denial",
+      useWhen: "Never as the only test",
+    },
+    {
+      approach: "Role-by-endpoint matrix",
+      strengths: "Catches privilege creep and wiring errors",
+      costs: "Maintenance as roles and routes grow",
+      useWhen: "Every high-risk action",
+    },
+    {
+      approach: "Route inventory test",
+      strengths: "Catches missing auth on new routes",
+      costs: "Cannot prove the policy is correct",
+      useWhen: "CI, with an explicit public allow-list",
+    },
+    {
+      approach: "Cross-tenant fixtures",
+      strengths: "Catches ambient-context bugs",
+      costs: "More setup per test",
+      useWhen: "Every multi-tenant model",
+    },
+    {
+      approach: "Revocation test",
+      strengths: "Catches stale caches and token claims",
+      costs: "Requires a realistic permission lookup",
+      useWhen: "Every capability model",
+    },
+  ]}
+  caption="Test rules, wiring, omission and time. A green suite that only asserts success is a false sense of security."
+/>
+
+## Common mistakes
+
+- **Only testing allowed actions.** Denials are the contract.
+- **Testing policy methods by name instead of route abilities.** A typo like `destroy` slips through.
+- **No cross-tenant fixture.** Ambient-context bugs pass.
+- **No route inventory.** A new unprotected endpoint appears.
+- **Ignoring bulk and export paths.** They bypass per-resource checks.
+- **Assuming a signed URL is authorization.** It is a capability with an expiry; check access too.
+- **Not testing revocation.** Stale caches keep old access alive.
+- **Asserting only 403.** The intended denial may be 404.
+- **Sharing datasets without names.** Failures are hard to diagnose.
+- **Treating coverage as proof.** A line can be covered without a denial assertion.
+
+## Summary
+
+Authorization tests should prove denial as strongly as success. Build a matrix of actors, resources, actions and expected outcomes; test policies directly for the rule, and feature-test the route to prove the wiring. Add a route inventory for omission, and dedicated tests for bulk, export and cross-tenant paths. Finally, test revocation, because access control is a function of time as well as identity.
+
+With Modules 07 and 08 complete, the identity and access layer of RetailOS is explicit: who is acting, in which context, with which capability, and how each decision is proven. The next module moves from access to the shape of the API itself.
+
+<KnowledgeCheck
+  question="A policy suite tests only that admins can perform each action. What does it fail to prove?"
+  options={[
+    "That the policy compiles.",
+    "That lower-privileged roles, other tenants and wrong states are denied.",
+    "That the database is reachable.",
+    "That authentication works.",
+  ]}
+  answer={1}
+  explanation="A permissive-only suite passes even if every role can do everything. Denials and tenant boundaries are the behaviors that catch real bugs."
+/>
+
+<KnowledgeCheck
+  question="Why test the route as well as the policy method?"
+  options={[
+    "Route tests are faster.",
+    "The route may call a different ability name or omit the authorization call entirely.",
+    "Policies cannot be unit tested.",
+    "Route tests replace tenant checks.",
+  ]}
+  answer={1}
+  explanation="A correct policy that is never invoked, or invoked with the wrong ability, protects nothing. Feature tests prove the wiring."
+/>
+
+<KnowledgeCheck
+  question="What does a route inventory test catch that a policy test cannot?"
+  options={[
+    "A wrong permission name inside a policy.",
+    "A new API route that was added without authentication middleware.",
+    "A slow query.",
+    "A missing CSRF token.",
+  ]}
+  answer={1}
+  explanation="Policy tests assume an actor exists. The inventory test checks that every protected route actually requires one, with an explicit allow-list for public routes."
+/>
+
+<KnowledgeCheck
+  question="A revocation test fails after a role is removed. What is a likely cause?"
+  options={[
+    "The database is down.",
+    "Permissions are cached beyond the request or embedded in a token claim without invalidation.",
+    "The policy has too many methods.",
+    "The route uses scoped bindings.",
+  ]}
+  answer={1}
+  explanation="If access survives the assignment removal, the effective permission set is stale. Fix the cache or re-issue the credential."
+/>
+
+## Challenge
+
+<Challenge
+  title="Build an access-control regression suite"
+  deliverables={[
+    "A named dataset of actors and expected outcomes.",
+    "Policy unit tests for allow, deny-role and deny-state.",
+    "Feature tests for every high-risk route, including cross-tenant fixtures.",
+    "A route inventory test with an explicit public allow-list.",
+    "Bulk, export and revocation tests.",
+  ]}
+>
+  Take a module with at least three protected resources and four roles. Build the matrix, run it against the current implementation, and record every unexpected result. Fix the real bugs, then add the suite to CI so the matrix is enforced on every pull request.
+</Challenge>
+
+<Exercise title="Name the rows" difficulty="warm-up">
+  Convert an unnamed dataset into named rows that describe the actor and the expected denial. Run the suite and identify which failure messages are now actionable.
+</Exercise>
+
+<Exercise title="Find the unprotected route" difficulty="applied">
+  Write a route inventory test that lists every API route without `auth:sanctum`, then classify each as intentionally public or a bug. Add the public ones to an allow-list and fix the rest.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Authorization tests must prove denial, not just success.",
+    "Use a matrix of actor, resource, action and expected outcome.",
+    "Unit-test the policy rule; feature-test the route wiring.",
+    "Test cross-tenant access with two organizations.",
+    "Inventory routes to catch missing authentication.",
+    "Bulk, export and download paths need dedicated tests.",
+    "Test revocation to catch stale caches and token claims.",
+    "Name dataset rows so failures are diagnosable.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Testing](https://laravel.com/docs/testing) — HTTP tests and assertions
+- Pest docs: [Datasets](https://pestphp.com/docs/datasets)
+- OWASP: [Authorization testing](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/05-Authorization_Testing/)
+- OWASP: [Access control](https://owasp.org/Top10/A01_2021-Broken_Access_Control/)
+- Article: "Testing authorization matrices" — search for role-based test design
+- Book: *Growing Object-Oriented Software, Guided by Tests* — acceptance tests at boundaries

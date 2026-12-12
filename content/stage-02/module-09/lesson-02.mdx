@@ -1,0 +1,456 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+If the URL is the address, the response is the contract. Clients parse it, type it, validate it and build screens on it. Every field you expose becomes something someone can depend on, and every field you expose accidentally becomes a leak.
+
+Laravel gives you two escape hatches from returning Eloquent models directly: API resources and resource collections. Used well, they are the single place where persistence becomes a public shape. Used badly, they become a thin wrapper that still leaks `internal_cost`, `deleted_at` and a password hash.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Shape responses with resources instead of serializing models.
+- Keep one canonical representation per resource.
+- Include relationships and counts without N+1 queries.
+- Use conditional attributes deliberately.
+- Handle pagination envelopes consistently.
+- Prevent accidental field exposure with tests.
+
+## The real-world problem: the model that shipped its columns
+
+RetailOS's first API returned Eloquent models directly:
+
+```php
+Route::get('/products/{product}', fn (Product $product) => $product);
+```
+
+It worked, and it exposed everything: `supplier_id`, `cost_price`, `internal_notes`, `deleted_at`, and — after a later migration added a column for a partner integration — `api_secret`. The JSON serializer did not care that the field was secret; it was a column, so it went out.
+
+Two more problems surfaced:
+
+- The mobile app depended on `cost_price` because it happened to be present. When finance asked to hide margins, removing the column broke the app.
+- Every relationship was either always loaded or lazily loaded per row, so the product list made 40 queries.
+
+The fix was a resource class with an explicit field list:
+
+```php title="app/Http/Resources/ProductResource.php"
+public function toArray(Request $request): array
+{
+    return [
+        'id' => $this->id,
+        'name' => $this->name,
+        'sku' => $this->sku,
+        'price' => $this->price->toArray(),
+        'stock' => $this->whenLoaded('stock', fn () => $this->stock->quantity),
+        'created_at' => $this->created_at->toIso8601String(),
+    ];
+}
+```
+
+The response shape stopped being a consequence of the schema. It became a decision.
+
+<Callout variant="insight" title="A resource is a contract, not a serializer">
+  Serializing a model couples the public shape to the database. A resource class inverts that: the database can change freely, and the contract changes only when you edit the class.
+</Callout>
+
+## Resources and collections
+
+```bash
+php artisan make:resource ProductResource
+php artisan make:resource ProductCollection
+```
+
+```php title="app/Http/Resources/ProductResource.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Resources;
+
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+final class ProductResource extends JsonResource
+{
+    public function toArray(Request $request): array
+    {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'sku' => $this->sku,
+            'price' => [
+                'amount' => $this->price->amount,
+                'currency' => $this->price->currency,
+            ],
+            'status' => $this->status,
+            'created_at' => $this->created_at->toIso8601String(),
+            'updated_at' => $this->updated_at->toIso8601String(),
+        ];
+    }
+}
+```
+
+Return it from a controller:
+
+```php
+public function show(Product $product): ProductResource
+{
+    return new ProductResource($product);
+}
+
+public function index(): AnonymousResourceCollection
+{
+    return ProductResource::collection(Product::query()->paginate());
+}
+```
+
+Two conventions worth pinning:
+
+- **Always use `toIso8601String()` or a Unix timestamp.** Letting a date serialize as `"2026-01-01T00:00:00.000000Z"` is fine; `"1 day ago"` is not a contract.
+- **Never use `$this->resource` to spread a model.** If you find yourself doing `array_merge($this->resource->toArray(), [...])`, you have re-exposed every column.
+
+<Callout variant="warning" title="One resource per representation">
+  If the list view and the detail view need different fields, create two resources — `ProductSummaryResource` and `ProductResource` — rather than branching on a request flag. A shape that changes based on a query parameter is two contracts pretending to be one.
+</Callout>
+
+## Relationships and counts
+
+Relationships are where resource classes earn their keep, because they make loading explicit:
+
+```php title="app/Http/Resources/OrderResource.php (excerpt)"
+public function toArray(Request $request): array
+{
+    return [
+        'id' => $this->id,
+        'number' => $this->number,
+        'status' => $this->status,
+        'total' => $this->total->toArray(),
+        'supplier' => new SupplierSummaryResource($this->whenLoaded('supplier')),
+        'lines' => OrderLineResource::collection($this->whenLoaded('lines')),
+        'line_count' => $this->whenCounted('lines'),
+        'created_at' => $this->created_at->toIso8601String(),
+    ];
+}
+```
+
+- `whenLoaded()` omits the key entirely if the relation was not eager loaded. That makes the cost visible: a client that asks for `?include=lines` pays for the query; one that does not, does not.
+- `whenCounted()` includes `line_count` only when the controller used `withCount('lines')`.
+- The controller is responsible for loading:
+
+```php
+public function index(Request $request): AnonymousResourceCollection
+{
+    $orders = Order::query()
+        ->with(['supplier:id,name'])
+        ->withCount('lines')
+        ->paginate();
+
+    return OrderResource::collection($orders);
+}
+```
+
+The resource must never call `$this->supplier` directly, because that triggers a lazy load per row and turns a list endpoint into an N+1 problem. If a relationship is required, eager load it; if it is optional, use `whenLoaded()`.
+
+## Conditional attributes
+
+Sometimes a field should appear only for some callers. Do it explicitly:
+
+```php
+public function toArray(Request $request): array
+{
+    return [
+        'id' => $this->id,
+        'name' => $this->name,
+        'cost_price' => $this->when(
+            $request->user()?->can('products.view-cost'),
+            fn () => $this->cost_price,
+        ),
+        'internal_notes' => $this->when(
+            $request->user()?->hasRole('owner'),
+            $this->internal_notes,
+        ),
+    ];
+}
+```
+
+This is a capability check, not a secrecy mechanism. A client that is allowed to see `cost_price` sees it; one that is not gets no key. Do not rely on the client to hide it — the absence of the key is the control.
+
+<Callout variant="danger" title="The absent key is a compatibility change">
+  A conditional field that appears and disappears is two behaviors. Document which fields are conditional and under what capability, and test both branches. A client that assumed the key always exists breaks on the branch it never exercised.
+</Callout>
+
+## Pagination envelope
+
+Pagination is part of the response contract, so decide the envelope once:
+
+```json
+{
+  "data": [
+    { "id": "p_0192...", "name": "Espresso Beans" }
+  ],
+  "meta": {
+    "current_page": 1,
+    "per_page": 25,
+    "total": 348,
+    "last_page": 14
+  },
+  "links": {
+    "first": "/api/v1/products?page=1",
+    "prev": null,
+    "next": "/api/v1/products?page=2",
+    "last": "/api/v1/products?page=14"
+  }
+}
+```
+
+Laravel's `AnonymousResourceCollection` produces this shape from `paginate()`. Keep it consistent across every list endpoint; a client should not need a per-endpoint pagination parser.
+
+For large or changing collections, prefer cursor pagination, which has a different envelope:
+
+```json
+{
+  "data": [ ... ],
+  "meta": { "next_cursor": "eyJpZCI6..." },
+  "links": { "next": "/api/v1/products?cursor=eyJpZCI6..." }
+}
+```
+
+The next lesson goes deeper on when cursor beats offset. For now, the point is that the envelope is a decision made in the resource layer, not a default that leaks from the ORM.
+
+## Sparse fieldsets and includes
+
+Two query parameters, if you support them, change the shape deliberately:
+
+- `?fields=id,name,price` — return only those fields.
+- `?include=supplier,lines` — eager load and include those relationships.
+
+Implement them with an allow-list, never by passing the parameter into `select()`:
+
+```php
+$allowed = ['id', 'name', 'sku', 'price', 'status'];
+$fields = array_intersect(
+    explode(',', (string) $request->query('fields', '')),
+    $allowed,
+);
+```
+
+For includes, map names to relationships:
+
+```php
+$map = [
+    'supplier' => 'supplier:id,name',
+    'lines' => 'lines',
+    'stock' => 'stock',
+];
+
+$include = collect(explode(',', (string) $request->query('include')))
+    ->filter(fn ($name) => isset($map[$name]))
+    ->map(fn ($name) => $map[$name])
+    ->all();
+
+$products = Product::query()->with($include)->paginate();
+```
+
+<Hint title="Prefer a fixed set of scopes over free-form includes">
+  Every include is a join the client can request. An allow-list keeps the query space bounded. If clients need many combinations, expose a few named "views" (`?view=summary`) rather than a combinatorial parameter.
+</Hint>
+
+## Avoiding accidental exposure
+
+Three protective habits:
+
+1. **Never return a model.** Always wrap it in a resource.
+2. **List fields explicitly.** No `$this->resource->toArray()`.
+3. **Test the negative.** Assert that `password`, `api_secret` and `internal_notes` are absent.
+
+```php title="tests/Feature/Api/ProductResourceTest.php"
+<?php
+
+it('does not expose internal fields', function () {
+    $product = Product::factory()->create([
+        'cost_price' => 1200,
+        'internal_notes' => 'supplier wants margin removed',
+    ]);
+
+    $response = $this->getJson("/api/v1/products/{$product->id}");
+
+    $response->assertOk()
+        ->assertJsonMissingPath('data.cost_price')
+        ->assertJsonMissingPath('data.internal_notes')
+        ->assertJsonMissingPath('data.api_secret');
+});
+```
+
+An "absent field" test is worth more than a coverage number, because it fails the moment someone adds a column and spreads the model.
+
+<FlowDiagram
+  title="From database to contract"
+  steps={[
+    { title: "Query", detail: "Controller eager loads what the resource may include." },
+    { title: "Resource", detail: "Explicit field list; no model spreading." },
+    { title: "Conditional", detail: "Capability checks gate sensitive fields." },
+    { title: "Envelope", detail: "Collection adds data, meta and links." },
+    { title: "Test", detail: "Assert present fields and absent secrets." },
+  ]}
+  caption="Each step narrows what leaves the boundary. The resource is the only place that decides the public shape."
+/>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Return models directly",
+      strengths: "Fastest to write",
+      costs: "Exposes every column; shape follows the schema",
+      useWhen: "Never for a public API",
+    },
+    {
+      approach: "One resource per model",
+      strengths: "Canonical shape; predictable",
+      costs: "List and detail may need different fields",
+      useWhen: "Default for stable resources",
+    },
+    {
+      approach: "Summary and detail resources",
+      strengths: "Right-sized payloads; explicit contracts",
+      costs: "More classes to maintain",
+      useWhen: "List views differ meaningfully from detail",
+    },
+    {
+      approach: "Conditional attributes",
+      strengths: "One resource for several callers",
+      costs: "Shape varies by capability; both branches need tests",
+      useWhen: "Sensitive fields for privileged callers",
+    },
+    {
+      approach: "Sparse fieldsets and includes",
+      strengths: "Flexible clients; fewer endpoints",
+      costs: "Bounded only by an allow-list; query complexity",
+      useWhen: "Mature public APIs with clear governance",
+    },
+  ]}
+  caption="Wrap every model in a resource, list fields explicitly, and add flexibility only behind allow-lists."
+/>
+
+## Common mistakes
+
+- **Returning Eloquent models.** Schema changes become contract changes.
+- **Spreading `$this->resource`.** Re-exposes every column.
+- **Lazy-loading inside a resource.** N+1 on every list.
+- **Different shapes for list and detail without naming them.** Clients guess.
+- **Dates as human strings.** Unparseable and unstable.
+- **Conditional fields documented only in code.** Clients break on the other branch.
+- **Free-form `include` without an allow-list.** Query explosion and data leakage.
+- **Inconsistent pagination envelopes.** Every client writes special cases.
+- **No absent-field tests.** Secrets ship silently.
+- **`select()` driven by a query parameter.** SQL injection or over-exposure.
+
+## Summary
+
+A resource class turns a model into a contract. List fields explicitly, eager load relationships in the controller, and let `whenLoaded()` and `whenCounted()` make optional data visible rather than accidental. Keep one canonical representation per resource, name summary and detail variants when they differ, and decide the pagination envelope once.
+
+Sparse fieldsets and includes add flexibility, but only behind allow-lists. Above all, test for absent secrets: the negative assertion is what keeps a future column from becoming a public field.
+
+<KnowledgeCheck
+  question="Why is returning an Eloquent model from a controller risky?"
+  options={[
+    "Eloquent models cannot be serialized to JSON.",
+    "Every column becomes part of the public response, including secrets and internal fields.",
+    "It is slower than using a resource.",
+    "It always triggers a database error.",
+  ]}
+  answer={1}
+  explanation="Serializing a model exposes its entire attribute set. A resource lists fields explicitly, so the schema can change without changing the contract."
+/>
+
+<KnowledgeCheck
+  question="What does `whenLoaded('lines')` do in a resource?"
+  options={[
+    "Lazy loads `lines` for each record.",
+    "Includes the relationship only if it was eager loaded, otherwise omits the key.",
+    "Throws an exception if `lines` is missing.",
+    "Always includes an empty array.",
+  ]}
+  answer={1}
+  explanation="`whenLoaded` keeps optional relationships out of the payload and makes the cost explicit: the client pays only when the controller eager loads."
+/>
+
+<KnowledgeCheck
+  question="Why prefer two resources over one resource with a request flag?"
+  options={[
+    "Two classes use less memory.",
+    "A shape that changes by flag is two contracts pretending to be one, which is harder to document and test.",
+    "Laravel forbids flags in resources.",
+    "Flags break pagination.",
+  ]}
+  answer={1}
+  explanation="Named resources make each contract explicit. A flag-driven shape hides the difference and complicates documentation and client typing."
+/>
+
+<KnowledgeCheck
+  question="Which test most reliably catches a newly added secret column?"
+  options={[
+    "A test that the response is 200.",
+    "An assertion that a known sensitive path is absent from the response.",
+    "A test that the resource class exists.",
+    "A snapshot of the database schema.",
+  ]}
+  answer={1}
+  explanation="An absent-field assertion fails the moment a model is spread or a new sensitive field is added, which a status-only test never notices."
+/>
+
+## Challenge
+
+<Challenge
+  title="Replace model serialization with resources"
+  deliverables={[
+    "One resource per public representation, with an explicit field list.",
+    "Controllers that eager load and use `whenLoaded`/`whenCounted`.",
+    "A consistent pagination envelope across list endpoints.",
+    "Absent-field tests for every sensitive column.",
+  ]}
+>
+  Find an endpoint that returns models directly. Rewrite it with resources, list the fields deliberately, and eager load the relationships the client needs. Add tests that assert the intended fields are present and the internal ones are absent. Then add a migration with a new secret column and confirm the test fails before the resource is updated.
+</Challenge>
+
+<Exercise title="Find the leak" difficulty="warm-up">
+  Call a model-returning endpoint and compare its keys with the table's columns. List every field a client should not see. Rewrite the response with a resource that excludes them.
+</Exercise>
+
+<Exercise title="Kill the N+1" difficulty="applied">
+  Add a relationship to a list resource using `whenLoaded`. Load the list without eager loading and count the queries; then eager load and count again. Explain the difference in terms of client-visible latency.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "A resource is a contract, not a serializer.",
+    "Never return Eloquent models from a public API.",
+    "List fields explicitly; do not spread the model.",
+    "Eager load in the controller and use `whenLoaded` in the resource.",
+    "Name summary and detail resources instead of branching on a flag.",
+    "Decide the pagination envelope once and reuse it.",
+    "Sparse fieldsets and includes need allow-lists.",
+    "Test for absent secrets, not just present fields.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Eloquent resources](https://laravel.com/docs/eloquent-resources)
+- Laravel docs: [Resource collections](https://laravel.com/docs/eloquent-resources#resource-collections)
+- Laravel docs: [Conditional relationships](https://laravel.com/docs/eloquent-resources#conditional-relationships)
+- JSON:API: [Specification](https://jsonapi.org/format/)
+- Microsoft: [API design — response shapes](https://learn.microsoft.com/en-us/azure/architecture/best-practices/api-design)
+- Book: *RESTful Web APIs* by Leonard Richardson and Mike Amundsen

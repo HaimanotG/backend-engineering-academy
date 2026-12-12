@@ -1,0 +1,274 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Slow query investigations fail in a predictable way: someone reads the SQL, has a theory, adds an index, and the query is still slow. The theory was reasonable; the bottleneck was somewhere else. `EXPLAIN ANALYZE` replaces the theory with evidence.
+
+This lesson is about reading that evidence. You will learn the node types that matter, how to distinguish a bad estimate from an expensive operation, why a nested loop can be excellent or catastrophic, and how to compare two plans before and after a change.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Read `EXPLAIN (ANALYZE, BUFFERS)` output from the inside out.
+- Identify the node that actually consumes the time.
+- Distinguish cardinality estimate errors from genuinely expensive work.
+- Recognize when a nested loop, hash join or merge join is appropriate.
+- Validate an index or query rewrite with a before/after comparison.
+- Avoid the common misreadings of plans.
+
+## The real-world problem: the index that made it slower
+
+RetailOS has a slow report:
+
+```sql
+SELECT p.name, SUM(l.quantity * l.unit_cost_minor) AS total
+FROM purchase_order_lines l
+JOIN products p ON p.id = l.product_id
+WHERE l.created_at >= now() - interval '7 days'
+GROUP BY p.name
+ORDER BY total DESC
+LIMIT 20;
+```
+
+A developer sees a sequential scan on `purchase_order_lines` and adds an index on `created_at`. The query gets slower. The new plan uses the index to fetch 180,000 rows, then does 180,000 random heap lookups, then sorts them. The sequential scan had been reading the table in physical order, which was cheaper for that fraction of the table.
+
+The real problem was the join and the aggregate, not the filter. A better plan used a hash join with a sequential scan and avoided the random I/O. The index was a plausible idea applied without reading the plan.
+
+<Callout variant="insight" title="The planner is usually right about cost">
+  When a query is slow, the first question is not "why did it choose a sequential scan?" It is "which node consumed the time, and what did the planner estimate?" Sequential scans are often the correct choice for a large fraction of a table.
+</Callout>
+
+## Reading a plan
+
+Start with the outermost node and read inward. Each line shows an operation, an estimated cost, an estimated row count and, with `ANALYZE`, actual time and rows.
+
+```text
+Limit  (cost=18234.10..18234.15 rows=20 width=48) (actual time=412.882..412.889 rows=20 loops=1)
+  ->  Sort  (cost=18234.10..18259.10 rows=10000 width=48) (actual time=412.879..412.884 rows=20 loops=1)
+        Sort Key: (sum((l.quantity * l.unit_cost_minor))) DESC
+        Sort Method: top-N heapsort  Memory: 27kB
+        ->  HashAggregate  (cost=17934.10..18034.10 rows=10000 width=48) (actual time=402.114..408.221 rows=12000 loops=1)
+              Group Key: p.name
+              ->  Hash Join  (cost=1200.00..16800.00 rows=180000 width=40) (actual time=12.004..340.221 rows=180000 loops=1)
+                    Hash Cond: (l.product_id = p.id)
+                    ->  Seq Scan on purchase_order_lines l  (cost=0.00..12000.00 rows=180000 width=24) (actual time=0.010..120.441 rows=180000 loops=1)
+                          Filter: (created_at >= (now() - '7 days'::interval))
+                          Rows Removed by Filter: 820000
+                    ->  Hash  (cost=800.00..800.00 rows=12000 width=32) (actual time=11.881..11.882 rows=12000 loops=1)
+                          Buckets: 16384  Batches: 1  Memory Usage: 1024kB
+                          ->  Seq Scan on products p  (cost=0.00..800.00 rows=12000 width=32) (actual time=0.008..6.221 rows=12000 loops=1)
+```
+
+How to read it:
+
+- **The top node's actual time is the total.** Child times are inclusive; do not add them.
+- **`rows` vs `actual rows`** reveals estimate error. A large gap points to stale statistics or a correlation the planner does not know.
+- **`loops`** multiplies actual time. A node with 0.01 ms and 10,000 loops costs 100 ms.
+- **`Rows Removed by Filter`** shows how much work the filter wasted. 820,000 removed for 180,000 returned means the predicate is not selective.
+- **`Buffers`** shows shared hits and reads. High `read` counts mean I/O; high `hit` counts mean cache pressure.
+
+<Callout variant="note" title="Actual time is per loop">
+  In `EXPLAIN ANALYZE`, `actual time` is milliseconds per execution of the node. Total time is `actual time × loops`. The top node's time already includes its children, so reading top-down is the safe default.
+</Callout>
+
+## Node types that matter
+
+| Node | What it does | When it is good | When it is a warning |
+| --- | --- | --- | --- |
+| `Seq Scan` | Reads the whole table | Large fraction of rows | Small fraction, or repeated in a loop |
+| `Index Scan` | Seeks the index, fetches heap | Selective predicate | Many rows causing random I/O |
+| `Index Only Scan` | Reads only the index | Covering index, fresh visibility map | High heap fetches |
+| `Bitmap Heap Scan` | Builds a bitmap, then fetches | Moderate selectivity, many rows | Large bitmap, lossy pages |
+| `Nested Loop` | For each outer row, scan inner | Small outer set, indexed inner | Large outer set, unindexed inner |
+| `Hash Join` | Builds a hash of one side | Large unsorted inputs | Hash spills to disk |
+| `Merge Join` | Merges sorted inputs | Both sides indexed/sorted | Extra sort steps |
+| `Sort` | Orders rows | Small input, top-N | `external merge Disk` on large input |
+| `HashAggregate` | Groups via hash | Many groups, fits memory | Spills to disk |
+| `GroupAggregate` | Groups via sorted input | Input already sorted | Requires a sort |
+
+The expensive node is usually one of: a nested loop with many loops, a sequential scan repeated inside a loop, a sort that spills to disk, or a hash aggregate that does not fit in memory.
+
+## Estimates versus reality
+
+The planner chooses a plan from estimated row counts. When estimates are wrong, the plan can be wrong.
+
+Common causes:
+
+- **Stale statistics.** Run `ANALYZE table_name` and recheck.
+- **Correlated columns.** `city` and `postal_code` are correlated, but the planner assumes independence. Extended statistics help: `CREATE STATISTICS ... (dependencies) ON city, postal_code FROM addresses;`
+- **Non-uniform data.** A column with one dominant value and a long tail fools a single histogram.
+- **Functions on columns.** `WHERE lower(email) = ...` cannot use statistics on `email`; use an expression index.
+- **Parameterized queries.** A generic plan can be wrong for a specific parameter. `EXPLAIN (ANALYZE)` with the real value shows the truth.
+
+```sql
+-- Compare estimated and actual rows at each node.
+EXPLAIN (ANALYZE, BUFFERS, VERBOSE)
+SELECT ...
+```
+
+A node estimating 1,000 rows and returning 1,000,000 is the signal. Fix statistics or the query shape; adding an index rarely fixes a bad estimate.
+
+<Callout variant="warning" title="A plan for one parameter is not a plan for all">
+  A query fast for a tenant with 10 rows and slow for a tenant with 10 million has a parameter-sensitive plan. Test with representative values, and consider `plan_cache_mode` or a query shape that handles both.
+</Callout>
+
+## Joins
+
+The planner chooses among nested loop, hash join and merge join based on size and indexes.
+
+**Nested loop** is excellent when the outer side is small and the inner side has an index:
+
+```text
+Nested Loop  (actual time=0.030..0.180 rows=12 loops=1)
+  ->  Index Scan using orders_pkey on orders  (actual rows=1)
+  ->  Index Scan using order_lines_order_id_idx on order_lines  (actual rows=12 loops=1)
+```
+
+It is catastrophic when the outer side is large and the inner side is unindexed: every outer row triggers a full scan.
+
+**Hash join** builds a hash of the smaller side and probes it with the larger. It is the workhorse for large, unsorted inputs. A warning sign is `Batches: 4` or `Disk Usage`, which means the hash did not fit in `work_mem`.
+
+**Merge join** requires sorted inputs. It is efficient when both sides are already indexed in the join order, and wasteful when it has to sort both first.
+
+## Aggregates and sorts
+
+`HashAggregate` is fast when the number of groups fits in memory. When it spills, you see `Disk Usage`. Options: increase `work_mem` for the session, reduce the group count, or pre-aggregate.
+
+`Sort` shows its method:
+
+- `quicksort` for small in-memory sorts.
+- `top-N heapsort` for `ORDER BY ... LIMIT`, which is usually fine.
+- `external merge Disk` when the sort spills. That is a signal to add an index that provides the order, or to reduce the input.
+
+<Hint title="Look for the widest gap">
+  The most expensive node is often not the one with the highest absolute time but the one whose actual rows far exceed its estimate, or whose loops multiply a small cost into a large one. Scan for both.
+</Hint>
+
+## A comparison workflow
+
+<Steps>
+  <Step title="Capture the query and parameters">
+    Use the real values. A plan for `product_id = 1` may differ from `product_id = 999999`.
+  </Step>
+  <Step title="Capture the baseline plan">
+    `EXPLAIN (ANALYZE, BUFFERS)` and save the output. Note total time, top node and row counts.
+  </Step>
+  <Step title="Find the dominant node">
+    Identify where actual time is spent and whether estimates match reality.
+  </Step>
+  <Step title="Change one thing">
+    An index, a statistics target, a query rewrite or a `work_mem` setting. One variable at a time.
+  </Step>
+  <Step title="Re-capture and compare">
+    Same data, same parameters. Confirm the node changed and the time improved.
+  </Step>
+  <Step title="Check the write cost">
+    An index that speeds this query may slow inserts. Measure the trade.
+  </Step>
+</Steps>
+
+```sql title="A query rewrite that avoids repeated work"
+-- Before: correlated subquery per row.
+SELECT p.id, p.name,
+       (SELECT SUM(quantity) FROM stock_movements m WHERE m.product_id = p.id) AS moved
+FROM products p;
+
+-- After: one aggregate joined once.
+SELECT p.id, p.name, COALESCE(m.moved, 0) AS moved
+FROM products p
+LEFT JOIN (
+    SELECT product_id, SUM(quantity) AS moved
+    FROM stock_movements
+    GROUP BY product_id
+) m ON m.product_id = p.id;
+```
+
+The second version lets the planner hash-aggregate once instead of running a subplan per product.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Sequential scan",
+      strengths: "Reads pages in order; no random I/O",
+      costs: "Scans the whole table",
+      useWhen: "Large fraction of rows or small tables",
+    },
+    {
+      approach: "Index scan",
+      strengths: "Seeks directly to matching rows",
+      costs: "Random heap I/O for many rows",
+      useWhen: "Selective predicates",
+    },
+    {
+      approach: "Bitmap scan",
+      strengths: "Batches heap access; good for moderate selectivity",
+      costs: "Bitmap memory; lossy pages at scale",
+      useWhen: "Many rows from a few pages",
+    },
+    {
+      approach: "Nested loop",
+      strengths: "Cheap for small outer sets with indexed inner",
+      costs: "Quadratic when the inner side is unindexed",
+      useWhen: "OLTP lookups by key",
+    },
+    {
+      approach: "Hash join",
+      strengths: "Linear for large unsorted inputs",
+      costs: "Memory; spills to disk when large",
+      useWhen: "Analytical joins over many rows",
+    },
+  ]}
+  caption="The best plan depends on data size and distribution. Read the plan for the query you actually run."
+/>
+
+## Common mistakes
+
+- **Adding an index because a node says `Seq Scan`.** A sequential scan is often correct.
+- **Reading only the top line.** The cost is inside the tree; the top line aggregates it.
+- **Ignoring `loops`.** A cheap node repeated thousands of times dominates.
+- **Ignoring estimated versus actual rows.** Bad estimates produce bad plans.
+- **Testing with one parameter value.** Plans are parameter-sensitive.
+- **Forgetting `BUFFERS`.** I/O is often the real cost.
+- **Comparing plans on different data sizes.** The comparison is meaningless.
+- **Assuming `work_mem` is unlimited.** Sorts and hashes spill to disk.
+- **Optimizing a query that runs once a day.** Spend effort on the hot path.
+
+## Summary
+
+`EXPLAIN (ANALYZE, BUFFERS)` turns a slow query into a set of facts: which node ran, how many rows it expected, how many it got, how many loops it ran and how much I/O it touched. Read from the top, find the dominant node, and compare estimates to reality.
+
+Most slow queries are caused by a bad estimate, an unindexed nested loop, a disk-spilling sort or an aggregate that does not fit in memory. Fix the cause the plan shows, change one variable at a time, and measure again on realistic data. The final lesson in this module moves from single queries to the transactions that group them.
+
+<KeyTakeaways
+  items={[
+    "Read plans top-down; child times are included in the parent.",
+    "`actual time` is per loop; total is time × loops.",
+    "Compare estimated and actual rows to find the real problem.",
+    "A sequential scan is correct for a large fraction of a table.",
+    "Nested loops are cheap for small outer sets and catastrophic for large unindexed ones.",
+    "Sorts and hash aggregates spill to disk when they exceed `work_mem`.",
+    "Change one variable at a time and compare plans on the same data.",
+  ]}
+/>
+
+## Further reading
+
+- PostgreSQL docs: [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html)
+- PostgreSQL docs: [Planner statistics](https://www.postgresql.org/docs/current/planner-statistics.html) and [extended statistics](https://www.postgresql.org/docs/current/sql-createstatistics.html)
+- PostgreSQL wiki: [Explain analyze](https://wiki.postgresql.org/wiki/Using_EXPLAIN)
+- explain.dalibo.com and explain.depesz.com — plan visualisers
+- Book: *SQL Performance Explained* by Markus Winand
+- Article: "Why is my query slow?" — search for PostgreSQL plan-reading guides

@@ -1,0 +1,580 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+A dependency declaration is a promise about the future. When you write `^12.0`, you are telling Composer: "any 12.x release is acceptable, and I believe this library follows semantic versioning." When you commit `composer.lock`, you are telling your team and your deploy pipeline: "this exact graph is the one we tested." The two statements are different, and confusing them is how a Tuesday afternoon deploy becomes a rollback.
+
+This lesson is about the machinery between those statements: how Composer resolves constraints, what the lockfile actually records, how semver behaves in the real world, and how to upgrade a production application without turning every dependency bump into an incident.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Read and write Composer constraints precisely, including the 0.x and pre-release cases.
+- Explain the difference between `composer install` and `composer update`, and when each is correct.
+- Diagnose why the solver refuses a version using `why`, `why-not`, `depends` and `show --tree`.
+- Design an upgrade policy that is reproducible, auditable and still receives security fixes.
+- Recognise supply-chain and platform risks that a lockfile does not remove.
+- Run scoped dependency updates and prove them with tests before they reach production.
+
+## The real-world problem: two servers, two versions
+
+RetailOS generates purchase-order PDFs in a queued job. On Monday, a developer runs `composer update` locally to pick up a bug fix and commits the changed `composer.lock`. The staging deploy runs `composer install`, so it gets the new graph. Production, however, is built by a legacy pipeline that runs `composer update` on every deploy because "that keeps us current."
+
+On Tuesday, the PDF job starts failing on one production node but not the other. The cause is a transitive dependency: a PDF rendering library pulled in a new minor version that changed how it handles a missing font. One node updated before the release, the other did not. The application code is identical. The dependency graph is not.
+
+The failure is not really about the PDF library. It is about three missing controls:
+
+1. The production build did not install from the lockfile.
+2. The lockfile change was not reviewed as a code change with its own test run.
+3. There was no way to answer "which versions are running on this node?" quickly.
+
+A lockfile is not paperwork. It is the only reliable description of what you shipped.
+
+<Callout variant="insight" title="Two questions, two files">
+  `composer.json` answers "what am I willing to run?" `composer.lock` answers "what am I actually running?" Review both, deploy the lock, and make the lock visible in incident response.
+</Callout>
+
+## The dependency graph
+
+Composer resolves a graph, not a list. Your root package declares direct dependencies; each dependency declares its own requirements; platform packages (`php`, `ext-*`, `lib-*`) participate as constraints too.
+
+<LayerDiagram
+  title="A small slice of the RetailOS graph"
+  layers={[
+    {
+      title: "Root package: retailos/app",
+      detail: "application constraints",
+      items: ["laravel/framework:^12.0", "retailos/money:^1.2", "php:^8.4"],
+    },
+    {
+      title: "Direct libraries",
+      detail: "declared by the application",
+      items: ["laravel/framework", "retailos/money", "predis/predis"],
+    },
+    {
+      title: "Transitive libraries",
+      detail: "declared by other libraries",
+      items: ["symfony/http-foundation", "psr/log", "guzzlehttp/psr7"],
+    },
+    {
+      title: "Platform packages",
+      detail: "provided by the runtime",
+      items: ["php", "ext-pdo", "ext-redis", "lib-icu"],
+    },
+  ]}
+  caption="A direct constraint can be satisfied only if every transitive constraint agrees. Most solver conflicts are disagreements several layers down."
+/>
+
+Direct dependencies are the ones you name. Transitive dependencies are the ones you inherit. Both end up in the lockfile, and both can break production. A useful mental model is that you are not just choosing libraries; you are choosing a compatible set of libraries plus a runtime.
+
+## Semantic versioning, without the fairy tale
+
+Semantic versioning assigns meaning to three numbers:
+
+```text
+MAJOR.MINOR.PATCH
+  ^     ^     ^
+  |     |     +-- backwards-compatible bug fixes
+  |     +-------- backwards-compatible new features
+  +-------------- incompatible API changes
+```
+
+That is the contract. In practice, libraries make mistakes, and "backwards-compatible" is a judgement about source compatibility, not behaviour. A minor release can change an error message, a default, a serialization format or a performance characteristic without breaking a type signature. Semver protects you from most breakage; it does not make upgrades risk-free.
+
+Three cases deserve special attention:
+
+### Versions below 1.0
+
+Composer treats `0.x` as unstable by convention. The caret operator narrows accordingly:
+
+```text
+^0.3.1  means >=0.3.1 <0.4.0
+^0.0.3  means >=0.0.3 <0.0.4
+```
+
+A `0.x` library has no stable public API promise. Treat upgrades as potentially breaking and read the changelog. If a `0.x` dependency is central to RetailOS, consider pinning it more tightly or wrapping it behind your own interface.
+
+### Pre-releases
+
+A version like `2.0.0-beta.1` is lower than `2.0.0` and higher than `1.9.x`. Composer excludes pre-releases by default unless the constraint asks for them:
+
+```json
+{
+  "require": {
+    "vendor/package": "^2.0@beta"
+  }
+}
+```
+
+The `@beta` flag applies to that package. `minimum-stability` applies to the whole project and is a blunt instrument. Prefer per-package stability flags.
+
+### Build metadata
+
+`1.2.3+build.5` is a valid semver version. Composer ignores build metadata for precedence, so two builds with different metadata compare equal. Do not encode deployment information in a Composer version; use tags and image digests.
+
+## The constraint grammar
+
+Composer's constraint syntax is compact and worth learning properly. The table below uses the same library version `1.2.3` as the reference point.
+
+| Constraint | Allows | Typical intent |
+| --- | --- | --- |
+| `1.2.3` | Exactly `1.2.3` | Pin a known-good version |
+| `^1.2.3` | `>=1.2.3 <2.0.0` | Accept compatible features and fixes |
+| `~1.2.3` | `>=1.2.3 <1.3.0` | Accept patch releases only |
+| `~1.2` | `>=1.2.0 <2.0.0` | Accept minor releases in 1.x |
+| `1.2.*` | `>=1.2.0 <1.3.0` | Wildcard patch range |
+| `>=1.2 <2.0` | A range | Explicit bounds |
+| `^1.2 \|\| ^2.0` | Either major line | Support two majors during migration |
+| `1.0 - 2.0` | `>=1.0.0 <2.1.0` | Inclusive lower, exclusive upper |
+| `dev-main` | A branch tip | Local development only |
+| `1.x-dev` | A branch alias | Development of a major line |
+
+The caret is the default choice for libraries that follow semver. The tilde is useful when you want bug fixes but not new features. Exact pins are appropriate for tools where even a patch can change output, or as a temporary incident response. They are not a substitute for a lockfile, because they still allow transitive updates.
+
+`composer.json` stores constraints as strings. Some characters need escaping in JSON, but the constraint syntax itself is simple:
+
+```json title="composer.json (excerpt)"
+{
+  "require": {
+    "php": "^8.4",
+    "ext-pdo": "*",
+    "laravel/framework": "^12.0",
+    "retailos/money": "^1.2",
+    "predis/predis": "^3.0"
+  },
+  "require-dev": {
+    "phpstan/phpstan": "^2.1",
+    "pestphp/pest": "^4.0",
+    "laravel/pint": "^1.18"
+  }
+}
+```
+
+<Callout variant="warning" title="An exact pin is not reproducibility">
+  Pinning `vendor/package` to `1.2.3` does not pin its dependencies. Only the lockfile records the full graph. Use exact versions to control a specific library, not to make a build reproducible.
+</Callout>
+
+## Stability flags and minimum-stability
+
+Composer ranks versions by stability:
+
+```text
+dev < alpha < beta < RC < stable
+```
+
+By default, a project accepts stable versions only. `minimum-stability` changes the global floor:
+
+```json title="composer.json (not recommended for applications)"
+{
+  "minimum-stability": "beta",
+  "prefer-stable": true
+}
+```
+
+`prefer-stable: true` tells the solver to choose a stable version when one satisfies the constraints, even if a beta is newer. This is a reasonable combination when you must allow a beta package but do not want the whole graph to drift to pre-releases.
+
+For applications, keep `minimum-stability` at `stable` and use per-package flags such as `^2.0@beta` or `dev-main#commit` only where necessary. The narrower the exception, the easier it is to remove.
+
+## What the lockfile records
+
+`composer.lock` is a JSON document with two package lists and metadata:
+
+- `packages`: production dependencies, with exact versions, source references, distribution URLs and requirements.
+- `packages-dev`: dev dependencies.
+- `platform`: the platform packages the resolution was made against.
+- `platform-dev`: dev platform requirements.
+- `aliases`: branch aliases.
+- `minimum-stability` and `prefer-stable`: the settings in effect.
+- `content-hash`: a hash of the relevant parts of `composer.json`.
+
+The `content-hash` is the link between the two files. If you change a requirement in `composer.json`, the hash no longer matches, and Composer warns that the lockfile is out of date. This is a feature: it prevents a silent mismatch between intent and record.
+
+```bash title="Updating the hash without changing packages"
+composer update --lock
+```
+
+`--lock` refreshes the lockfile metadata for the current `composer.json` without upgrading packages. It is useful after adding a `require-dev` entry that does not affect the installed graph, or after editing scripts and metadata.
+
+<Callout variant="danger" title="Never run `composer update` in a production build">
+  A deploy must be a replay, not a resolution. Run `composer install` from a reviewed lockfile. If the lockfile is missing or stale, fail the build and fix it in a pull request. "It worked on the build server" is not a deployment strategy.
+</Callout>
+
+## Install versus update
+
+The two commands have different jobs:
+
+<FlowDiagram
+  title="Install and update are different operations"
+  steps={[
+    { title: "composer install", detail: "Reads composer.lock and installs exactly those versions." },
+    { title: "Lock missing?", detail: "Composer resolves the graph from composer.json and writes a new lockfile." },
+    { title: "Lock stale?", detail: "Composer warns that composer.json changed; the lock is not silently upgraded." },
+    { title: "composer update", detail: "Re-resolves the graph from constraints and rewrites the lockfile." },
+    { title: "Scoped update", detail: "`composer update vendor/package --with-all-dependencies` limits the blast radius." },
+    { title: "Commit both", detail: "The updated lockfile is reviewed and deployed like code." },
+  ]}
+  caption="Install is for deployment and reproducibility. Update is a deliberate maintenance action performed in a branch."
+/>
+
+A typical production install:
+
+```bash
+composer install \
+  --no-dev \
+  --prefer-dist \
+  --no-progress \
+  --no-interaction \
+  --classmap-authoritative
+```
+
+A typical maintenance update:
+
+```bash
+composer update vendor/package --with-all-dependencies
+composer validate --strict
+composer audit
+php artisan test
+```
+
+`--with-dependencies` updates the named package's dependencies but not root requirements. `--with-all-dependencies` (short `-W`) also updates packages that are direct requirements when needed to satisfy the update. `-W` is usually what you want for a targeted upgrade, because a transitive constraint may force a direct package to move.
+
+`--minimal-changes` (short `-m`) is useful in Composer 2.2+: it asks the solver to change as little as possible, which makes review easier.
+
+## Platform requirements
+
+Composer resolves against a platform: the PHP version, installed extensions and system libraries. The `config.platform` setting lets you resolve for a different platform than the machine running Composer:
+
+```json title="composer.json (excerpt)"
+{
+  "config": {
+    "platform": {
+      "php": "8.4.12"
+    },
+    "platform-check": true
+  }
+}
+```
+
+This is valuable when developers run PHP 8.5 locally but production runs 8.4. Without it, the solver may choose a package version that requires 8.5 and then fail at deploy time.
+
+`platform-check` makes the installed autoloader verify the runtime against the lockfile's platform requirements. It catches the mismatch early, at boot, with a clear error. In an image-based deploy, the platform is part of the image, so the check is cheap insurance.
+
+Platform constraints can be overridden:
+
+```bash
+composer install --ignore-platform-req=ext-redis
+```
+
+That is occasionally necessary for a build stage that installs dependencies before extensions are available. It is not safe for a runtime image: the application will fail when it actually uses the extension. If you ignore a platform requirement, add a separate smoke test that proves the extension is present.
+
+## Auditing and upgrading
+
+Composer has a small set of commands that answer most maintenance questions. Learn them instead of guessing from `composer.json`.
+
+| Command | Question it answers |
+| --- | --- |
+| `composer validate --strict` | Is the manifest valid and is the lockfile current? |
+| `composer audit` | Are there known security advisories in the installed graph? |
+| `composer outdated --direct` | Which direct dependencies have newer versions? |
+| `composer outdated --minor-only` | Which updates stay within the current major? |
+| `composer why vendor/package` | Who requires this package? |
+| `composer why-not vendor/package 2.0` | What blocks this upgrade? |
+| `composer depends vendor/package` | Which installed packages depend on it? |
+| `composer show --tree` | What does the dependency tree look like? |
+| `composer prohibits vendor/package 2.0` | Which constraints prohibit the target version? |
+| `composer fund` | Which dependencies need financial support? |
+
+A diagnostic sequence for a blocked upgrade looks like this:
+
+```bash
+composer why-not symfony/console 7.4.0
+composer prohibits symfony/console 7.4.0
+composer show --tree | grep -A3 -B3 'symfony/console'
+```
+
+The answer is usually a transitive package pinning an older major, or the application itself requiring a narrower range. The fix is to update the blocking package first, then retry the target. Do not widen constraints blindly; find the actual disagreement.
+
+<Callout variant="note" title="Abandoned is a risk signal, not a blocker">
+  `composer outdated` marks abandoned packages. An abandoned package can still be safe, but it will not receive fixes. Record the decision in an ADR, set a replacement date, and avoid adding new dependencies on abandoned code.
+</Callout>
+
+## An upgrade policy for RetailOS
+
+A policy is not bureaucracy; it is a way to make the safe path the easy path.
+
+<Steps>
+  <Step title="Commit the lockfile">
+    Applications commit `composer.lock`. Libraries may omit it, but a library's CI must still test both lowest and highest supported dependency versions.
+  </Step>
+  <Step title="Use caret constraints for trusted libraries">
+    `^12.0` for Laravel, `^8.4` for PHP, `^2.1` for PHPStan. Pin only when a library has demonstrated that patch releases break you, and leave a comment in the PR explaining why.
+  </Step>
+  <Step title="Automate discovery, not merging">
+    Let Renovate or Dependabot open pull requests. Require the full test suite, static analysis and a lockfile diff review before merge. Never auto-merge a major update.
+  </Step>
+  <Step title="Update in small batches">
+    One ecosystem at a time. Framework minor, then dev tooling, then a transitive security patch. Large combined updates make bisecting failures impossible.
+  </Step>
+  <Step title="Run the production install shape in CI">
+    Install with `--no-dev --classmap-authoritative`, run `check-platform-reqs`, and execute a smoke test that boots the application. This catches platform and autoload differences.
+  </Step>
+  <Step title="Canary and observe">
+    Deploy to one node or a small traffic slice. Watch error rate, latency and queue failures. Rollback is a deploy, not a `composer update` in reverse.
+  </Step>
+</Steps>
+
+A useful CI job for an application:
+
+```yaml title=".github/workflows/dependencies.yml (excerpt)"
+name: Dependencies
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  pull_request:
+    paths:
+      - composer.json
+      - composer.lock
+      - .github/workflows/dependencies.yml
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: pdo, pdo_pgsql, redis, intl
+          coverage: none
+      - run: composer validate --strict
+      - run: composer install --no-interaction --prefer-dist
+      - run: composer audit
+      - run: composer check-platform-reqs
+      - run: vendor/bin/phpstan analyse
+      - run: vendor/bin/pest
+```
+
+The scheduled run keeps the audit visible even when nobody is changing dependencies. The pull-request run proves the lockfile is installable and the graph still passes the suite.
+
+## Scoped updates in practice
+
+Suppose `composer audit` reports a vulnerability in `guzzlehttp/psr7` but the application requires an older `guzzlehttp/guzzle`. Do not run a full `composer update` and hope. Work the graph:
+
+```bash
+composer why guzzlehttp/psr7
+composer why-not guzzlehttp/psr7 2.8.0
+composer update guzzlehttp/guzzle guzzlehttp/psr7 --with-all-dependencies
+```
+
+Review the diff in `composer.lock` with the same attention as application code. The lockfile diff shows every version that moved, including transitive packages you did not name. If a large part of the graph moved for a one-line security fix, stop and ask why.
+
+```bash title="Read the lockfile diff like a reviewer"
+git diff -- composer.lock | grep -E '^\+.*"version"|^-.*"version"'
+```
+
+Then run the tests that exercise the affected area. A generic unit suite may not touch PDF rendering, Redis serialization or HTTP retries. Add a focused test if the dependency is load-bearing.
+
+<Hint title="When the solver seems irrational">
+  Run `composer update --dry-run -vvv` and read the solver's decisions. It reports which constraints it tried and why they failed. The verbose output is long but usually names the exact package that blocked the version you wanted.
+</Hint>
+
+## Supply chain and private repositories
+
+A lockfile protects you from unexpected resolution, not from a compromised package. The remaining risks are real:
+
+- **Typosquatting and dependency confusion.** A private package name can be claimed on Packagist if it is not reserved. Use a vendor prefix you control, and configure private repositories explicitly.
+- **Install scripts and plugins.** Composer plugins execute code during install. Composer 2.2+ requires `config.allow-plugins` decisions. Allow only the plugins you have reviewed, and prefer `--no-plugins` in untrusted build environments.
+- **Credential leakage.** `auth.json` contains tokens for private repositories. Never commit it. Inject `COMPOSER_AUTH` or mount credentials at build time.
+- **Abandoned packages.** An unmaintained package is a future vulnerability. Track it and plan replacement.
+- **Untrusted mirrors.** Use HTTPS and the official Packagist endpoint. If you run Satis or Private Packagist, sign and verify distribution artifacts where possible.
+
+```json title="composer.json (excerpt)"
+{
+  "config": {
+    "allow-plugins": {
+      "php-http/discovery": true,
+      "dealerdirect/phpcodesniffer-composer-installer": true
+    },
+    "sort-packages": true
+  }
+}
+```
+
+`allow-plugins` is a deny-by-default list in Composer 2.2+. If a new plugin is added and not allowed, install fails with a clear message. That is the correct failure mode.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Caret ranges plus committed lock",
+      strengths: "Security fixes flow in; every deploy is reproducible; reviewable diffs",
+      costs: "Requires a deliberate update cadence and test coverage",
+      useWhen: "Almost every application",
+    },
+    {
+      approach: "Exact pins everywhere",
+      strengths: "Very little surprise from the named packages",
+      costs: "False sense of safety; transitive graph still moves; upgrade debt accumulates",
+      useWhen: "Incident response or a tool with unstable patch releases",
+    },
+    {
+      approach: "No lockfile, install from constraints",
+      strengths: "Always gets the newest compatible versions",
+      costs: "Non-reproducible builds; impossible incident forensics; surprise breakage",
+      useWhen: "Never for an application",
+    },
+    {
+      approach: "Full update on every deploy",
+      strengths: "Dependencies stay current without a maintenance process",
+      costs: "Deploy becomes an uncontrolled experiment; rollback loses the previous graph",
+      useWhen: "Nowhere that serves users",
+    },
+    {
+      approach: "Scheduled scoped updates",
+      strengths: "Small diffs, predictable review, easy bisect",
+      costs: "Needs automation and a green suite to be safe",
+      useWhen: "Mature teams with CI",
+    },
+  ]}
+  caption="The goal is not zero change. It is change you can see, review, test and reverse."
+/>
+
+## Common mistakes
+
+- **Committing `composer.json` without `composer.lock`.** The app will resolve differently on every machine.
+- **Running `composer update` in CI or a Dockerfile.** The build stops being a replay of a tested graph.
+- **Widening a constraint to silence a solver conflict.** You have moved the problem to runtime and made it harder to find.
+- **Ignoring `composer audit` because "the vulnerability is not reachable".** Record the reasoning and the reachability analysis. It may be true, but it is a decision, not a default.
+- **Using `minimum-stability: dev` to make one package install.** It affects the entire graph. Use a per-package flag.
+- **Forgetting `require-dev` changes also affect the lock hash.** Run `composer update --lock` and commit it.
+- **Assuming a lockfile pins extensions.** It records platform requirements, not the installed extensions. `check-platform-reqs` verifies the runtime.
+- **Letting Renovate combine a framework major with ten unrelated minors.** Review cost goes up and failure attribution goes down.
+
+## Testing dependency changes
+
+A dependency upgrade is a code change with a wider blast radius. Test it in layers:
+
+1. **Manifest and lock integrity.** `composer validate --strict`; `composer install --no-interaction`.
+2. **Platform compatibility.** `composer check-platform-reqs` in the runtime image.
+3. **Static analysis.** PHPStan catches signature changes that tests may not exercise.
+4. **Unit and feature tests.** Run the full suite, not only the package's tests.
+5. **Contract tests.** For HTTP clients and serializers, assert the wire format, not just the method call.
+6. **Smoke tests.** Boot the app, hit a health endpoint, process one queue job.
+7. **Canary.** Deploy to a small slice and compare error rate and latency.
+
+For a library, test the extremes:
+
+```bash
+composer update --prefer-lowest --prefer-stable
+vendor/bin/pest
+
+composer update
+vendor/bin/pest
+```
+
+The lowest run proves your declared minimum is real. The highest run proves you are compatible with current releases. Both belong in CI for packages that other teams consume.
+
+<Exercise title="Read a lock diff" difficulty="warm-up">
+  Take a recent `composer.lock` change in a project you know. List every package whose version moved, identify which were direct requirements, and mark the one most likely to change runtime behaviour. Explain how you would test it.
+</Exercise>
+
+<Exercise title="Resolve a conflict without widening" difficulty="applied">
+  Find or construct a project where two packages disagree about a transitive dependency. Use `composer why-not` and `composer prohibits` to identify the blocker, then update the blocker rather than loosening the target constraint. Record the commands and the resulting lock diff.
+</Exercise>
+
+<Challenge
+  title="Write the RetailOS dependency policy"
+  deliverables={[
+    "A one-page policy covering constraints, lockfile ownership, update cadence and approval",
+    "A CI workflow that validates the manifest, installs the production graph, audits it and checks platform requirements",
+    "An ADR for one deliberately pinned dependency, including the exit condition",
+  ]}
+>
+  Include the human process, not just commands. Who reviews a lockfile diff? What is the SLA for a critical advisory? When is a major update allowed to merge? A policy that cannot be followed during an incident is not a policy.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="What does `composer install` do when `composer.lock` is missing?"
+  options={[
+    "It fails immediately.",
+    "It resolves the graph from composer.json, installs it and writes a new lockfile.",
+    "It installs the latest versions without writing a lockfile.",
+    "It downloads only direct dependencies.",
+  ]}
+  answer={1}
+  explanation="`install` needs a lockfile. If none exists, Composer resolves from composer.json, installs the result and writes the lockfile. That is convenient locally but dangerous in a deploy, because the graph was never reviewed."
+/>
+
+<KnowledgeCheck
+  question="Which constraint accepts 1.4.2 but rejects 2.0.0?"
+  options={["~1.2.3", "^1.2.3", "1.2.*", ">=1.2 <1.4"]}
+  answer={1}
+  explanation="`^1.2.3` allows any version at or above 1.2.3 below 2.0.0, so 1.4.2 is allowed and 2.0.0 is not. `~1.2.3` stops before 1.3.0, `1.2.*` stops before 1.3.0, and the explicit range stops before 1.4.0."
+/>
+
+<KnowledgeCheck
+  question="A security advisory affects a transitive package. What is the safest first step?"
+  options={[
+    "Run a full `composer update` and deploy immediately.",
+    "Edit composer.lock by hand to the fixed version.",
+    "Identify who requires the package and perform a scoped update with dependencies, then test and review the lock diff.",
+    "Add the package to `replace` so Composer ignores it.",
+  ]}
+  answer={2}
+  explanation="A scoped update keeps the change reviewable and lets you see every version that moved. A full update changes unrelated parts of the graph; hand-editing the lock breaks its integrity; `replace` removes the package and is almost never the right fix."
+/>
+
+<KnowledgeCheck
+  question="Why is `minimum-stability: dev` a poor way to install one development dependency?"
+  options={[
+    "It only affects require-dev.",
+    "It lowers the stability floor for the entire graph, so unrelated packages may resolve to pre-releases.",
+    "Composer ignores it in CI.",
+    "It disables the lockfile.",
+  ]}
+  answer={1}
+  explanation="`minimum-stability` is global. Use a per-package stability flag such as `dev-main` or `^2.0@beta` on the one dependency that needs it. Keep the project floor at stable and prefer stable versions."
+/>
+
+## Summary
+
+Composer is a solver plus a record. The solver reads constraints and platform requirements to choose a graph; the lockfile records the chosen graph so every deploy can replay it. Semantic versioning makes the constraints meaningful, but it is a social contract, not a proof. Your job is to keep the contract honest: review lock diffs, test upgrades, audit the graph and keep the production install deterministic.
+
+The operational rule is short. Install from the lock in production, update in a branch with a scoped command, and treat the lockfile as part of the application. Everything else is tooling around that discipline.
+
+<KeyTakeaways
+  items={[
+    "composer.json declares intent; composer.lock records the exact graph you tested.",
+    "Caret ranges accept compatible minors and patches; tildes narrow to patches; exact pins do not pin transitive dependencies.",
+    "0.x versions have no stable API promise, and pre-releases are excluded unless explicitly allowed.",
+    "Deploy with `composer install`; update deliberately with a scoped `composer update` in a branch.",
+    "`why-not` and `prohibits` identify the package that blocks an upgrade; fix the blocker instead of widening the target.",
+    "Platform configuration and `check-platform-reqs` prevent a version from resolving on the wrong runtime.",
+    "Audit, scoped updates, lockfile review and a canary turn dependency maintenance into a controlled process.",
+  ]}
+/>
+
+## Further reading
+
+- Composer docs: [Versions and constraints](https://getcomposer.org/doc/articles/versions.md)
+- Composer docs: [The lock file](https://getcomposer.org/doc/01-basic-usage.md#commit-your-composer-lock-file-to-version-control)
+- Composer docs: [Config](https://getcomposer.org/doc/06-config.md) — `platform`, `allow-plugins`, `sort-packages`
+- Composer docs: [Repository priorities](https://getcomposer.org/doc/articles/repository-priorities.md)
+- Semantic Versioning: [semver.org](https://semver.org/)
+- Article: "Dependency hell is a choice" — search for the Composer maintainers' writing on solver behaviour
+- Book: *Software Supply Chain Security* by Cassie Crossley — a broader view beyond PHP

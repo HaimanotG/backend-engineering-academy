@@ -1,0 +1,509 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+The N+1 query is the most common performance bug in ORM codebases, and the most deceptive. Nothing about `$order->supplier->name` looks expensive. It is a property read. It is also a `select` statement, and inside a loop it runs once per row.
+
+This lesson is about finding N+1s before users do. You will learn where they hide, how to measure them in tests and production, and how to fix them without trading one performance problem for another.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Detect N+1 queries from logs, query counts and production tooling.
+- Trace an N+1 back to the exact access that caused it.
+- Fix it with eager loading, aggregates or a query rewrite.
+- Find the hidden variants in resources, policies, accessors and jobs.
+- Prevent regressions with query-count assertions in CI.
+- Set a query budget for a page or endpoint.
+
+## The real-world problem: the endpoint that was fine in development
+
+The supplier portal has an order list endpoint. In development, with five seeded orders, it responds in 40 ms. In production, with 50 orders per page, it takes 2.4 seconds and the database shows 203 queries for one request.
+
+The controller looks innocent:
+
+```php
+$orders = PurchaseOrder::query()
+    ->where('status', 'submitted')
+    ->paginate(50);
+
+return OrderResource::collection($orders);
+```
+
+The resource is where the cost lives:
+
+```php
+public function toArray(Request $request): array
+{
+    return [
+        'id' => $this->id,
+        'reference' => $this->reference,
+        'supplier' => $this->supplier->name,          // query per order
+        'line_count' => $this->lines->count(),        // query per order
+        'total' => $this->lines->sum('total_minor'),  // already loaded? no: another query
+    ];
+}
+```
+
+That is one query for the page, one for each supplier, one for each lines collection, and one more per order for the sum: 151 queries, plus pagination count. The endpoint is correct and unusable at scale.
+
+The fix is to make the resource's needs explicit at the query:
+
+```php
+$orders = PurchaseOrder::query()
+    ->where('status', 'submitted')
+    ->with('supplier:id,name')
+    ->withCount('lines')
+    ->withSum('lines', 'total_minor')
+    ->paginate(50);
+
+return OrderResource::collection($orders);
+```
+
+```php
+public function toArray(Request $request): array
+{
+    return [
+        'id' => $this->id,
+        'reference' => $this->reference,
+        'supplier' => $this->supplier->name,
+        'line_count' => $this->lines_count,
+        'total_minor' => $this->lines_sum_total_minor,
+    ];
+}
+```
+
+Four queries regardless of page size.
+
+<Callout variant="insight" title="N+1 is a loop with I/O inside">
+  The query itself is cheap. The multiplication is the problem. Any code that runs once per row and touches the database — a relationship, an accessor, a policy, an API call — is an N+1 waiting to happen.
+</Callout>
+
+## Where they hide
+
+<LayerDiagram
+  title="Common N+1 locations"
+  layers={[
+    {
+      title: "Templates and resources",
+      detail: "per-row serialization",
+      items: ["API resources", "Blade components", "Inertia props", "appended accessors"],
+    },
+    {
+      title: "Domain code",
+      detail: "per-model decisions",
+      items: ["policies and gates", "computed attributes", "state machines"],
+    },
+    {
+      title: "Relationships",
+      detail: "lazy traversal",
+      items: ["$order->supplier", "$order->lines->count()", "nested relations"],
+    },
+    {
+      title: "Jobs and commands",
+      detail: "batch processing",
+      items: ["firstOrCreate in a loop", "save per row", "per-item existence checks"],
+    },
+  ]}
+  caption="The query usually lives one layer away from the loop. Fix the query at the boundary that knows the whole set."
+/>
+
+### In API resources
+
+Resources are the most common hiding place because they look like formatting:
+
+```php
+'supplier' => new SupplierResource($this->supplier), // lazy loads per order
+```
+
+If the resource accesses a relationship, the controller must eager-load it. A resource cannot fix the N+1 on its own; it can only make the fields it needs explicit.
+
+### In policies
+
+```php
+return OrderResource::collection($orders->map(function ($order) {
+    return [
+        ...,
+        'can_update' => Gate::allows('update', $order), // may query per order
+    ];
+}));
+```
+
+A policy that checks ownership through a relationship can query per row. Eager-load the data the policy needs, or authorize at the query level with a scope.
+
+### In accessors
+
+```php
+protected function lineCount(): Attribute
+{
+    return Attribute::get(fn () => $this->lines()->count()); // query per model
+}
+```
+
+An appended accessor that counts a relationship turns every list into an N+1. Use `withCount` and read the attribute instead.
+
+### In jobs
+
+```php
+foreach ($orderIds as $id) {
+    $order = PurchaseOrder::find($id);       // query per id
+    $order->lines()->create([...]);          // query per order
+}
+```
+
+Bulk operations are N+1s too, just on the write side. Chunk the input, fetch in one query, and insert in batches where the domain allows it.
+
+## Detecting them
+
+### In tests
+
+A query-count assertion is the most reliable guard:
+
+```php title="tests/Feature/OrderIndexTest.php"
+<?php
+
+use App\Models\PurchaseOrder;
+use App\Models\Supplier;
+use Illuminate\Support\Facades\DB;
+
+it('lists orders with a bounded number of queries', function () {
+    PurchaseOrder::factory()
+        ->count(30)
+        ->for(Supplier::factory())
+        ->hasLines(3)
+        ->create();
+
+    DB::enableQueryLog();
+
+    $this->actingAs(User::factory()->create())
+        ->getJson('/api/v1/orders')
+        ->assertOk();
+
+    $queries = DB::getQueryLog();
+
+    // session/user, count, page, suppliers, lines count, lines sum
+    expect(count($queries))->toBeLessThanOrEqual(8);
+});
+```
+
+The exact number is less important than the bound. The test fails when the endpoint starts issuing one query per order.
+
+For a single model, `assertQueryCount` from a test helper reads better:
+
+```php
+$this->assertQueryCount(4, function () {
+    $this->getJson('/api/v1/orders')->assertOk();
+});
+```
+
+<Callout variant="warning" title="Count queries, not milliseconds">
+  Timing tests are flaky on CI. A query-count assertion is deterministic and points directly at the cause. Use timing for performance budgets, not for regression tests.
+</Callout>
+
+### In development
+
+`Model::preventLazyLoading()` throws when a relationship is accessed lazily on a model that came from a collection:
+
+```php title="app/Providers/AppServiceProvider.php"
+public function boot(): void
+{
+    Model::preventLazyLoading(! app()->isProduction());
+    Model::preventAccessingMissingAttributes(! app()->isProduction());
+}
+```
+
+This catches the problem at the first request that triggers it, during development, instead of in production. It is strict; some code legitimately lazy-loads a single model. Add `->loadMissing()` where that is intentional rather than disabling the guard.
+
+### In production
+
+You cannot reproduce every production access pattern in a test. Two tools help:
+
+- **Query logging with a threshold.** `DB::listen` logs slow queries with their bindings. A burst of identical fast queries is the N+1 signature.
+- **APM traces.** New Relic, Datadog and Laravel Telescope group queries by request and show repeated statements.
+
+```php
+DB::listen(function ($query) {
+    if ($query->time > 50) {
+        logger()->warning('Slow query', [
+            'sql' => $query->sql,
+            'ms' => $query->time,
+            'url' => request()?->fullUrl(),
+        ]);
+    }
+});
+```
+
+The signature to look for is the same statement repeated with different bindings, hundreds of times per request.
+
+<Hint title="Group identical SQL">
+  In a query log, strip the bindings and count statements by shape. `select * from suppliers where id = ?` appearing 50 times is an N+1 even if each one takes 0.2 ms.
+</Hint>
+
+## Fixing them
+
+<Steps>
+  <Step title="Identify the repeated statement">
+    Group the log by SQL shape. The statement with the highest count is the culprit.
+  </Step>
+  <Step title="Find the access that triggers it">
+    Map the statement to the relationship, accessor, policy or resource field it serves.
+  </Step>
+  <Step title="Load at the boundary that knows the set">
+    Add `with()`, `withCount()` or `withSum()` to the query that returns the collection.
+  </Step>
+  <Step title="Constrain columns and rows">
+    Select the foreign key, limit columns, and filter the eager load to what the page renders.
+  </Step>
+  <Step title="Update the consumer">
+    Read `lines_count` instead of `lines->count()`, or use the eager-loaded relation.
+  </Step>
+  <Step title="Assert the count">
+    Add a query-count test with enough rows that the N+1 would fail it.
+  </Step>
+</Steps>
+
+### Eager loading
+
+```php
+->with(['supplier:id,name', 'lines:id,purchase_order_id,quantity,total_minor'])
+```
+
+Always include the foreign key in a column-limited eager load. `with('supplier:id,name')` without `id` matches nothing.
+
+### Aggregates
+
+```php
+->withCount('lines')
+->withSum('lines', 'total_minor')
+->withAvg('lines', 'unit_cost_minor')
+->withMax('lines', 'unit_cost_minor')
+->withExists('approval')
+```
+
+Aggregates add correlated subqueries to the main query. They avoid hydrating rows that are only used for a number. On very large tables, check the plan; sometimes a join with a grouped subquery is faster.
+
+### `loadMissing` for partially loaded models
+
+```php
+public function show(PurchaseOrder $order): OrderResource
+{
+    $order->loadMissing('supplier', 'lines');
+
+    return OrderResource::make($order);
+}
+```
+
+`loadMissing` loads only what is absent, so a caller that already eager-loaded pays nothing. Use it in code that may receive models from several paths.
+
+### Chaperone relationships
+
+A `chaperone()` relation makes the parent available to the child automatically, avoiding a lazy load when the child needs its parent:
+
+```php
+public function lines(): HasMany
+{
+    return $this->hasMany(PurchaseOrderLine::class)->chaperone();
+}
+```
+
+It is useful when serializing children that reference their parent. Measure before adopting it widely; it changes how models are hydrated.
+
+## The fix that makes it worse
+
+Not every eager load is an improvement. Three failure modes:
+
+- **Loading everything.** `with('lines.product.supplier.tenant')` can return more rows and columns than the original N+1, especially with large relations.
+- **Eager loading a huge relation.** Loading 50 orders with 2,000 lines each is worse than 50 small count queries if you only need the count.
+- **Unbounded `IN` lists.** Eager loading 10,000 parents produces an `IN` clause with 10,000 bindings. Paginate first.
+
+The rule: eager-load what the response uses, at the granularity the response needs. Counts are aggregates, not collections.
+
+<Callout variant="danger" title="Do not fix N+1 by caching per request without fixing the query">
+  A request-scoped cache can hide an N+1 in development while leaving the first request slow and the memory high. Fix the query shape; add caching only for genuinely repeated reads across requests.
+</Callout>
+
+## Query budgets
+
+A query budget is a per-endpoint limit enforced in tests:
+
+| Endpoint | Budget | Notes |
+| --- | --- | --- |
+| `GET /orders` | 8 | page, count, suppliers, aggregates |
+| `GET /orders/{id}` | 6 | order, supplier, lines, products, approval |
+| `POST /orders` | 10 | validation lookups, insert, lines, audit |
+| `GET /reports/revenue` | 3 | aggregate query plus auth |
+
+Budgets turn performance into a reviewable contract. A pull request that adds a relation to a resource without updating the query fails CI with a clear message.
+
+```php
+it('keeps the order show endpoint within budget', function () {
+    $order = PurchaseOrder::factory()->hasLines(5)->create();
+
+    $this->assertQueryCount(6, function () use ($order) {
+        $this->getJson("/api/v1/orders/{$order->id}")->assertOk();
+    });
+});
+```
+
+<Hint title="Assert with a large collection">
+  A query-count test with one row cannot detect an N+1. Use at least ten rows so the count grows visibly if the eager load is removed.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Lazy loading",
+      strengths: "Simple; loads only what is accessed",
+      costs: "N+1 in loops; unpredictable query counts",
+      useWhen: "Single-model pages and console commands",
+    },
+    {
+      approach: "Eager loading",
+      strengths: "Constant query count for a collection",
+      costs: "May load unused columns and rows",
+      useWhen: "Any list or nested response",
+    },
+    {
+      approach: "Aggregate subqueries",
+      strengths: "No hydration; database computes counts and sums",
+      costs: "Subquery cost; plan needs checking on large tables",
+      useWhen: "Counts and totals in lists",
+    },
+    {
+      approach: "`preventLazyLoading`",
+      strengths: "Catches N+1 during development",
+      costs: "Throws on legitimate single-model lazy loads",
+      useWhen: "Non-production environments",
+    },
+    {
+      approach: "Query-count tests",
+      strengths: "Deterministic regression guard",
+      costs: "Budgets need maintenance as features grow",
+      useWhen: "Every list endpoint",
+    },
+  ]}
+  caption="Eager-load at the boundary that knows the set, aggregate what you only count, and assert the budget in CI."
+/>
+
+## Common mistakes
+
+- **Counting a loaded collection.** `$order->lines->count()` loads rows; use `withCount`.
+- **Eager loading without the foreign key.** The relation silently returns empty.
+- **Fixing the resource instead of the query.** The resource cannot see the collection.
+- **Trusting development data.** Five rows hide a 50-row N+1.
+- **Timing-based regression tests.** Flaky and indirect; count queries instead.
+- **Eager loading enormous relations.** More data than the original problem.
+- **Leaving `preventLazyLoading` off.** The bug ships.
+- **Ignoring N+1s in policies and accessors.** They are the hidden variants.
+- **Caching instead of fixing the query.** The first request and memory cost remain.
+- **No query budget.** Performance regressions are invisible in review.
+
+## Summary
+
+N+1 queries are loops with database access inside. They hide in resources, accessors, policies, jobs and relationship traversal, and they are invisible on small development datasets. Detect them by grouping query logs by statement shape, by enabling `preventLazyLoading` outside production, and by asserting query counts in tests.
+
+Fix them at the boundary that knows the whole set: eager-load what the response uses, aggregate what it only counts, and constrain columns and rows. Then encode the result as a query budget so the next feature cannot quietly reintroduce the loop. The final lesson in this module covers the advanced patterns — subqueries, upserts, chunking and read models — that handle the cases a single query cannot.
+
+<KnowledgeCheck
+  question="A resource accesses `$this->supplier->name` for each of 50 orders. Where should the fix go?"
+  options={[
+    "In the resource, cache the supplier on the model.",
+    "In the query that fetches the orders, with `with('supplier')`.",
+    "In the database, by denormalizing the supplier name.",
+    "In the controller, by looping and calling `load()` per order.",
+  ]}
+  answer={1}
+  explanation="The query knows the whole collection and can fetch all suppliers in one statement. The resource cannot see the set, and per-order `load()` is still a loop."
+/>
+
+<KnowledgeCheck
+  question="Why does a query-count test with one order fail to catch an N+1?"
+  options={[
+    "The query log is disabled for single models.",
+    "With one row, the N+1 adds only one extra query, so the bound may still pass.",
+    "Eloquent eager-loads automatically for single models.",
+    "The test transaction hides the extra queries.",
+  ]}
+  answer={1}
+  explanation="An N+1 grows with the collection. One row adds one query; the regression only becomes visible with enough rows to exceed the budget."
+/>
+
+<KnowledgeCheck
+  question="Which change most directly prevents an N+1 from shipping?"
+  options={[
+    "Increasing `work_mem`.",
+    "Enabling `Model::preventLazyLoading()` outside production.",
+    "Adding an index on the foreign key.",
+    "Caching the response for 60 seconds.",
+  ]}
+  answer={1}
+  explanation="`preventLazyLoading` throws at the first lazy relationship access on a collection, so the bug surfaces in development rather than production."
+/>
+
+<KnowledgeCheck
+  question="You need a line count per order in a list. Which approach avoids loading the lines?"
+  options={[
+    "`$order->lines->count()`",
+    "`$order->lines()->count()` per order",
+    "`withCount('lines')` on the order query",
+    "`with('lines')` and count in PHP",
+  ]}
+  answer={2}
+  explanation="`withCount` adds a correlated count subquery, so the database returns the number without hydrating any line rows."
+/>
+
+## Challenge
+
+<Challenge
+  title="Bring an endpoint under budget"
+  deliverables={[
+    "A before/after query log for the same endpoint with 50 rows.",
+    "The query change and the consumer change that removed the N+1.",
+    "A CI test that fails if the count exceeds the budget.",
+  ]}
+>
+  Pick a list endpoint in a codebase you know. Enable query logging, request the endpoint with a realistic page size, and group the statements by shape. Fix the highest-count statement at the query boundary, update the consumer, and record the new count. Add a test with enough rows that a regression would exceed the budget.
+</Challenge>
+
+<Exercise title="Find the hidden query" difficulty="warm-up">
+  Take an API resource that looks like pure formatting. List every field and mark which ones touch a relationship, an accessor, a policy or the container. For each, note whether the controller eager-loads it. This inventory is usually enough to find one N+1.
+</Exercise>
+
+<Exercise title="Set a budget" difficulty="applied">
+  Add query-count assertions to three endpoints: an index, a show and a create. Choose budgets by measuring the current count with a large collection, then allow a small margin. Document the budget next to the test so reviewers know why it exists.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "An N+1 is a loop with a query inside, and it grows with the collection.",
+    "They hide in resources, accessors, policies, jobs and relationship traversal.",
+    "Fix at the boundary that knows the whole set, not in the consumer.",
+    "Use `with()`, `withCount()`, `withSum()` and `withExists()` deliberately.",
+    "Column-limited eager loads must include the foreign key.",
+    "`preventLazyLoading` surfaces N+1s in development.",
+    "Assert query counts in CI with enough rows to expose a regression.",
+    "A query budget makes performance a reviewable contract.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Eager loading](https://laravel.com/docs/eloquent-relationships#eager-loading)
+- Laravel docs: [Preventing lazy loading](https://laravel.com/docs/eloquent-relationships#preventing-lazy-loading)
+- Laravel docs: [Query logging](https://laravel.com/docs/database#listening-for-query-events)
+- Laravel Telescope: [Query watcher](https://laravel.com/docs/telescope)
+- Article: "N+1 queries and why they matter" — search for Laravel performance writing
+- Book: *SQL Performance Explained* by Markus Winand — joins and access paths

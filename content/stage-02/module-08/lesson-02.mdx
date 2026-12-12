@@ -1,0 +1,451 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Every application starts with a `role` column and two values. Then finance needs a role that can see invoices but not edit them, support needs to refund but not delete, and a regional manager needs the manager role in one organization and viewer in another. The column becomes a string of exceptions, and the checks become a list of role names that nobody can keep in their head.
+
+This lesson is about designing the capability model behind authorization: what a role is, what a permission is, where the assignment lives, and how to avoid the two failure modes — role explosion and implicit superuser.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Compare static roles, granular permissions and hybrid models.
+- Scope role assignments to an organization or team.
+- Name permissions so they survive product growth.
+- Avoid role explosion and hidden superuser flags.
+- Cache permission lookups safely per request.
+- Test the capability model directly.
+
+## The real-world problem: the admin flag that meant three things
+
+RetailOS has a single `users.is_admin` boolean. It was added for billing access. Then support used it to view customer accounts. Then a migration script set it for anyone who needed to import products. Within a year, 38 of 4,000 users had it, including two contractors and a shared integration account.
+
+Nobody could say what `is_admin` granted, because the answer was "whatever code checks it." A review found seventeen checks: some for billing, some for user management, some for cross-tenant support. Removing it from one contractor broke an import; leaving it granted far more than the import needed.
+
+The replacement was a permission model:
+
+- Permissions name capabilities: `billing.view`, `billing.manage`, `users.manage`, `products.import`.
+- Roles are named bundles of permissions: `owner`, `admin`, `member`, `viewer`, `support`.
+- Assignments connect a user to a role within an organization.
+- Checks ask for a permission, never for a role name.
+
+The integration account got exactly `products.import`. The contractors got a time-limited support role with an audit trail. The boolean disappeared.
+
+<Callout variant="insight" title="Roles are bundles; permissions are the contract">
+  Code should ask "may this user do X?", not "is this user an admin?". Role names change; capabilities are what the product actually promises. Checking permissions keeps the two decoupled.
+</Callout>
+
+## Three models
+
+| Model | How it works | Strength | Failure mode |
+| --- | --- | --- | --- |
+| Static roles | `users.role` in a fixed set | Simple, easy to reason about | Cannot express per-resource or per-org nuance |
+| Granular permissions | user → permissions directly | Precise | Assignment sprawl; no human-readable bundle |
+| Hybrid | user → role (per org) → permissions | Precise and manageable | More tables and joins |
+
+The hybrid is usually right. Roles make assignments understandable to humans; permissions make checks stable in code. A user gets a role in an organization, the role maps to permissions, and the policy checks the permission plus the tenant boundary.
+
+<LayerDiagram
+  title="Hybrid capability model"
+  layers={[
+    {
+      title: "Actor",
+      detail: "authenticated user",
+      items: ["user id", "status", "external identity"],
+    },
+    {
+      title: "Assignment",
+      detail: "scoped to a context",
+      items: ["organization", "role", "granted by", "expires at"],
+    },
+    {
+      title: "Role",
+      detail: "a named bundle",
+      items: ["owner", "admin", "member", "viewer"],
+    },
+    {
+      title: "Permission",
+      detail: "the capability",
+      items: ["orders.view", "orders.update", "billing.manage"],
+    },
+  ]}
+  caption="Assignments are per organization. Roles are bundles. Code checks permissions."
+/>
+
+## Schema
+
+```sql
+CREATE TABLE roles (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name       text NOT NULL UNIQUE,
+    label      text NOT NULL,
+    is_system  boolean NOT NULL DEFAULT false
+);
+
+CREATE TABLE permissions (
+    id    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name  text NOT NULL UNIQUE -- e.g. orders.update
+);
+
+CREATE TABLE role_permission (
+    role_id       bigint NOT NULL REFERENCES roles (id) ON DELETE CASCADE,
+    permission_id bigint NOT NULL REFERENCES permissions (id) ON DELETE CASCADE,
+    PRIMARY KEY (role_id, permission_id)
+);
+
+CREATE TABLE role_assignments (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id         bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    organization_id bigint NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    role_id         bigint NOT NULL REFERENCES roles (id),
+    granted_by      bigint REFERENCES users (id),
+    expires_at      timestamptz,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, organization_id, role_id)
+);
+
+CREATE INDEX role_assignments_lookup
+    ON role_assignments (user_id, organization_id);
+```
+
+Two details matter:
+
+- **The assignment carries the organization.** A user can be an admin in one and a viewer in another without duplicating accounts.
+- **Assignments can expire.** Temporary elevation is a real need; a nullable `expires_at` makes it explicit and auditable instead of a forgotten manual removal.
+
+## Permission naming
+
+A permission name should describe an action on a resource, in a form that reads well in a policy:
+
+```text
+orders.view
+orders.create
+orders.update
+orders.cancel
+orders.export
+stock.adjust
+billing.view
+billing.manage
+users.manage
+products.import
+```
+
+Rules:
+
+- **Resource first, action second.** Grouping by resource makes the catalog navigable.
+- **Verbs, not UI labels.** `orders.cancel` survives a button rename.
+- **No wildcards in storage.** `orders.*` looks convenient and makes least privilege impossible to audit. Expand it at the role level if needed.
+- **One permission per capability.** `orders.update` and `orders.cancel` are different risks; bundling them forces over-granting.
+
+<Callout variant="warning" title="Do not check role names in policies">
+  `if ($user->hasRole('admin'))` couples authorization to a label that product may rename. Check `$user->can('orders.update')` and let the role bundle change independently.
+</Callout>
+
+## Resolving permissions
+
+A user's effective permissions are the union of permissions from all active assignments in the current organization:
+
+```php title="app/Models/User.php (excerpt)"
+public function permissionsIn(int $organizationId): Collection
+{
+    return Permission::query()
+        ->whereHas('roles.assignments', function ($query) use ($organizationId) {
+            $query->where('user_id', $this->id)
+                ->where('organization_id', $organizationId)
+                ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', now()));
+        })
+        ->pluck('name');
+}
+```
+
+Then a single gate check consults the current context:
+
+```php
+Gate::define('orders.update', function (User $user): bool {
+    $tenant = app(TenantContext::class);
+
+    return $user->permissionsIn($tenant->id())->contains('orders.update');
+});
+```
+
+Better: resolve the permission set once per request and memoize it in the context object, because policies may be called many times per request.
+
+```php title="app/Support/TenantContext.php (excerpt)"
+/** @var Collection<int, string>|null */
+private ?Collection $permissions = null;
+
+/** @return Collection<int, string> */
+public function permissions(): Collection
+{
+    return $this->permissions ??= $this->membership->user
+        ->permissionsIn($this->organization()->id);
+}
+```
+
+<Callout variant="note" title="Cache per request, not forever">
+  Permissions change when an assignment changes. A request-scoped cache is safe and fast; a long-lived cache needs invalidation on every assignment write, or it grants access after revocation.
+</Callout>
+
+## Avoiding role explosion
+
+Role explosion happens when every combination of capabilities becomes a named role: `regional-manager-readonly`, `support-billing`, `warehouse-admin-limited`. The set grows combinatorially and nobody can audit it.
+
+Three practices prevent it:
+
+1. **Roles are few and stable.** Owner, admin, member, viewer, support. If a customer asks for a custom bundle, compose permissions rather than minting a role per customer.
+2. **Custom bundles are data, not code.** If the product needs customer-defined roles, store them as role-permission rows; do not add a branch per role.
+3. **High-risk capabilities are separate permissions.** `billing.manage`, `users.manage` and `data.export` should not be implied by `admin` unless the product explicitly defines admin that way.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| 30+ roles | One role per customer or combination | Compose permissions; default bundles |
+| Checks on role names | No permission layer | Check capabilities |
+| "Admin can do everything" | Implicit superuser | Explicit permissions; audit overrides |
+| Temporary access never removed | No expiry | `expires_at` + a review job |
+| Duplicate assignments | No unique constraint | Composite unique key |
+
+## Superusers, explicitly
+
+A platform team often needs cross-tenant access for support. Make it a capability with constraints:
+
+- **A named permission**, such as `platform.support.access`, not a boolean.
+- **Time-bound assignment**, with a reason and an approver.
+- **Audited actions**, recording the actor, the effective tenant and the reason.
+- **Read-only by default.** Write access requires a separate, rarer grant.
+- **Visible to the customer** where the contract requires it.
+
+```php
+Gate::define('platform.support.access', function (User $user): bool {
+    return $user->hasActiveAssignment('platform-support');
+});
+```
+
+Do not implement support access as `before() { return true; }`. That is not a capability; it is the absence of authorization, and it will eventually be granted to the wrong account.
+
+<Callout variant="danger" title="A shared integration account with admin is a permanent backdoor">
+  Machine accounts outlive the people who created them and rarely rotate credentials. Give integrations their own identity, the exact permissions they need, an owner, and an expiry or rotation schedule.
+</Callout>
+
+## Testing the capability model
+
+```php title="tests/Feature/Authorization/PermissionModelTest.php"
+<?php
+
+use App\Models\Organization;
+use App\Models\User;
+
+it('gives a member only the member permissions in their organization', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'member');
+
+    expect($user->permissionsIn($organization->id))
+        ->toContain('orders.view')
+        ->not->toContain('billing.manage');
+});
+
+it('does not carry a role into another organization', function () {
+    $first = Organization::factory()->create();
+    $second = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $first, 'admin');
+
+    expect($user->permissionsIn($first->id))->toContain('users.manage')
+        ->and($user->permissionsIn($second->id))->toBeEmpty();
+});
+
+it('ignores an expired assignment', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->create();
+    assignRole($user, $organization, 'admin', expiresAt: now()->subDay());
+
+    expect($user->permissionsIn($organization->id))->toBeEmpty();
+});
+```
+
+The cross-organization test is the one that catches the most common bug: a role resolved globally instead of per assignment.
+
+<Hint title="Test permission changes, not just initial grants">
+  Grant a role, assert access, revoke it, and assert denial in the same test. That proves the lookup is live rather than cached from an earlier request or a stale session.
+</Hint>
+
+<Steps>
+  <Step title="Inventory current checks">
+    List every role name and boolean used in authorization. Group them by capability.
+  </Step>
+  <Step title="Define the permission catalog">
+    Name capabilities resource-first. Separate high-risk actions.
+  </Step>
+  <Step title="Define a small set of roles">
+    Map each role to permissions. Keep customer-specific bundles as data.
+  </Step>
+  <Step title="Scope assignments">
+    Add organization and optional expiry to the assignment, with a unique constraint.
+  </Step>
+  <Step title="Check permissions in policies">
+    Replace role-name checks with capability checks plus tenant boundaries.
+  </Step>
+  <Step title="Make support access explicit">
+    Name the capability, time-box it, and audit every use.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Static roles",
+      strengths: "Simple, readable, few tables",
+      costs: "Cannot express per-org nuance or custom bundles",
+      useWhen: "Small products with stable needs",
+    },
+    {
+      approach: "Direct permissions",
+      strengths: "Maximum precision",
+      costs: "Assignment sprawl; no human-readable bundle",
+      useWhen: "Machine identities and narrow integrations",
+    },
+    {
+      approach: "Hybrid roles and permissions",
+      strengths: "Readable assignments, stable checks",
+      costs: "More tables, joins and caching",
+      useWhen: "Most multi-tenant products",
+    },
+    {
+      approach: "Implicit superuser flag",
+      strengths: "Fast to build",
+      costs: "Unauditable, over-granted, hard to remove",
+      useWhen: "Never",
+    },
+    {
+      approach: "Time-bound support access",
+      strengths: "Least privilege with an audit trail",
+      costs: "Approval flow and expiry job",
+      useWhen: "Platform support across tenants",
+    },
+  ]}
+  caption="Few roles, many capabilities, assignments scoped to a context. Make overrides explicit and temporary."
+/>
+
+## Common mistakes
+
+- **Checking role names in code.** Renaming or splitting a role breaks authorization.
+- **A global role column.** A user is admin everywhere or nowhere.
+- **Wildcard permissions.** Least privilege becomes unauditable.
+- **One permission per screen.** UI changes force permission migrations.
+- **No expiry on temporary access.** Elevation becomes permanent.
+- **A shared admin integration account.** A backdoor with no accountable owner.
+- **Caching permissions indefinitely.** Revocation does not take effect.
+- **Duplicating assignments.** Multiple rows for the same role inflate counts and confuse audits.
+- **Bundling high-risk actions into `admin`.** Every admin becomes a billing and user administrator.
+- **Testing only the grant path.** Revocation and cross-organization isolation are the real risks.
+
+## Summary
+
+A capability model separates what the product allows from who currently has it. Permissions name capabilities, roles are small stable bundles, and assignments connect a user to a role within an organization, optionally with an expiry. Policies check permissions and tenant boundaries, never role names.
+
+Keep the role set small, put customer-specific bundles in data, and make platform support an explicit, audited, time-bound capability. The next lesson applies this model to the hardest boundary: a user who is valid in one tenant acting on a resource in another.
+
+<KnowledgeCheck
+  question="Why should policies check permissions rather than role names?"
+  options={[
+    "Permission checks are faster.",
+    "Role names are product labels that change; capabilities are the stable contract.",
+    "Roles cannot be stored in a database.",
+    "Permission checks bypass tenant scoping.",
+  ]}
+  answer={1}
+  explanation="Coupling code to role labels means every rename or split risks breaking access. Checking capabilities keeps roles as a configuration layer."
+/>
+
+<KnowledgeCheck
+  question="Where should a role assignment live in a multi-organization product?"
+  options={[
+    "On the users table as a single column.",
+    "In a join table keyed by user and organization, with an optional expiry.",
+    "In the session only.",
+    "In the role definition itself.",
+  ]}
+  answer={1}
+  explanation="Assignments are per context. A single user column cannot express admin in one organization and viewer in another."
+/>
+
+<KnowledgeCheck
+  question="What is the main risk of a wildcard permission such as `orders.*`?"
+  options={[
+    "It is slower to evaluate.",
+    "It grants every current and future order capability, making least privilege impossible to audit.",
+    "It cannot be stored in PostgreSQL.",
+    "It conflicts with tenant scoping.",
+  ]}
+  answer={1}
+  explanation="A wildcard silently expands as capabilities are added. Each permission should name one capability so grants stay reviewable."
+/>
+
+<KnowledgeCheck
+  question="How should platform support access across tenants be implemented?"
+  options={[
+    "A `before()` hook that returns true for the support role.",
+    "A named, time-bound, audited capability with read-only default access.",
+    "A shared admin account with a strong password.",
+    "A boolean on the user record.",
+  ]}
+  answer={1}
+  explanation="Cross-tenant access is the highest-risk capability. It needs a name, an expiry, an approver and an audit trail, not a silent bypass."
+/>
+
+## Challenge
+
+<Challenge
+  title="Replace a role column with a capability model"
+  deliverables={[
+    "A permission catalog grouped by resource.",
+    "A small role set mapped to permissions, plus organization-scoped assignments.",
+    "Policies that check capabilities rather than role names.",
+    "Tests for cross-organization isolation, expiry and revocation.",
+  ]}
+>
+  Take a `users.role` column with at least four values and migrate it to the hybrid model. Preserve existing access exactly, then use the new granularity to give one integration the minimum permission it needs. Document every role-to-permission mapping and prove with tests that no user gained access they did not have before.
+</Challenge>
+
+<Exercise title="Name the capability" difficulty="warm-up">
+  Take five UI actions from a product and write the permission each requires. Check whether any two actions share a permission that should be split because the risk differs.
+</Exercise>
+
+<Exercise title="Prove revocation" difficulty="applied">
+  Grant a role, make a request that succeeds, remove the assignment, and make the same request again. Assert it is denied. If the permission set is cached, identify where the cache is invalidated and add a test for that path.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Permissions name capabilities; roles are named bundles.",
+    "Check permissions in code, never role names.",
+    "Assignments are scoped to an organization and may expire.",
+    "Keep the role set small; put customer-specific bundles in data.",
+    "Separate high-risk capabilities such as billing and user management.",
+    "Cross-tenant support access must be explicit, time-bound and audited.",
+    "Cache permissions per request, not indefinitely.",
+    "Test cross-organization isolation and revocation.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization)
+- OWASP: [Access control](https://owasp.org/Top10/A01_2021-Broken_Access_Control/)
+- OWASP: [Authorization cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
+- NIST: [Role-based access control](https://csrc.nist.gov/projects/role-based-access-control)
+- Article: "Role explosion" — search for RBAC design writing
+- Book: *Designing Data-Intensive Applications* by Martin Kleppmann — access and isolation models

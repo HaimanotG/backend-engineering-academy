@@ -1,0 +1,404 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Configuration is the part of an application that changes between environments without changing code. That sounds simple until a deploy behaves differently from staging because one variable was set on one node, or a feature is silently off because a default was never documented. Configuration drift is one of the most common causes of "it worked yesterday" incidents, and it is almost always preventable.
+
+This lesson treats configuration as deployable code: explicit keys, safe defaults, validation at boot, a documented environment matrix and a way to detect drift before users do.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Separate environment input, application configuration and secrets.
+- Give every key a documented default and a validation rule.
+- Validate configuration at boot so a bad deploy fails fast.
+- Cache configuration safely and know exactly when values freeze.
+- Detect drift between environments and nodes.
+- Use feature flags without turning configuration into a second codebase.
+
+## The real-world problem: two nodes, two behaviours
+
+RetailOS runs four application nodes behind a load balancer. A release adds a `CATALOG_CACHE_TTL` variable to the deployment manifest but only one node's environment is updated. The other three fall back to the default of 60 seconds. For a week, cache hit rates look fine on average because the dashboard aggregates them, while one node serves stale prices and the others do not.
+
+Nobody notices until a customer reports a price mismatch between two page loads. The investigation takes hours because the code is identical and the configuration is invisible.
+
+The team's postmortem produces three changes:
+
+1. Configuration is validated at boot; a missing required key fails the deploy on every node.
+2. The deployment manifest is the single source of environment values; nodes are not edited by hand.
+3. A health endpoint reports a configuration fingerprint so drift is visible.
+
+None of these required application logic. They required treating configuration as an artifact with an owner.
+
+<Callout variant="insight" title="Configuration is part of the release">
+  A release is code plus configuration plus secrets. If configuration is edited on a running server, the release is no longer reproducible. Build configuration into the deploy, validate it, and make drift observable.
+</Callout>
+
+## Three layers
+
+<LayerDiagram
+  title="From environment to application"
+  layers={[
+    {
+      title: "Environment",
+      detail: "provided by the platform",
+      items: ["variables", "secrets", "hostnames", "ports"],
+    },
+    {
+      title: "Configuration files",
+      detail: "evaluated during boot",
+      items: ["config/*.php", "defaults", "casts", "validation"],
+    },
+    {
+      title: "Typed config",
+      detail: "consumed by application code",
+      items: ["value objects", "injected primitives", "feature flags"],
+    },
+    {
+      title: "Runtime",
+      detail: "read through config()",
+      items: ["services", "providers", "controllers"],
+    },
+  ]}
+  caption="Environment is input. Configuration files translate and default it. Application code consumes typed values, never raw environment variables."
+/>
+
+The rules that follow from this layering:
+
+- `env()` appears only in `config/*.php`.
+- `config()` is the only way application code reads configuration.
+- Every key has a default and a documented meaning.
+- Secrets come from the platform, never from the repository.
+
+## Writing configuration that can be validated
+
+A configuration file should be boring and explicit:
+
+```php title="config/catalog.php"
+<?php
+
+declare(strict_types=1);
+
+return [
+    'cache_ttl' => (int) env('CATALOG_CACHE_TTL', 60),
+    'page_size' => (int) env('CATALOG_PAGE_SIZE', 25),
+    'max_page_size' => 100,
+    'featured_limit' => (int) env('CATALOG_FEATURED_LIMIT', 6),
+    'search_driver' => env('CATALOG_SEARCH_DRIVER', 'database'),
+];
+```
+
+Then validate the shape at boot. A small provider or a dedicated config validator makes a bad deployment fail immediately rather than at the first request:
+
+```php title="app/Providers/ConfigurationServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Providers;
+
+use Illuminate\Support\ServiceProvider;
+use InvalidArgumentException;
+
+final class ConfigurationServiceProvider extends ServiceProvider
+{
+    public function boot(): void
+    {
+        $ttl = config('catalog.cache_ttl');
+        $pageSize = config('catalog.page_size');
+
+        if (! is_int($ttl) || $ttl < 1 || $ttl > 86_400) {
+            throw new InvalidArgumentException('catalog.cache_ttl must be between 1 and 86400.');
+        }
+
+        if (! is_int($pageSize) || $pageSize < 1 || $pageSize > config('catalog.max_page_size')) {
+            throw new InvalidArgumentException('catalog.page_size is out of range.');
+        }
+
+        if (! in_array(config('catalog.search_driver'), ['database', 'meilisearch'], true)) {
+            throw new InvalidArgumentException('catalog.search_driver is not supported.');
+        }
+    }
+}
+```
+
+This runs during boot, which means `php artisan config:cache` and the health check both fail on an invalid value. A deploy that would have broken at runtime now breaks before it serves traffic.
+
+<Callout variant="warning" title="Validate in boot, not in register">
+  Configuration is loaded before providers register, so validation can run in `register()`, but throwing there produces a less clear boot trace. Use `boot()` for validation that depends on merged package configuration, and keep the checks cheap.
+</Callout>
+
+## Caching and freezing
+
+`php artisan config:cache` evaluates every config file and stores the result in `bootstrap/cache/config.php`. After that:
+
+- `env()` calls outside config files return null.
+- Changing `.env` has no effect until the cache is rebuilt.
+- The cached array is what every node reads.
+
+The deploy sequence must be:
+
+```bash
+composer install --no-dev --classmap-authoritative
+php artisan config:cache
+php artisan route:cache
+php artisan event:cache
+php artisan view:cache
+```
+
+Build the cache after the environment is set and before the application serves traffic. In a container image, decide deliberately whether configuration is baked at build time or mounted at run time. Baking secrets into an image is a leak; baking non-secret defaults is fine and faster.
+
+<Callout variant="danger" title="Never cache configuration with build-time secrets">
+  If the image is built in CI with CI secrets and deployed with production secrets, the cached values are the CI ones. The application will use the wrong database or key. Either inject configuration at run time and cache during startup, or keep secrets out of the cache entirely.
+</Callout>
+
+## The environment matrix
+
+Document every key once, in one place:
+
+| Key | Required | Default | Secret | Used by |
+| --- | --- | --- | --- | --- |
+| `APP_ENV` | yes | `production` | no | Framework, providers |
+| `APP_KEY` | yes | none | yes | Encryption, sessions |
+| `APP_DEBUG` | yes | `false` | no | Error rendering |
+| `DB_CONNECTION` | yes | `pgsql` | no | Database |
+| `DB_HOST` | yes | none | no | Database |
+| `DB_PASSWORD` | yes | none | yes | Database |
+| `CACHE_STORE` | yes | `redis` | no | Cache |
+| `QUEUE_CONNECTION` | yes | `redis` | no | Queues |
+| `CATALOG_CACHE_TTL` | no | `60` | no | Catalog |
+| `CATALOG_SEARCH_DRIVER` | no | `database` | no | Catalog |
+
+The matrix is the contract with whoever operates the application. It also feeds `.env.example`, which should never contain real values.
+
+```bash title=".env.example (excerpt)"
+APP_ENV=production
+APP_KEY=
+APP_DEBUG=false
+
+DB_CONNECTION=pgsql
+DB_HOST=
+DB_DATABASE=retailos
+DB_USERNAME=retailos
+DB_PASSWORD=
+
+CACHE_STORE=redis
+QUEUE_CONNECTION=redis
+
+CATALOG_CACHE_TTL=60
+CATALOG_SEARCH_DRIVER=database
+```
+
+A missing required key should fail at boot, not at the first query. That is the difference between a deploy that rolls back cleanly and an incident that starts serving errors.
+
+## Detecting drift
+
+Drift is any difference between what the deploy intended and what a node is actually using. You cannot prevent every drift, but you can make it visible.
+
+Three practical techniques:
+
+1. **Configuration fingerprint.** Compute a hash of the non-secret configuration and expose it on the health endpoint. If nodes differ, the hash differs.
+2. **Startup assertion.** Log the resolved environment, cache store and queue connection once at boot, with a version identifier.
+3. **Scheduled comparison.** A nightly job compares the expected manifest with each node's reported fingerprint and alerts on divergence.
+
+```php title="app/Http/Controllers/HealthController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\JsonResponse;
+
+final class HealthController
+{
+    public function __invoke(): JsonResponse
+    {
+        return response()->json([
+            'status' => 'ok',
+            'environment' => app()->environment(),
+            'config_fingerprint' => $this->fingerprint(),
+        ]);
+    }
+
+    private function fingerprint(): string
+    {
+        $config = [
+            'app.debug' => config('app.debug'),
+            'cache.default' => config('cache.default'),
+            'queue.default' => config('queue.default'),
+            'catalog' => config('catalog'),
+        ];
+
+        return substr(hash('sha256', json_encode($config, JSON_THROW_ON_ERROR)), 0, 12);
+    }
+}
+```
+
+The fingerprint contains no secrets. It is a compact way to answer "are all nodes running the same configuration?" during an incident.
+
+<Hint title="Fingerprint the values that change behaviour">
+  Include cache, queue, mail, search and feature flags. Do not include credentials or anything that must stay secret. A short hash is enough to detect a difference; the full value is not needed.
+</Hint>
+
+## Feature flags are configuration
+
+A feature flag is a configuration key with a temporary lifetime. Treat it as such:
+
+```php title="config/features.php"
+<?php
+
+return [
+    'new_checkout' => (bool) env('FEATURE_NEW_CHECKOUT', false),
+    'supplier_portal' => (bool) env('FEATURE_SUPPLIER_PORTAL', false),
+];
+```
+
+Rules for flags:
+
+- **One owner and an expiry date.** A flag without a removal plan becomes permanent.
+- **Default to off.** A missing flag should not enable a feature.
+- **Evaluate at the edge.** Read the flag once in a provider or a request-scoped service, not deep in domain code.
+- **Test both states.** A flag that is only tested in one position is half a feature.
+
+```php
+if (config('features.new_checkout')) {
+    Route::post('/checkout', NewCheckoutController::class);
+} else {
+    Route::post('/checkout', LegacyCheckoutController::class);
+}
+```
+
+Do not branch on `app()->environment()` for feature behaviour. Environment is for infrastructure; flags are for product decisions.
+
+## Configuration in tests
+
+Tests must not depend on the developer's machine. Set the environment explicitly:
+
+```xml title="phpunit.xml (excerpt)"
+<php>
+    <env name="APP_ENV" value="testing"/>
+    <env name="APP_DEBUG" value="false"/>
+    <env name="DB_CONNECTION" value="pgsql"/>
+    <env name="DB_DATABASE" value="retailos_test"/>
+    <env name="CACHE_STORE" value="array"/>
+    <env name="QUEUE_CONNECTION" value="sync"/>
+    <env name="MAIL_MAILER" value="array"/>
+    <env name="CATALOG_SEARCH_DRIVER" value="database"/>
+</php>
+```
+
+`APP_DEBUG=false` in tests is deliberate. It ensures error-contract tests exercise the production rendering path, so a leaked exception message fails the build.
+
+<Steps>
+  <Step title="Inventory the keys">
+    List every environment variable the application reads and where it is consumed.
+  </Step>
+  <Step title="Add defaults and casts">
+    Give each key a safe default and cast it in the config file, not at the use site.
+  </Step>
+  <Step title="Validate at boot">
+    Fail fast on missing required keys, out-of-range values and unsupported drivers.
+  </Step>
+  <Step title="Document the matrix">
+    One table with required, default, secret and consumer. Generate `.env.example` from it.
+  </Step>
+  <Step title="Build caches in deploy">
+    Run `config:cache` after the environment is final; never edit cached files.
+  </Step>
+  <Step title="Expose a fingerprint">
+    Report a non-secret hash on the health endpoint and alert on divergence.
+  </Step>
+  <Step title="Expire flags">
+    Give every feature flag an owner and a removal date; test both states.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Config files plus env()",
+      strengths: "Standard, cacheable, clear layering",
+      costs: "Requires discipline to keep env() out of app code",
+      useWhen: "Every Laravel application",
+    },
+    {
+      approach: "Reading env() at the use site",
+      strengths: "Fast to write",
+      costs: "Null after config:cache; untestable; invisible in the matrix",
+      useWhen: "Never",
+    },
+    {
+      approach: "Boot-time validation",
+      strengths: "Bad deploys fail before traffic",
+      costs: "An extra provider and checks to maintain",
+      useWhen: "Production services with required keys",
+    },
+    {
+      approach: "Configuration fingerprint",
+      strengths: "Drift is visible in seconds",
+      costs: "A health endpoint and a comparison job",
+      useWhen: "Multi-node deployments",
+    },
+    {
+      approach: "Feature flags as config",
+      strengths: "Simple, deployable, testable",
+      costs: "Accumulate without expiry; branch sprawl",
+      useWhen: "Short-lived product toggles",
+    },
+  ]}
+  caption="Configuration is deployable code. Validate it, cache it deliberately and make drift observable."
+/>
+
+## Common mistakes
+
+- **Calling `env()` outside config files.** It returns null after the cache is built.
+- **No default for an optional key.** A missing variable breaks boot instead of using a safe value.
+- **Caching configuration with build-time secrets.** The image uses the wrong credentials.
+- **Editing `.env` on a running server.** The cache wins and the change is invisible.
+- **No validation of ranges or enums.** A typo becomes a runtime failure.
+- **Flags without an owner or expiry.** The codebase accumulates dead branches.
+- **Branching on `app()->environment()` for product behaviour.** Use a flag.
+- **Tests inheriting the developer's environment.** The suite is non-deterministic.
+- **No drift detection.** Nodes silently diverge until a customer notices.
+
+## Summary
+
+Configuration is the input that turns one codebase into several environments. Keep the layers separate: environment provides values, config files translate and default them, typed configuration is what application code consumes. Validate at boot, cache in the deploy, document the matrix and expose a fingerprint so drift is visible.
+
+Secrets come from the platform, flags are configuration with an expiry date, and tests set their environment explicitly. Done well, a deploy is reproducible: the same code, the same configuration shape, and a clear failure when something required is missing.
+
+<KeyTakeaways
+  items={[
+    "`env()` belongs in config files; application code reads `config()`.",
+    "Every key needs a documented default, a cast and a consumer.",
+    "Validate configuration at boot so invalid deploys fail before traffic.",
+    "`config:cache` freezes values; build it after the environment is final.",
+    "Never bake build-time secrets into a cached image.",
+    "Expose a non-secret fingerprint to detect drift across nodes.",
+    "Feature flags are configuration with an owner and an expiry date; test both states.",
+    "Tests must set their environment explicitly, including `APP_DEBUG=false`.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Configuration](https://laravel.com/docs/configuration) — caching, environment and secrets
+- Laravel docs: [Deployment](https://laravel.com/docs/deployment) — optimization commands
+- Laravel docs: [Octane](https://laravel.com/docs/octane) — configuration and long-running processes
+- The Twelve-Factor App: [Config](https://12factor.net/config) and [Build, release, run](https://12factor.net/build-release-run)
+- Article: "Configuration drift is an outage waiting to happen" — search for writing on immutable infrastructure
+- Book: *Site Reliability Engineering* by Google — configuration and release engineering chapters

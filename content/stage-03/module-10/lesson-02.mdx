@@ -1,0 +1,475 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Domain-driven design has a reputation problem. Its vocabulary — aggregates, value objects, domain services, bounded contexts — is used to justify six layers, a mapping tax between every layer, and models that are copies of database tables with getters. The useful parts are simpler and more concrete: name the concepts the business uses, put invariants where they cannot be bypassed, and keep the rules independent of the framework.
+
+This lesson is about the building blocks that pay for themselves in a Laravel application: entities, value objects, aggregates and domain services. It is also about the ones that do not, and when an Eloquent model is already the right answer.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Identify aggregates around invariants, not around tables.
+- Model value objects that make invalid states unrepresentable.
+- Keep domain rules independent of HTTP, Eloquent and the container.
+- Decide when a domain service is warranted.
+- Protect aggregate boundaries in transactions.
+- Avoid the anemic-model and the mapping-tax extremes.
+
+## The real-world problem: the order total that drifted
+
+RetailOS stored order totals as a `total` column updated in seven places: the API, the admin panel, a scheduled reprice job, an import script, two report queries and a migration. Each computed the total slightly differently — one forgot tax, one rounded before applying a discount, one ignored shipping.
+
+The domain rule was simple: `total = sum(lines) - discounts + tax + shipping`, with rounding rules the finance team had documented. It lived nowhere. It was reimplemented wherever someone needed a number.
+
+A customer was overcharged by 0.02 on 40,000 orders because one path rounded at a different step. Finance noticed in a reconciliation, not in a test.
+
+The fix was a value object and an aggregate method:
+
+```php title="app/Domain/Orders/Money.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Orders;
+
+use InvalidArgumentException;
+
+final readonly class Money
+{
+    private function __construct(
+        public int $amount,
+        public string $currency,
+    ) {
+    }
+
+    public static function of(int $amount, string $currency): self
+    {
+        if (! preg_match('/^[A-Z]{3}$/', $currency)) {
+            throw new InvalidArgumentException("Invalid currency: {$currency}");
+        }
+
+        return new self($amount, $currency);
+    }
+
+    public function add(self $other): self
+    {
+        $this->assertSameCurrency($other);
+
+        return new self($this->amount + $other->amount, $this->currency);
+    }
+
+    public function subtract(self $other): self
+    {
+        $this->assertSameCurrency($other);
+
+        return new self($this->amount - $other->amount, $this->currency);
+    }
+
+    public function multiplyByBasisPoints(int $bps): self
+    {
+        return new self(intdiv($this->amount * $bps, 10_000), $this->currency);
+    }
+
+    private function assertSameCurrency(self $other): void
+    {
+        if ($this->currency !== $other->currency) {
+            throw new InvalidArgumentException('Currency mismatch.');
+        }
+    }
+}
+```
+
+```php title="app/Domain/Orders/Order.php (excerpt)"
+public function total(): Money
+{
+    $subtotal = array_reduce(
+        $this->lines,
+        fn (Money $carry, OrderLine $line) => $carry->add($line->lineTotal()),
+        Money::of(0, $this->currency),
+    );
+
+    $discounted = $subtotal->subtract($this->discountTotal());
+
+    return $discounted
+        ->add($this->tax->applyTo($discounted))
+        ->add($this->shipping);
+}
+```
+
+Now there is one implementation. Every caller asks the aggregate.
+
+<Callout variant="insight" title="Invariants need one home">
+  A domain rule reimplemented in seven places is seven rules. The aggregate exists to make the rule impossible to bypass: all writes go through a method that enforces it.
+</Callout>
+
+## Entities and value objects
+
+An **entity** has identity that persists through change. An order stays the same order when its status changes. A **value object** has no identity; it is defined by its values, and two with equal values are equal. Money, an address, an email, a date range and a currency code are value objects.
+
+| Concept | Kind | Why |
+| --- | --- | --- |
+| Order | Entity | Identity persists; status changes |
+| OrderLine | Entity (within order) | Identity, but only meaningful in the order |
+| Money | Value object | Equal by amount and currency |
+| Address | Value object | Equal by fields |
+| Email | Value object | Validated at construction |
+| Status | Enum / value | A fixed set of states |
+
+Value objects earn their keep when they:
+
+- **Validate on construction.** An `Email` that cannot exist in an invalid state.
+- **Encapsulate arithmetic.** `Money` with currency-safe add and subtract.
+- **Remove primitive obsession.** A `DateRange` with `contains()` instead of two loose dates.
+
+```php title="app/Domain/Shared/Email.php"
+final readonly class Email
+{
+    public string $value;
+
+    public function __construct(string $value)
+    {
+        if (! filter_var($value, FILTER_VALIDATE_EMAIL)) {
+            throw new InvalidArgumentException("Invalid email: {$value}");
+        }
+
+        $this->value = mb_strtolower($value);
+    }
+
+    public function equals(self $other): bool
+    {
+        return $this->value === $other->value;
+    }
+}
+```
+
+Do not value-object everything. A `ProductName` wrapping a string adds a class and a mapping without a rule. Add one when there is validation, formatting, arithmetic or a domain concept worth naming.
+
+## Aggregates
+
+An aggregate is a cluster of entities and value objects with one root and one consistency boundary. The root is the only entry point; outsiders hold a reference to the root, not to internals.
+
+For RetailOS:
+
+| Aggregate root | Contains | Invariant |
+| --- | --- | --- |
+| `Order` | lines, discounts | Total is consistent; status transitions are legal |
+| `StockItem` | balances | Available quantity never negative |
+| `PurchaseOrder` | lines, receipts | Cannot receive more than ordered |
+| `Invoice` | lines, payments | Paid amount never exceeds total |
+
+The boundary is chosen by the invariant, not by the table. A `StockItem` and an `Order` change in different transactions and for different reasons, so they are separate aggregates even though both touch inventory.
+
+```php title="app/Domain/Orders/Order.php"
+public function addLine(Product $product, int $quantity, Money $unitPrice): void
+{
+    if ($this->status !== OrderStatus::Draft) {
+        throw new DomainException('Cannot modify a submitted order.');
+    }
+
+    if ($quantity < 1) {
+        throw new DomainException('Quantity must be positive.');
+    }
+
+    $this->lines[] = OrderLine::create($product, $quantity, $unitPrice);
+}
+```
+
+Every mutation is a method that checks. There is no public setter for `lines`, no way to add a line without the status check.
+
+<Callout variant="warning" title="One transaction per aggregate">
+  An aggregate is a consistency boundary: it should be loadable and savable in one transaction. If saving it regularly requires writing to several unrelated tables, the boundary is drawn around the wrong concept.
+</Callout>
+
+## Aggregate references and eventual consistency
+
+Aggregates reference each other by identity, not by object. An `Order` holds a `stock_item_id`, not a `StockItem` with a mutable balance. When placing an order needs to reserve stock, that is a *separate operation* in a separate transaction, coordinated at the application layer.
+
+```text
+PlaceOrder
+  1. Load Order aggregate, validate lines and pricing.
+  2. Reserve stock (StockItem aggregate, own transaction or compensating action).
+  3. Persist Order as submitted.
+  4. If reservation fails, the order is not submitted.
+```
+
+This is where domain modelling meets concurrency, which Module 11 covers in depth. For now, the point is that a single transaction spanning many aggregates is a smell, not a goal.
+
+<FlowDiagram
+  title="From request to invariant"
+  steps={[
+    { title: "Load root", detail: "Fetch the aggregate by identity with its internals." },
+    { title: "Call a method", detail: "The method enforces the invariant and rejects invalid states." },
+    { title: "Persist the root", detail: "Save in one transaction; no partial writes to internals." },
+    { title: "Coordinate externally", detail: "Other aggregates change via actions and events, not shared transactions." },
+  ]}
+  caption="The root owns the rule. Everything outside the boundary is coordinated, not mutated."
+/>
+
+## Domain services
+
+A domain service is warranted when an operation is a genuine domain concept but belongs to no single entity:
+
+- Transferring money between two accounts (touches two aggregates).
+- Calculating a promotion across a cart and a customer tier.
+- Deciding whether a return is eligible across order, policy and time.
+
+It is stateless and expresses domain language. It is not a dumping ground for orchestration:
+
+```php title="app/Domain/Pricing/PromotionCalculator.php"
+final readonly class PromotionCalculator
+{
+    public function __construct(private DiscountRules $rules)
+    {
+    }
+
+    public function discountFor(Order $order, Customer $customer): Money
+    {
+        return $this->rules
+            ->applicableTo($order, $customer)
+            ->reduce(
+                fn (Money $carry, DiscountRule $rule) => $carry->add($rule->apply($order)),
+                Money::of(0, $order->currency()),
+            );
+    }
+}
+```
+
+Notice what is *not* here: HTTP, database, mail. It takes domain objects and returns a domain value. That is what makes it testable without booting Laravel.
+
+<Hint title="A domain service has no framework types in its signature">
+  If a method accepts a `Request`, returns a `JsonResponse`, or injects a `Mailer`, it is application code, not a domain service. Keep the domain signature in domain types.
+</Hint>
+
+## The anemic model trap and the mapping tax
+
+Two failure modes sit on opposite sides:
+
+**Anemic model.** Eloquent models with public setters and all logic in services. Invariants are enforced wherever someone remembers, so they are not enforced.
+
+**Mapping tax.** Separate domain objects and persistence models with mappers between them. Correct in principle, expensive in practice: every read maps rows to objects, every write maps back, and drift appears when the mapper is not updated.
+
+| Approach | Strength | Cost |
+| --- | --- | --- |
+| Eloquent as domain model | Fast, familiar, one representation | Framework types in domain; invariants in model |
+| Rich Eloquent + value objects | Pragmatic; rules in methods | Some domain depends on Eloquent |
+| Full DDD with mappers | Clean separation; testable core | Mapping code; drift; slower reads |
+
+A pragmatic middle for most Laravel applications: **keep Eloquent as the entity, move rules into methods and value objects, and isolate the parts of the domain that are genuinely complex** (pricing, eligibility, ledgers) into framework-free classes.
+
+<Callout variant="note" title="RetailOS's decision">
+  The order aggregate stays an Eloquent model with guarded mutations and value objects for money and status. Pricing and promotion eligibility live in framework-free services. The ledger, which has strict accounting invariants, gets a separate domain model because it is complex enough to justify the mapping.
+</Callout>
+
+## Testing the domain
+
+Domain tests need no HTTP and no database when the rules are pure:
+
+```php title="tests/Unit/Domain/OrderTest.php"
+<?php
+
+use App\Domain\Orders\Money;
+use App\Domain\Orders\Order;
+use App\Domain\Orders\OrderStatus;
+
+it('refuses to add a line to a submitted order', function () {
+    $order = Order::factory()->submitted()->make();
+
+    expect(fn () => $order->addLine($product, 1, Money::of(1000, 'EUR')))
+        ->toThrow(DomainException::class, 'Cannot modify a submitted order.');
+});
+
+it('computes a consistent total', function () {
+    $order = Order::factory()
+        ->withLine(quantity: 2, unitPrice: Money::of(500, 'EUR'))
+        ->withShipping(Money::of(300, 'EUR'))
+        ->make();
+
+    expect($order->total()->amount)->toBe(1300)
+        ->and($order->total()->currency)->toBe('EUR');
+});
+```
+
+A test that expresses the invariant is worth more than a test that asserts a controller returned 200.
+
+<Steps>
+  <Step title="List the invariants">
+    Write the rules in business language: totals are consistent, status transitions are legal, stock never goes negative.
+  </Step>
+  <Step title="Group by consistency">
+    Place each invariant in the aggregate that can enforce it in one transaction.
+  </Step>
+  <Step title="Name value objects">
+    For each primitive with a rule or arithmetic, add a value object that validates on construction.
+  </Step>
+  <Step title="Guard mutations">
+    Remove public setters; expose methods that check the state before changing it.
+  </Step>
+  <Step title="Isolate complex rules">
+    Move pricing, eligibility and ledgers into framework-free services.
+  </Step>
+  <Step title="Test the domain directly">
+    Unit-test invariants without HTTP or the database.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Eloquent as the domain model",
+      strengths: "Fast, familiar, one representation",
+      costs: "Framework types in rules; harder to test in isolation",
+      useWhen: "Most CRUD and moderate domains",
+    },
+    {
+      approach: "Rich model with value objects",
+      strengths: "Invariants enforced; expressive types",
+      costs: "Some mapping in casts; discipline required",
+      useWhen: "Domains with real rules but simple persistence",
+    },
+    {
+      approach: "Full DDD with mappers",
+      strengths: "Framework-free core; precise invariants",
+      costs: "Mapping code; drift; slower reads",
+      useWhen: "Complex, high-value domains like ledgers",
+    },
+    {
+      approach: "Domain services",
+      strengths: "Cross-aggregate rules in domain language",
+      costs: "Can become an orchestration dumping ground",
+      useWhen: "Genuine cross-entity rules",
+    },
+    {
+      approach: "Anemic models",
+      strengths: "Simple to write",
+      costs: "Invariants enforced nowhere consistently",
+      useWhen: "Never for domains with rules",
+    },
+  ]}
+  caption="Keep rules in one place, choose the smallest structure that enforces them, and isolate only the genuinely complex parts."
+/>
+
+## Common mistakes
+
+- **Aggregates drawn around tables.** The boundary should follow invariants.
+- **Public setters on an aggregate.** Invariants can be bypassed.
+- **Reimplementing a rule at each caller.** Seven totals, seven answers.
+- **Value-objecting every string.** Ceremony without a rule.
+- **A single transaction across many aggregates.** Coupling and lock contention.
+- **Domain services with framework types.** Not testable in isolation.
+- **Full mapping for a simple CRUD module.** Mapping tax without benefit.
+- **Anemic models with rules in services.** Invariants forgotten.
+- **Testing only through HTTP.** Slow and indirect.
+- **No domain language.** Code names that the business does not use.
+
+## Summary
+
+Entities have identity; value objects are defined by their values and validate on construction. Aggregates group entities around one invariant and expose guarded methods, not setters. References between aggregates are by identity, and consistency across them is coordinated rather than forced into one transaction. Domain services express cross-entity rules in domain language and stay free of framework types.
+
+Model only as much as the domain needs: a rich Eloquent model with value objects is often enough; reserve full mapping for the parts with strict, high-value invariants. The next lesson controls the dependency direction that keeps those domain rules from leaking into the framework.
+
+<KnowledgeCheck
+  question="How should an aggregate boundary be chosen?"
+  options={[
+    "Around a single database table.",
+    "Around an invariant that can be enforced in one transaction.",
+    "Around a controller.",
+    "Around each service class.",
+  ]}
+  answer={1}
+  explanation="Aggregates are consistency boundaries. The invariant decides what must change together, and therefore where the boundary belongs."
+/>
+
+<KnowledgeCheck
+  question="What distinguishes a value object from an entity?"
+  options={[
+    "Value objects are always immutable strings.",
+    "A value object has no identity and is equal to another with the same values.",
+    "Entities cannot have methods.",
+    "Value objects are stored in separate tables.",
+  ]}
+  answer={1}
+  explanation="Entities persist identity through change; value objects are defined entirely by their values, so two with equal values are interchangeable."
+/>
+
+<KnowledgeCheck
+  question="Why should aggregate references be by identity rather than by object?"
+  options={[
+    "Objects cannot be serialized.",
+    "It keeps each aggregate loadable and savable in one transaction, avoiding cross-aggregate writes.",
+    "Identity references use less memory.",
+    "It is required by Eloquent.",
+  ]}
+  answer={1}
+  explanation="Holding another aggregate by object encourages one large transaction. Identity references let each aggregate be consistent on its own and coordinated externally."
+/>
+
+<KnowledgeCheck
+  question="When is a domain service appropriate?"
+  options={[
+    "Whenever a controller needs help.",
+    "For a genuine domain rule that spans entities and belongs to no single one.",
+    "To wrap every Eloquent query.",
+    "To send emails.",
+  ]}
+  answer={1}
+  explanation="A domain service expresses cross-entity domain logic in domain language. It is stateless and free of HTTP, mail and persistence concerns."
+/>
+
+## Challenge
+
+<Challenge
+  title="Model the order aggregate"
+  deliverables={[
+    "A list of invariants for orders and stock.",
+    "A `Money` value object with currency-safe operations.",
+    "An `Order` aggregate with guarded mutations and no public setters.",
+    "A framework-free pricing service.",
+    "Unit tests for each invariant.",
+  ]}
+>
+  Take the order total rule and give it one home. Introduce value objects for money and status, move total computation into the aggregate, and remove every duplicate implementation you find. Write unit tests that prove an invalid state cannot be reached, then show how an Eloquent cast maps the value objects to columns.
+</Challenge>
+
+<Exercise title="Find the seven totals" difficulty="warm-up">
+  Search a codebase for every place a derived value such as a total is computed. Count the implementations and list where each lives. Identify the rule they should share.
+</Exercise>
+
+<Exercise title="Make an invalid state impossible" difficulty="applied">
+  Take a value that is currently a free-form string with rules, such as an email or a status, and replace it with a value object that validates on construction. Update callers and add a test that constructing an invalid value throws.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Entities have identity; value objects are defined by values.",
+    "Value objects validate on construction and encapsulate arithmetic.",
+    "Aggregates group entities around one invariant.",
+    "Guard mutations with methods; remove public setters.",
+    "Reference other aggregates by identity, not by object.",
+    "Domain services express cross-entity rules without framework types.",
+    "Choose the smallest model that enforces the rules.",
+    "Unit-test invariants without HTTP or the database.",
+  ]}
+/>
+
+## Further reading
+
+- Eric Evans: *Domain-Driven Design* — entities, value objects, aggregates
+- Vaughn Vernon: *Implementing Domain-Driven Design* — aggregate design rules
+- Martin Fowler: [Anemic domain model](https://martinfowler.com/bliki/AnemicDomainModel.html)
+- Martin Fowler: [Value object](https://martinfowler.com/bliki/ValueObject.html)
+- Laravel docs: [Custom casts](https://laravel.com/docs/eloquent-mutators#custom-casts)
+- Book: *Domain-Driven Design Distilled* by Vaughn Vernon

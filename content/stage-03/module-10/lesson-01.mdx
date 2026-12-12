@@ -1,0 +1,370 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+SOLID is the most quoted and least applied set of principles in software. It is taught as a folder taxonomy — controllers, services, repositories, interfaces — and then produces codebases where every class is behind three interfaces and nothing can be found. The principles are not a layout. They are heuristics for deciding where a change should be cheap.
+
+This lesson is about applying them to real Laravel code: recognising a responsibility that has grown too large, finding the seams where dependency inversion actually buys something, and resisting the abstraction that exists only to satisfy a diagram.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Recognise single-responsibility violations using the "reasons to change" test.
+- Apply open/closed and interface segregation where variation is real.
+- Invert dependencies only at genuine boundaries.
+- Spot Liskov violations in subclassed models and repositories.
+- Avoid speculative interfaces and premature abstraction.
+- Refactor a god controller into cohesive pieces.
+
+## The real-world problem: the OrderController that did everything
+
+RetailOS's `OrderController` started with four methods and grew to 1,400 lines. `store()` validated the request, checked inventory, reserved stock, applied pricing rules, created the order, sent a confirmation, queued a warehouse notification, wrote an audit entry and returned a resource. Every new requirement touched the same method, and every merge conflict happened in the same file.
+
+A well-meaning refactor introduced `OrderService`, `OrderRepositoryInterface`, `StockRepositoryInterface`, `PricingService`, `NotificationService` and a `OrderServiceProvider` that bound all of them. The controller shrank to three lines. The method moved, intact, into `OrderService::create()`, which was now 600 lines long and depended on six things. Nothing became easier to change; it became harder to find.
+
+The actual fix was not a layer. It was separating the *reasons to change*:
+
+- Validation belongs to a form request.
+- Stock reservation is its own operation with its own transaction.
+- Pricing is a pure function of a cart and a rule set.
+- Notification is an event listener.
+- The controller's only job is to coordinate and return.
+
+<Callout variant="insight" title="SOLID is about change, not folders">
+  Each principle answers "what happens when this thing changes?" If a refactor does not reduce the cost or blast radius of a likely change, it is ceremony. The folder layout is a symptom; the reasons to change are the cause.
+</Callout>
+
+## Single responsibility
+
+The useful test is not "does this class do one thing?" but "how many independent reasons does it have to change?" A controller that changes when the route changes, the validation changes, the pricing rule changes and the notification template changes has four reasons.
+
+| Candidate | Reasons to change | Verdict |
+| --- | --- | --- |
+| `OrderController` with validation, pricing, persistence and email | Route, rules, schema, template | Split |
+| `PriceCalculator` from a cart and rule set | Pricing rules only | Keep |
+| `User` model with auth, billing and profile | Auth, billing, profile | Split by concern |
+| `Order` aggregate enforcing invariants | Order rules only | Keep |
+
+The RetailOS refactor separated the reasons:
+
+```php title="app/Http/Controllers/Api/OrderController.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Controllers\Api;
+
+use App\Actions\PlaceOrder;
+use App\Http\Requests\StoreOrderRequest;
+use App\Http\Resources\OrderResource;
+
+final class OrderController
+{
+    public function store(StoreOrderRequest $request, PlaceOrder $placeOrder): OrderResource
+    {
+        $order = $placeOrder(
+            customer: $request->user(),
+            lines: $request->validated('lines'),
+        );
+
+        return OrderResource::make($order);
+    }
+}
+```
+
+`PlaceOrder` coordinates. Pricing is a pure class. Stock reservation is an action with its own transaction. The confirmation email is a listener. Each piece changes for one reason.
+
+## Open/closed and interface segregation
+
+Open/closed says software should be open to extension and closed to modification. In practice it means: when a new variant arrives, you add a class rather than editing a growing `switch`.
+
+```php
+// Before: every discount type edits this method.
+public function apply(Order $order): Money
+{
+    return match ($this->type) {
+        'percentage' => $order->subtotal()->multiply($this->value),
+        'fixed' => Money::of($this->value, $order->currency()),
+        'bogo' => $this->applyBogo($order),
+        // add another case here for every new promotion
+    };
+}
+```
+
+```php
+// After: a contract with one implementation per rule.
+interface DiscountRule
+{
+    public function apply(Order $order): Money;
+}
+
+final class PercentageDiscount implements DiscountRule { /* ... */ }
+final class FixedDiscount implements DiscountRule { /* ... */ }
+final class BuyOneGetOne implements DiscountRule { /* ... */ }
+```
+
+Interface segregation is the smaller cousin: do not force a class to implement methods it cannot meaningfully provide. A `Repository` interface with `find`, `findAll`, `paginate`, `search`, `upsert`, `bulkDelete` forces every implementation to stub what it does not need. Split it into `ReadsOrders` and `WritesOrders`.
+
+<Callout variant="warning" title="Do not create an interface for a single implementation">
+  An interface with one implementation and no test double is usually indirection without benefit. Add it when a second implementation is plausible, when you need to test at the boundary, or when a framework type must not cross into the domain.
+</Callout>
+
+## Dependency inversion at real seams
+
+Dependency inversion means high-level policy should not depend on low-level detail. The seam that matters in Laravel is usually a *volatile external dependency*:
+
+- A payment provider (Stripe, Adyen).
+- A file or object store (S3, local disk).
+- A mail or SMS gateway.
+- A clock, for testing time-dependent rules.
+
+Invert those. Keep the database behind Eloquent unless you have a specific reason.
+
+```php title="app/Contracts/PaymentGateway.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Contracts;
+
+use App\Domain\Payments\PaymentIntent;
+use App\Domain\Payments\PaymentResult;
+
+interface PaymentGateway
+{
+    public function authorize(PaymentIntent $intent): PaymentResult;
+}
+```
+
+```php title="app/Providers/AppServiceProvider.php (excerpt)"
+public function register(): void
+{
+    $this->app->bind(PaymentGateway::class, StripeGateway::class);
+}
+```
+
+Now the domain depends on the contract, the Stripe adapter depends on Stripe, and a fake implementation makes tests fast and deterministic. The seam is justified because the external service is volatile and expensive to call.
+
+<Hint title="Ask what actually varies">
+  Inversion pays when the implementation genuinely changes or must be faked: providers, clocks, filesystems, feature flags. It does not pay for a database that will never be swapped, or for a class whose only "variation" is a hypothetical.
+</Hint>
+
+## Liskov substitution
+
+Liskov says a subtype must be usable wherever the supertype is, without surprises. Two common violations in Laravel:
+
+- **Subclassing a model to change behaviour.** `PremiumUser extends User` that overrides `can()` to ignore policies surprises every caller.
+- **A repository implementation that throws on a method the interface promises to support.** The contract says `find()` returns `?Order`; an implementation that throws `ModelNotFoundException` breaks callers relying on `null`.
+
+Prefer composition over inheritance for behavioural variation. If `PremiumUser` has different billing, give it a `BillingProfile` rather than overriding a shared base.
+
+```php
+// Surprising: callers cannot reason about can().
+final class PremiumUser extends User
+{
+    public function can($ability, $arguments = []): bool
+    {
+        return true; // bypasses every policy
+    }
+}
+```
+
+<Callout variant="danger" title="Overriding authorization on a model is a privilege escalation">
+  A subclass that returns `true` from `can()` silently grants every ability whenever a `PremiumUser` is passed to a policy or a view. Model behaviour changes belong in policies, not in inheritance.
+</Callout>
+
+## Dependency injection without a framework fight
+
+Laravel's container resolves constructor dependencies. Use it for orchestration and boundaries, not as a reason to inject everything:
+
+```php
+final class PlaceOrder
+{
+    public function __construct(
+        private readonly PriceCalculator $pricing,
+        private readonly ReserveStock $reserveStock,
+        private readonly EventDispatcher $events,
+    ) {
+    }
+}
+```
+
+Three collaborators is a signal to check cohesion. If a class needs eight, it is probably doing too much. Method injection works too, and keeps constructors honest:
+
+```php
+public function store(StoreOrderRequest $request, PlaceOrder $placeOrder): OrderResource
+```
+
+<FlowDiagram
+  title="Applying SOLID with judgment"
+  steps={[
+    { title: "Name the reasons to change", detail: "Count independent axes: route, rules, schema, template, provider." },
+    { title: "Split by reason", detail: "One class per reason; move validation, pricing, notification out." },
+    { title: "Extend, do not branch", detail: "New variant becomes a new class behind a contract." },
+    { title: "Invert volatile seams", detail: "Payments, storage, time — not the database by default." },
+    { title: "Check substitutability", detail: "No subtype that surprises callers or bypasses policies." },
+    { title: "Stop when change is cheap", detail: "No interface without a second implementation or a test seam." },
+  ]}
+  caption="Each step is a question about future change. If the answer does not reduce cost, skip the abstraction."
+/>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Thin controller, action classes",
+      strengths: "Clear responsibility; easy to test",
+      costs: "More files to navigate",
+      useWhen: "Any non-trivial write operation",
+    },
+    {
+      approach: "Interfaces everywhere",
+      strengths: "Swappable implementations",
+      costs: "Indirection with one implementation; harder to trace",
+      useWhen: "Volatile boundaries or test seams only",
+    },
+    {
+      approach: "Inheritance for variation",
+      strengths: "Familiar; less code",
+      costs: "Surprising substitutions; policy bypass",
+      useWhen: "Rarely; prefer composition",
+    },
+    {
+      approach: "Fat model",
+      strengths: "Everything in one place",
+      costs: "Model changes for unrelated reasons; hard to test",
+      useWhen: "Small domains with stable rules",
+    },
+    {
+      approach: "Speculative abstraction",
+      strengths: "Feels future-proof",
+      costs: "Unused code; wrong abstraction is worse than none",
+      useWhen: "Never without two real cases",
+    },
+  ]}
+  caption="Split by reasons to change, invert volatile seams, and resist interfaces that exist only to look architectural."
+/>
+
+## Common mistakes
+
+- **Treating folders as SOLID.** Layers without responsibility boundaries.
+- **Moving a god method into a service.** The size follows the method.
+- **An interface per class.** Indirection with no variation.
+- **Injecting everything.** Constructors with eight dependencies hide low cohesion.
+- **Overriding authorization in a subclass.** Silent privilege escalation.
+- **Splitting before you understand the domain.** Boundaries guessed from a diagram.
+- **A repository for CRUD without a second data source.** Eloquent already is one.
+- **Ignoring Liskov in repository implementations.** Callers get exceptions the contract did not promise.
+- **Abstraction with no tests.** You cannot prove the seam works.
+- **Refactoring without measuring.** Complexity moves instead of shrinking.
+
+## Summary
+
+SOLID is a set of questions about change: how many reasons does this class have to change, where does variation genuinely occur, which boundaries are volatile enough to invert, and can every subtype stand in for its parent without surprising callers? Apply the answers to real code — a thin controller, a pure pricing function, an action with its own transaction, a listener for notification — rather than to a folder diagram.
+
+Invert external seams such as payment providers and clocks. Leave the database behind Eloquent until a concrete need appears. The next lesson goes deeper into modelling the domain itself: entities, value objects and the aggregates that protect invariants.
+
+<KnowledgeCheck
+  question="What is the most useful test for single responsibility?"
+  options={[
+    "The class has fewer than 100 lines.",
+    "The class has one independent reason to change.",
+    "The class has one public method.",
+    "The class lives in its own folder.",
+  ]}
+  answer={1}
+  explanation="Responsibility is about axes of change, not size. A class that changes for route, pricing, schema and template reasons has several responsibilities regardless of length."
+/>
+
+<KnowledgeCheck
+  question="When is dependency inversion genuinely justified?"
+  options={[
+    "For every class in the domain.",
+    "At volatile external seams such as payment providers, storage or clocks.",
+    "Whenever the database is used.",
+    "Only for controllers.",
+  ]}
+  answer={1}
+  explanation="Inversion pays when the implementation changes or must be faked. A boundary that will never vary adds indirection without benefit."
+/>
+
+<KnowledgeCheck
+  question="Why is `PremiumUser` overriding `can()` to return true dangerous?"
+  options={[
+    "It makes the class slower.",
+    "It silently bypasses every policy, granting all abilities to that user.",
+    "It prevents the class from being serialized.",
+    "It breaks dependency injection.",
+  ]}
+  answer={1}
+  explanation="Authorization belongs in policies. A subtype that always allows violates the substitutability principle and creates a privilege escalation."
+/>
+
+<KnowledgeCheck
+  question="What is wrong with an interface that has one implementation and no test seam?"
+  options={[
+    "It cannot be autoloaded.",
+    "It adds indirection without enabling variation or testing.",
+    "It violates the open/closed principle.",
+    "It prevents constructor injection.",
+  ]}
+  answer={1}
+  explanation="An interface earns its keep through a second implementation or a test double. Otherwise it is ceremony that makes the code harder to trace."
+/>
+
+## Challenge
+
+<Challenge
+  title="Refactor a god controller"
+  deliverables={[
+    "A list of the controller's independent reasons to change.",
+    "Validation extracted to a form request.",
+    "Write logic extracted to an action with a clear transaction boundary.",
+    "Pricing as a pure class and notification as a listener.",
+    "A thin controller that only coordinates and returns a resource.",
+  ]}
+>
+  Take a controller method that validates, prices, persists, notifies and audits. List each reason to change, extract each into a cohesive unit, and prove the behaviour is unchanged with tests written before the refactor. Then state which abstractions you deliberately did not introduce and why.
+</Challenge>
+
+<Exercise title="Count the reasons" difficulty="warm-up">
+  Pick three classes in a real codebase and list their independent reasons to change. Mark any with more than two. For one of them, propose the split without writing code.
+</Exercise>
+
+<Exercise title="Find the fake seam" difficulty="applied">
+  Find an interface in a codebase with exactly one implementation and no test double. Decide whether it should exist. If not, remove it and measure whether navigation and test setup improve.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "SOLID is about the cost of change, not folder layout.",
+    "Single responsibility is one independent reason to change.",
+    "Extend behind a contract when a new variant arrives; do not grow a switch.",
+    "Invert volatile external seams, not the database by default.",
+    "No interface without a second implementation or a test seam.",
+    "Subtypes must not surprise callers or bypass policies.",
+    "Split by reason, not by method size.",
+    "Abstraction without tests cannot be trusted.",
+  ]}
+/>
+
+## Further reading
+
+- Robert C. Martin: [The Principles of OOD](http://butunclebob.com/ArticleS.UncleBob.PrinciplesOfOod)
+- Martin Fowler: [Inversion of control](https://martinfowler.com/bliki/InversionOfControl.html)
+- Laravel docs: [Service container](https://laravel.com/docs/container)
+- Laravel docs: [Service providers](https://laravel.com/docs/providers)
+- Book: *Clean Architecture* by Robert C. Martin
+- Book: *A Philosophy of Software Design* by John Ousterhout — deep modules and complexity

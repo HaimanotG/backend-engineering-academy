@@ -1,0 +1,472 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Eloquent is a convenience layer over the query builder, which is a convenience layer over PDO. Each layer removes control in exchange for ergonomics. Most of the time that is a good trade. Sometimes it is not: the report needs a window function, the dashboard needs a conditional aggregate, the import needs a bulk upsert, and the ORM's model-centric API gets in the way.
+
+This lesson is about dropping a level deliberately. You will learn what the query builder returns, how to write complex SQL without losing parameter binding safety, and how to decide when a raw expression is clearer than an Eloquent chain.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Choose between Eloquent, the query builder and raw SQL.
+- Build joins, aggregates and subqueries with the query builder.
+- Use `selectRaw`, `whereRaw` and `orderByRaw` without opening an injection hole.
+- Recognize that the query builder bypasses Eloquent global scopes.
+- Test a complex query against realistic data.
+- Explain your SQL to a reviewer without translating from ORM methods.
+
+## The real-world problem: the report that leaked another tenant
+
+RetailOS has a nightly revenue report. It started as an Eloquent query with a tenant global scope. When the report grew complex — joins to refunds, a conditional sum, a grouping by month — a developer rewrote it with `DB::table()` because the fluent API was easier for the aggregate:
+
+```php
+$rows = DB::table('orders')
+    ->join('refunds', 'refunds.order_id', '=', 'orders.id')
+    ->selectRaw('date_trunc(\'month\', orders.created_at) as month, sum(orders.total_minor - refunds.amount_minor) as net')
+    ->groupByRaw('1')
+    ->get();
+```
+
+It ran, it was fast, and it was wrong. `DB::table()` has no global scopes, so the `where tenant_id = ?` clause disappeared. Every tenant's revenue was summed together, and the report was emailed to all of them.
+
+The fix was not to avoid the query builder. It was to make tenancy explicit at that layer:
+
+```php
+$rows = DB::table('orders')
+    ->where('orders.tenant_id', $tenantId)
+    ->join('refunds', 'refunds.order_id', '=', 'orders.id')
+    ->selectRaw('date_trunc(\'month\', orders.created_at) as month')
+    ->selectRaw('sum(orders.total_minor - refunds.amount_minor) as net')
+    ->groupByRaw('1')
+    ->orderByRaw('1')
+    ->get();
+```
+
+A second, smaller bug hid in the same query: `date_trunc('month', created_at)` used the session time zone, so orders near midnight on the first of the month landed in the previous month for some tenants. The report was correct for the default zone and wrong everywhere else. Explicit `AT TIME ZONE` fixed it.
+
+<Callout variant="insight" title="Abstraction layers drop guarantees">
+  Eloquent's global scopes, casts and events do not exist in the query builder. When you drop a level, you also drop the protections that lived there. Re-add the ones that matter explicitly.
+</Callout>
+
+## Three levels, three contracts
+
+<LayerDiagram
+  title="Choosing the level"
+  layers={[
+    {
+      title: "Eloquent",
+      detail: "models, relations, events, casts",
+      items: ["CRUD on aggregates", "relationship traversal", "model invariants"],
+    },
+    {
+      title: "Query builder",
+      detail: "fluent SQL, stdClass rows",
+      items: ["reports", "joins and aggregates", "bulk operations"],
+    },
+    {
+      title: "Raw SQL",
+      detail: "DB::select, DB::statement",
+      items: ["window functions", "CTEs", "vendor-specific features"],
+    },
+  ]}
+  caption="Use the highest level that expresses the query clearly. Drop down when the level above hides the shape or the cost."
+/>
+
+| Level | Returns | Good for | Costs |
+| --- | --- | --- | --- |
+| Eloquent | Model instances | Aggregate CRUD, relationships | Hydration, hidden SQL, global scopes |
+| Query builder | `stdClass` rows | Reports, joins, bulk writes | No casts, no scopes, no events |
+| Raw SQL | Arrays/`stdClass`/scalars | CTEs, window functions, `ON CONFLICT` | Manual binding, no portability |
+
+The query builder is not "less safe" by design. It is less opinionated. Parameters are still bound, identifiers are still quoted, and the SQL is still sent through PDO. What you lose is the model layer's automatic behavior.
+
+## What the query builder returns
+
+```php
+$rows = DB::table('products')
+    ->where('tenant_id', $tenantId)
+    ->orderBy('name')
+    ->get();
+
+// $rows is a Collection of stdClass, not Product models.
+$rows->first()->price_minor; // int|string, no cast applied
+```
+
+Rows are `stdClass`. There are no casts, no accessors, no relationships, no `save()`. That is the point: you get exactly the columns you selected, with driver-native types. If the report needs minor units as integers, cast them at the edge or in the select.
+
+```php
+$rows = DB::table('products')
+    ->select('id', 'sku', 'price_minor')
+    ->where('tenant_id', $tenantId)
+    ->get()
+    ->map(fn (object $row) => [
+        'id' => (int) $row->id,
+        'sku' => $row->sku,
+        'price' => Money::ofMinor((int) $row->price_minor, 'USD'),
+    ]);
+```
+
+For a read-only projection, a small DTO is often clearer than a model. It documents exactly what the query returns and prevents code from assuming relationships that were never loaded.
+
+## Joins and aggregates
+
+The query builder's fluent API is at its best with joins and aggregates:
+
+```php
+$rows = DB::table('purchase_orders as o')
+    ->join('suppliers as s', 's.id', '=', 'o.supplier_id')
+    ->leftJoin('purchase_order_lines as l', 'l.purchase_order_id', '=', 'o.id')
+    ->where('o.tenant_id', $tenantId)
+    ->whereBetween('o.created_at', [$from, $to])
+    ->groupBy('o.id', 'o.reference', 's.name')
+    ->select([
+        'o.id',
+        'o.reference',
+        's.name as supplier',
+    ])
+    ->selectRaw('count(l.id) as line_count')
+    ->selectRaw('coalesce(sum(l.quantity * l.unit_cost_minor), 0) as total_minor')
+    ->havingRaw('count(l.id) > 0')
+    ->orderByDesc('total_minor')
+    ->get();
+```
+
+A few rules that prevent common errors:
+
+- **Alias every table** and qualify every column. Ambiguous `id` columns are the most common join bug.
+- **Group by every non-aggregated selected column.** PostgreSQL enforces this; MySQL may not, which hides the error until you migrate.
+- **`leftJoin` plus `count(l.id)`** counts matched lines, not orders. `count(*)` would count the null-extended row as one.
+- **`coalesce` aggregates** so an order with no lines yields 0, not null.
+
+## Raw expressions with bindings
+
+`selectRaw`, `whereRaw`, `orderByRaw` and `havingRaw` accept bindings as a second argument. Use them:
+
+```php
+// Safe: the value is bound.
+->whereRaw('orders.created_at >= ?', [$from])
+
+// Unsafe: string interpolation into SQL.
+->whereRaw("orders.created_at >= '{$from}'")
+```
+
+The unsafe version is not theoretical. If `$from` comes from a query parameter and is not validated as a date, it is an injection point. Even when it is validated, interpolation breaks on quotes and time zones.
+
+Bindings work in `selectRaw` too:
+
+```php
+->selectRaw('sum(case when status = ? then total_minor else 0 end) as paid_minor', ['paid'])
+```
+
+Never put an identifier — a table or column name — in a binding. Bindings are values, not identifiers. If an identifier must be dynamic, allow-list it:
+
+```php
+$allowed = ['created_at', 'total_minor', 'reference'];
+$column = in_array($request->query('sort'), $allowed, true)
+    ? $request->query('sort')
+    : 'created_at';
+
+$query->orderBy($column, $request->query('dir') === 'asc' ? 'asc' : 'desc');
+```
+
+<Callout variant="danger" title="`DB::raw` takes no bindings">
+  `DB::raw()` inserts the string verbatim. It is safe only for expressions you wrote, never for interpolated user input. When you need a value inside a raw expression, use the binding argument of the surrounding `*Raw` method.
+</Callout>
+
+## Subqueries and existence checks
+
+The query builder supports subqueries as values:
+
+```php
+$latestPrice = DB::table('price_history')
+    ->select('price_minor')
+    ->whereColumn('price_history.product_id', 'products.id')
+    ->orderByDesc('effective_at')
+    ->limit(1);
+
+$products = DB::table('products')
+    ->where('tenant_id', $tenantId)
+    ->select('id', 'sku', 'name')
+    ->selectSub($latestPrice, 'current_price_minor')
+    ->get();
+```
+
+`whereExists` and `whereNotExists` map directly to SQL and are often clearer than `whereIn` with a large list:
+
+```php
+$products = DB::table('products')
+    ->where('tenant_id', $tenantId)
+    ->whereExists(function ($query) {
+        $query->select(DB::raw(1))
+            ->from('stock_movements')
+            ->whereColumn('stock_movements.product_id', 'products.id')
+            ->where('stock_movements.occurred_at', '>=', now()->subDays(30));
+    })
+    ->get();
+```
+
+`whereIn` with a subquery is also supported: `->whereIn('id', $subquery)`. Choose the form that reads closest to the question you are asking.
+
+## When SQL is clearer
+
+Some queries are worse in every fluent API. Window functions, recursive CTEs and vendor-specific clauses are the usual cases:
+
+```php
+$rows = DB::select(
+    <<<'SQL'
+    select
+        id,
+        sku,
+        name,
+        price_minor,
+        row_number() over (partition by supplier_id order by price_minor desc) as price_rank
+    from products
+    where tenant_id = ?
+      and deleted_at is null
+    SQL,
+    [$tenantId],
+);
+```
+
+That is readable in one screen. The equivalent builder chain is longer, harder to review, and no safer. Raw SQL is a legitimate choice when the query is the specification.
+
+<Callout variant="note" title="Raw SQL is still parameterized">
+  `DB::select($sql, $bindings)` and `DB::statement($sql, $bindings)` bind parameters. Writing raw SQL does not mean concatenating strings. It means writing the statement yourself and passing values separately.
+</Callout>
+
+## Reading the generated SQL
+
+Before optimizing, see what was generated:
+
+```php
+$query = DB::table('orders')->where('tenant_id', $tenantId);
+
+dump($query->toSql(), $query->getBindings());
+```
+
+`toSql()` shows the statement with `?` placeholders; `getBindings()` shows the values. For an Eloquent query, `->toSql()` works the same way. For a query that has already run, `DB::listen` captures the SQL and timing:
+
+```php
+DB::listen(function ($query) {
+    if ($query->time > 100) {
+        logger()->warning('Slow query', [
+            'sql' => $query->sql,
+            'bindings' => $query->bindings,
+            'ms' => $query->time,
+        ]);
+    }
+});
+```
+
+<Hint title="`dd()` the query, not the result">
+  A common debugging mistake is dumping the result and guessing why it is wrong. Dump the SQL and bindings first. Most query bugs are visible in the statement: a missing `where`, a `leftJoin` where an `innerJoin` was intended, or a `groupBy` that omits a column.
+</Hint>
+
+## Testing a complex query
+
+Complex queries deserve tests with realistic data, because that is where the bugs live:
+
+```php title="tests/Feature/Reports/RevenueReportTest.php"
+<?php
+
+use Illuminate\Support\Facades\DB;
+
+it('sums net revenue per month for one tenant only', function () {
+    $tenant = tenant();
+    $other = tenant();
+
+    order($tenant, totalMinor: 10_000, createdAt: '2026-01-15');
+    order($tenant, totalMinor: 5_000, createdAt: '2026-02-10');
+    refund($tenant, amountMinor: 1_000, orderCreatedAt: '2026-01-15');
+    order($other, totalMinor: 99_000, createdAt: '2026-01-15');
+
+    $rows = app(RevenueReport::class)->forTenant($tenant->id);
+
+    expect($rows)->toHaveCount(2)
+        ->and($rows[0]->month)->toStartWith('2026-01')
+        ->and((int) $rows[0]->net)->toBe(9_000);
+});
+```
+
+The cross-tenant fixture is the important one. It fails the moment the explicit `where` is removed.
+
+<Steps>
+  <Step title="Write the question in SQL">
+    Start from the result you need: columns, filters, grouping, ordering. Do not start from an Eloquent model.
+  </Step>
+  <Step title="Choose the lowest sufficient level">
+    Eloquent for aggregates, query builder for reports and joins, raw SQL for window functions and CTEs.
+  </Step>
+  <Step title="Add tenancy and soft-delete filters explicitly">
+    The query builder has no global scopes. Re-add every filter Eloquent would have applied.
+  </Step>
+  <Step title="Bind every value">
+    Use the second argument of `*Raw` methods. Allow-list dynamic identifiers.
+  </Step>
+  <Step title="Dump the SQL and read it">
+    Confirm the joins, filters and grouping match the question before running it on production-sized data.
+  </Step>
+  <Step title="Test with a cross-tenant fixture">
+    A test that only has one tenant cannot catch a missing scope.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Eloquent models",
+      strengths: "Casts, relationships, events, readable CRUD",
+      costs: "Hydration, hidden SQL, global scopes you must remember",
+      useWhen: "Writing and reading aggregates",
+    },
+    {
+      approach: "Query builder",
+      strengths: "Explicit SQL shape, no hydration, good for joins",
+      costs: "No casts or scopes; `stdClass` rows",
+      useWhen: "Reports, dashboards and bulk writes",
+    },
+    {
+      approach: "Raw SQL with bindings",
+      strengths: "Full SQL expressiveness; readable for complex statements",
+      costs: "Manual maintenance; less portable across databases",
+      useWhen: "Window functions, CTEs, vendor features",
+    },
+    {
+      approach: "String-interpolated raw SQL",
+      strengths: "Short to write",
+      costs: "Injection risk and quoting bugs",
+      useWhen: "Never",
+    },
+    {
+      approach: "DTO projection",
+      strengths: "Explicit contract for read models",
+      costs: "An extra class and mapping",
+      useWhen: "Reports consumed by multiple callers",
+    },
+  ]}
+  caption="Pick the level that makes the query obvious. Safety comes from bindings and tests, not from the abstraction's name."
+/>
+
+## Common mistakes
+
+- **Using `DB::table()` and forgetting tenancy.** Global scopes do not apply.
+- **Forgetting soft-delete filters.** The query builder sees trashed rows.
+- **Interpolating values into `whereRaw`.** Injection and quoting bugs.
+- **Binding identifiers.** `order by ?` orders by a constant string, not a column.
+- **`count(*)` after a `leftJoin`.** Null-extended rows inflate the count.
+- **Grouping by fewer columns than selected.** PostgreSQL rejects it; MySQL hides it.
+- **Assuming query builder rows are cast.** They are `stdClass` with driver types.
+- **Optimizing without `toSql()`.** You cannot tune a query you have not read.
+- **Testing with a single tenant.** The missing filter passes.
+- **Writing a 40-line fluent chain for a 10-line SQL statement.** Raw SQL is allowed.
+
+## Summary
+
+The query builder is the right tool when the query shape matters more than the model graph. It returns plain rows, applies no global scopes and fires no events, so every filter and cast must be explicit. Joins, aggregates, subqueries and existence checks are all expressible; raw SQL is the tool for window functions, CTEs and vendor features.
+
+Bind every value, allow-list every dynamic identifier, and dump the generated SQL before trusting it. Then test with realistic, multi-tenant data, because the failures that matter are the filters you forgot, not the syntax you got right. The next lesson returns to Eloquent to make recurring behavior — casts and scopes — reusable and safe.
+
+<KnowledgeCheck
+  question="You replace an Eloquent query with `DB::table('orders')`. Which protection disappears by default?"
+  options={[
+    "Parameter binding, so the query becomes injectable.",
+    "Eloquent global scopes, such as tenancy and soft deletes.",
+    "The database transaction, so the query auto-commits.",
+    "Column quoting, so reserved words stop working.",
+  ]}
+  answer={1}
+  explanation="The query builder still binds parameters and quotes identifiers. What it does not do is apply model global scopes, which is how a tenant filter silently disappears."
+/>
+
+<KnowledgeCheck
+  question="Which call is safe when `$from` comes from a request query string?"
+  options={[
+    "`->whereRaw(\"created_at >= '{$from}'\")`",
+    "`->whereRaw('created_at >= ?', [$from])`",
+    "`->whereRaw('created_at >= ' . $from)`",
+    "`->where(DB::raw(\"created_at >= '$from'\"))`",
+  ]}
+  answer={1}
+  explanation="The binding argument sends the value separately from the SQL. The other three interpolate or concatenate user input into the statement."
+/>
+
+<KnowledgeCheck
+  question="Why does `count(*)` overstate results after a `leftJoin` to lines?"
+  options={[
+    "`count(*)` ignores nulls in the joined table.",
+    "An order with no lines still produces one null-extended row, which is counted.",
+    "`count(*)` counts distinct orders only.",
+    "PostgreSQL always counts the outer table twice.",
+  ]}
+  answer={1}
+  explanation="A left join keeps unmatched parent rows with nulls on the right side. Counting `l.id` counts only matched lines; counting `*` counts the null-extended row as one."
+/>
+
+<KnowledgeCheck
+  question="When is raw SQL a better choice than a long fluent chain?"
+  options={[
+    "Whenever the query has more than two joins.",
+    "When the statement uses window functions, CTEs or vendor-specific syntax.",
+    "When you want to avoid parameter binding.",
+    "When the table has no Eloquent model.",
+  ]}
+  answer={1}
+  explanation="Raw SQL is clearest for constructs the builder expresses awkwardly. It should still use bindings, and the join count alone is not the criterion."
+/>
+
+## Challenge
+
+<Challenge
+  title="Rebuild the revenue report at the right level"
+  deliverables={[
+    "A report class that returns typed rows for one tenant and one date range.",
+    "A cross-tenant test proving the filter cannot be removed silently.",
+    "A short note explaining why you chose the query builder or raw SQL.",
+  ]}
+>
+  Take the RetailOS revenue report described in this lesson. Implement it three ways: an Eloquent chain, a query builder query and a raw SQL statement. Measure the query count, the hydrated object count and the readability of each. Choose one for production, and document the explicit filters it needs because it no longer benefits from model scopes.
+</Challenge>
+
+<Exercise title="Find the hidden scope" difficulty="warm-up">
+  Pick an existing Eloquent query in a codebase you know. Rewrite it with `DB::table()` and list every behavior the Eloquent version provided implicitly: global scopes, casts, soft-delete filtering, accessors. Add the ones that affect correctness, and write a test that fails when one is removed.
+</Exercise>
+
+<Exercise title="Make the sort safe" difficulty="applied">
+  An endpoint accepts `?sort=` and `?dir=` and passes them to `orderBy()`. Write the allow-list validation, handle an unknown direction, and add tests for a valid column, an invalid column and an attempted injection string. Explain why binding cannot be used for identifiers.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Eloquent, the query builder and raw SQL are levels with different guarantees.",
+    "The query builder returns `stdClass` rows: no casts, scopes or events.",
+    "Dropping to `DB::table()` drops global scopes such as tenancy and soft deletes.",
+    "Use bindings for values and allow-lists for identifiers.",
+    "`leftJoin` with `count(*)` overcounts; count the joined key instead.",
+    "Raw SQL with bindings is the clearest tool for window functions and CTEs.",
+    "Dump `toSql()` and bindings before optimizing or debugging a query.",
+    "Test complex queries with multi-tenant, realistic fixtures.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Query builder](https://laravel.com/docs/queries) — joins, aggregates, raw expressions
+- Laravel docs: [Database](https://laravel.com/docs/database) — `DB::select`, `DB::statement`, listening for queries
+- PostgreSQL docs: [SELECT](https://www.postgresql.org/docs/current/sql-select.html), [window functions](https://www.postgresql.org/docs/current/tutorial-window.html)
+- PostgreSQL docs: [WITH queries (CTEs)](https://www.postgresql.org/docs/current/queries-with.html)
+- OWASP: [SQL injection prevention](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html)
+- Book: *SQL Performance Explained* by Markus Winand — reading and shaping statements

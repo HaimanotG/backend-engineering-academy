@@ -1,0 +1,523 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Once authentication works, the temptation is to treat it as the architecture. A `user_id` on every table, an `organization_id` on the user, a session value for the active workspace. It holds until a person joins a second organization, a job runs without a session, or a support engineer needs to act across tenants.
+
+This lesson is about the seams: where authentication ends, where tenancy begins, and how to keep them from leaking into each other. The target is a request pipeline where identity is proven once, context is resolved per request, and every query is scoped by a value that was verified rather than assumed.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Separate authentication, identity, tenancy and authorization in code.
+- Choose a tenant resolution strategy and justify it.
+- Order the middleware pipeline so context exists before it is used.
+- Keep tenant context out of mutable global state and queue payloads.
+- Design organization switching without cross-tab or cross-request leaks.
+- Plan for SSO and additional identity providers without rewriting authorization.
+
+## The real-world problem: the export that read the wrong tenant
+
+RetailOS lets users switch organizations from a menu. The implementation updates a column:
+
+```php
+$user->update(['current_organization_id' => $organizationId]);
+```
+
+Every request then reads `auth()->user()->current_organization_id` to scope queries. It works in a single tab. Then three things happen:
+
+- A user with two tabs switches organization in one; the other tab's next request silently changes scope, and a form submitted from the first tab writes into the wrong organization.
+- A queued export captures no organization. The worker calls `auth()->user()`, which is null, falls back to the user's column, and exports whatever organization the user switched to most recently.
+- A support engineer impersonates a customer, and the audit log records the customer as the actor because the code reads the authenticated user rather than the impersonator.
+
+Each failure has the same root cause: tenant context is stored as durable user state and read implicitly. It is not part of the request, so it cannot be verified, serialized or audited.
+
+The fix is structural:
+
+1. Tenant context is a request-scoped object, set by middleware after verifying membership.
+2. Jobs receive the organization ID explicitly and resolve it in the worker.
+3. Switching organizations issues a new context — a redirect, a session update with a fresh CSRF token, or a new token — rather than mutating a shared column.
+4. Audit records both the actor and the effective identity during impersonation.
+
+<Callout variant="insight" title="Context is per request, not per user">
+  A user can belong to many organizations and act in one at a time. The active organization is a property of the request, like the locale or the authenticated guard — not a column that changes under other requests' feet.
+</Callout>
+
+## Four concerns, four owners
+
+<LayerDiagram
+  title="The identity stack"
+  layers={[
+    {
+      title: "Authentication",
+      detail: "proves the actor",
+      items: ["guard", "session or token", "MFA", "identity provider"],
+    },
+    {
+      title: "Identity",
+      detail: "the durable account",
+      items: ["user", "email", "external subject", "status"],
+    },
+    {
+      title: "Tenancy",
+      detail: "the effective context",
+      items: ["organization", "membership", "role", "request scope"],
+    },
+    {
+      title: "Authorization",
+      detail: "the decision",
+      items: ["policies", "gates", "abilities", "row filters"],
+    },
+  ]}
+  caption="Each layer answers a different question. Collapsing them produces columns that mean several things and middleware that does several jobs."
+/>
+
+A useful rule: **authorization never reads the session directly**. It receives a user and a context object. That makes policies testable without HTTP and prevents a stale session value from granting access.
+
+## Resolving the tenant
+
+| Strategy | Example | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| Path segment | `/organizations/acme/products` | Explicit, cacheable, easy to log | Longer URLs; every route needs the segment |
+| Subdomain | `acme.retailos.example` | Clean URLs; natural isolation | DNS/TLS complexity; local development friction |
+| Header | `X-Organization: 42` | Flexible for APIs | Easy to omit; clients must remember |
+| Token claim | `tenant_id` on the token | Bound to the credential | Re-issue to switch; one token per context |
+| Session value | `active_organization_id` | Convenient for web | Must be re-verified; cross-tab surprises |
+
+For a web application with multiple organizations per user, the path or subdomain is the clearest. For an API, a token claim is the strongest because the context is part of the credential and cannot be changed without a new token. A header is acceptable when paired with a membership check on every request.
+
+Whichever you choose, the resolution step must end with the same object:
+
+```php title="app/Support/TenantContext.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Support;
+
+use App\Models\Membership;
+use App\Models\Organization;
+
+final class TenantContext
+{
+    private ?Organization $organization = null;
+
+    private ?Membership $membership = null;
+
+    public function set(Organization $organization, Membership $membership): void
+    {
+        $this->organization = $organization;
+        $this->membership = $membership;
+    }
+
+    public function organization(): Organization
+    {
+        return $this->organization
+            ?? throw new \LogicException('Tenant context has not been resolved.');
+    }
+
+    public function membership(): Membership
+    {
+        return $this->membership
+            ?? throw new \LogicException('Tenant context has not been resolved.');
+    }
+
+    public function id(): int
+    {
+        return $this->organization()->id;
+    }
+
+    public function hasRole(string ...$roles): bool
+    {
+        return in_array($this->membership()->role, $roles, true);
+    }
+}
+```
+
+Register it as a scoped singleton so each request gets its own instance:
+
+```php title="app/Providers/AppServiceProvider.php (excerpt)"
+public function register(): void
+{
+    $this->app->scoped(TenantContext::class);
+}
+```
+
+`scoped()` matters under Octane and in long-running workers: a plain singleton would carry one request's tenant into the next.
+
+<Callout variant="danger" title="A singleton context leaks across requests">
+  Under PHP-FPM, a singleton dies with the request, so the bug is invisible. Under Octane or a queue worker, the container persists. A tenant-scoped singleton left over from request A becomes the context of request B. Use `scoped()` and reset explicitly in jobs.
+</Callout>
+
+## Ordering the pipeline
+
+<FlowDiagram
+  title="Request pipeline"
+  steps={[
+    { title: "Trusted host", detail: "Reject forged Host headers before generating URLs." },
+    { title: "Authenticate", detail: "Resolve the user from session or token." },
+    { title: "Resolve tenant", detail: "Load the organization and verify membership." },
+    { title: "Authorize", detail: "Policies and abilities use the user plus context." },
+    { title: "Handle", detail: "Queries read the tenant from the context object." },
+    { title: "Audit", detail: "Record actor, effective user and tenant." },
+  ]}
+  caption="Each step depends on the previous one. Tenancy before authorization; authorization before any tenant-scoped query."
+/>
+
+```php title="bootstrap/app.php (excerpt)"
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->trustHosts(at: ['retailos.example', '*.retailos.example']);
+
+    $middleware->group('tenant', [
+        \App\Http\Middleware\ResolveTenant::class,
+    ]);
+})
+```
+
+```php
+Route::middleware(['auth:sanctum', 'tenant'])->prefix('organizations/{organization}')
+    ->group(function () {
+        Route::get('/products', [ProductController::class, 'index']);
+    });
+```
+
+The `{organization}` route parameter can use route model binding with a tenant-safe key, but the middleware still verifies membership. Binding answers "does this organization exist?"; membership answers "may this user act in it?"
+
+## Organization switching
+
+Switching should create a new context, not mutate shared state:
+
+- **Path or subdomain:** switching is a navigation to a different URL. Nothing is stored; the next request resolves the new tenant from the URL.
+- **Session:** update the session value, regenerate the session ID and CSRF token, and redirect. Other tabs will use the new value on their next request, so forms must include the organization in their action or a hidden field to detect a mismatch.
+- **Token:** issue a new token scoped to the target organization. The old token continues to represent the old context until revoked.
+
+The cross-tab problem is real. A form that was rendered for organization A and submitted after the user switched to B must not write into B. Include the organization in the form and reject a mismatch:
+
+```php
+$request->validate([
+    'organization_id' => ['required', 'integer', Rule::in([$tenant->id()])],
+]);
+```
+
+For high-risk operations, require re-authentication rather than trusting a recent switch.
+
+<Callout variant="warning" title="Switching is a privilege change">
+  Regenerate the session and rotate the CSRF token when the active organization changes, just as you would on login. The user's effective permissions may be different in the new context.
+</Callout>
+
+## Jobs, commands and service accounts
+
+Background work has no session and often no authenticated user. Tenant context must be data, not ambient state:
+
+```php title="app/Jobs/ExportStockMovements.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Jobs;
+
+use App\Models\Organization;
+use App\Support\TenantContext;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+
+final class ExportStockMovements implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(
+        public readonly int $organizationId,
+        public readonly string $path,
+    ) {
+    }
+
+    public function handle(TenantContext $context): void
+    {
+        $organization = Organization::findOrFail($this->organizationId);
+        $context->set($organization, $organization->ownerMembership());
+
+        // Queries now read a verified context.
+    }
+}
+```
+
+The job carries the ID it needs. It does not read the user's "current" organization, because that value belongs to a different request. If the job runs on behalf of a user, carry the user ID too, and record it in the audit log.
+
+Service accounts are identities without a human. Give them their own user record, a scoped token, explicit memberships and an owner. Do not reuse an employee's account, because offboarding then breaks integrations silently.
+
+## Planning for SSO
+
+Adding an identity provider should not change your authorization model. Keep the local user as the durable identity and map the external subject to it:
+
+```sql
+ALTER TABLE users
+    ADD COLUMN external_id text,
+    ADD COLUMN identity_provider text;
+
+CREATE UNIQUE INDEX users_external_identity
+    ON users (identity_provider, external_id)
+    WHERE external_id IS NOT NULL;
+```
+
+- **Just-in-time provisioning** creates the user and membership on first login, with a default role and an approval step for privileged roles.
+- **Domain verification** prevents an attacker from claiming an email domain and receiving its users.
+- **Group mapping** maps provider groups to roles, but the mapping is configuration you own, not a value the provider can set arbitrarily.
+- **Break-glass access** keeps a local owner account with MFA for when the provider is down.
+
+<Callout variant="note" title="SSO changes authentication, not authorization">
+  The provider proves who the user is. It does not decide which organization they belong to or what they may do. Keep membership and roles in your system, and map provider claims into them deliberately.
+</Callout>
+
+## Auditing identity
+
+Every sensitive action should record:
+
+- The authenticated actor.
+- The effective user, when impersonating.
+- The organization and membership used.
+- The request ID and IP.
+- The decision, not just the outcome.
+
+```php
+Audit::record(
+    actor: $request->user(),
+    effectiveUser: $impersonated,
+    organizationId: $context->id(),
+    action: 'product.updated',
+    subject: $product,
+    requestId: $request->attributes->get('request_id'),
+);
+```
+
+Impersonation should be time-limited, require a reason, be visible in the UI, and never be available to support roles without an explicit grant.
+
+## Testing the architecture
+
+```php title="tests/Feature/Tenancy/TenantIsolationTest.php"
+<?php
+
+use App\Models\Organization;
+use App\Models\Product;
+use App\Models\User;
+
+it('does not expose another organization product', function () {
+    $user = User::factory()->create();
+    $own = Organization::factory()->withMember($user)->create();
+    $other = Organization::factory()->create();
+    $product = Product::factory()->for($other)->create();
+
+    $this->actingAs($user)
+        ->getJson("/organizations/{$own->slug}/products/{$product->id}")
+        ->assertNotFound();
+});
+
+it('rejects a header tenant the user does not belong to', function () {
+    $user = User::factory()->create();
+    Organization::factory()->withMember($user)->create();
+    $other = Organization::factory()->create();
+
+    $this->actingAs($user)
+        ->withHeader('X-Organization', (string) $other->id)
+        ->getJson('/api/v1/products')
+        ->assertForbidden();
+});
+
+it('resolves tenant context inside a queued job', function () {
+    $organization = Organization::factory()->create();
+
+    ExportStockMovements::dispatchSync($organization->id, 'exports/test.csv');
+
+    expect(app(TenantContext::class)->id())->toBe($organization->id);
+});
+```
+
+The header test is the important one: it proves tenant selection is authorized, not merely parsed.
+
+<Hint title="Test with two organizations, always">
+  A tenancy test with one organization cannot fail. Every isolation test needs a second organization that the user does not belong to, and an assertion that its data is unreachable.
+</Hint>
+
+<Steps>
+  <Step title="Inventory identity stores">
+    List every place the active organization is read: session, user column, header, route, token.
+  </Step>
+  <Step title="Introduce a context object">
+    Make it request-scoped and resolve it in one middleware after authentication.
+  </Step>
+  <Step title="Verify membership">
+    Never trust the identifier alone; check the user's membership on every request.
+  </Step>
+  <Step title="Move jobs to explicit context">
+    Serialize organization and actor IDs; resolve them in the worker.
+  </Step>
+  <Step title="Fix switching">
+    Treat it as a privilege change: new URL or new token, regenerate the session and CSRF token.
+  </Step>
+  <Step title="Add audit fields">
+    Record actor, effective user, organization, request ID and decision.
+  </Step>
+  <Step title="Prepare for SSO">
+    Add an external identity mapping now; keep roles and membership local.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Path or subdomain tenancy",
+      strengths: "Explicit, cacheable, easy to audit",
+      costs: "Longer routes or DNS/TLS work",
+      useWhen: "Web apps with multiple organizations",
+    },
+    {
+      approach: "Header tenancy",
+      strengths: "Flexible for APIs and clients",
+      costs: "Easy to omit or spoof if unverified",
+      useWhen: "APIs with a membership check",
+    },
+    {
+      approach: "Token-claim tenancy",
+      strengths: "Context is bound to the credential",
+      costs: "New token to switch; more tokens to manage",
+      useWhen: "Mobile and partner APIs",
+    },
+    {
+      approach: "User-column tenancy",
+      strengths: "Simple to read",
+      costs: "Cross-tab and cross-request leaks; breaks multi-org",
+      useWhen: "Never for shared accounts",
+    },
+    {
+      approach: "External identity provider",
+      strengths: "Central provisioning, MFA, lifecycle",
+      costs: "Mapping, break-glass access, provider outage",
+      useWhen: "Enterprise customers and SSO requirements",
+    },
+  ]}
+  caption="Make context explicit in the request, verify it against membership, and carry it as data into background work."
+/>
+
+## Common mistakes
+
+- **Storing the active organization on the user.** Cross-tab and cross-request leaks.
+- **Trusting a tenant header without checking membership.** Cross-tenant access.
+- **Reading `auth()->user()` in a job.** Null or stale context.
+- **A singleton `TenantContext` under Octane.** Context bleeds between requests.
+- **Switching organizations without regenerating the session.** Stale CSRF and context.
+- **Letting a form choose the organization.** The client controls the write target.
+- **Reusing an employee account for a service.** Offboarding breaks the integration.
+- **Letting an identity provider assign roles directly.** The provider becomes your authorization system.
+- **Auditing only the outcome.** You cannot reconstruct who acted as whom.
+- **Testing with one organization.** Isolation bugs stay hidden.
+
+## Summary
+
+Authentication proves the actor; tenancy decides the context; authorization decides the action. Keep them separate in code by resolving tenant context in middleware, verifying membership, and passing a request-scoped object to policies and queries. Never store the active organization as durable user state, and never read it implicitly in background work.
+
+Switching organizations is a privilege change: use a new URL or token, regenerate the session, and reject stale forms. Plan for SSO by keeping the local user as the durable identity and mapping external subjects into memberships and roles you control. Audit the actor, the effective user and the tenant, because in a multi-tenant system the most important question after an incident is "who did this as whom?"
+
+<KnowledgeCheck
+  question="Why is `users.current_organization_id` a poor place for tenant context?"
+  options={[
+    "It requires an extra join.",
+    "It is durable user state, so concurrent tabs and background jobs can read a context the request did not choose.",
+    "It cannot be indexed.",
+    "It conflicts with route model binding.",
+  ]}
+  answer={1}
+  explanation="Tenant context is per request. A user column changes under other requests and is meaningless in a worker without a session."
+/>
+
+<KnowledgeCheck
+  question="Which middleware order is correct?"
+  options={[
+    "Resolve tenant, authenticate, authorize.",
+    "Authenticate, resolve tenant and verify membership, authorize.",
+    "Authorize, authenticate, resolve tenant.",
+    "Resolve tenant, authorize, authenticate.",
+  ]}
+  answer={1}
+  explanation="You need the user before you can verify membership, and you need a verified context before authorization and tenant-scoped queries."
+/>
+
+<KnowledgeCheck
+  question="Why register `TenantContext` with `scoped()` rather than `singleton()`?"
+  options={[
+    "`scoped()` is faster.",
+    "A singleton persists across requests in Octane and queue workers, leaking one request's tenant into the next.",
+    "`singleton()` cannot be type-hinted.",
+    "`scoped()` enables caching.",
+  ]}
+  answer={1}
+  explanation="`scoped()` gives each request or job its own instance, which is what request context requires in long-running processes."
+/>
+
+<KnowledgeCheck
+  question="What should SSO change in your authorization model?"
+  options={[
+    "Roles should come directly from provider claims without mapping.",
+    "Nothing: authentication changes, but membership and roles remain local decisions.",
+    "Policies should be removed because the provider enforces access.",
+    "Tenant context should move into the provider.",
+  ]}
+  answer={1}
+  explanation="The provider proves identity. Membership, roles and authorization remain your system's responsibility, mapped deliberately from provider data."
+/>
+
+## Challenge
+
+<Challenge
+  title="Design the identity architecture"
+  deliverables={[
+    "A request pipeline diagram with authentication, tenant resolution, authorization and audit.",
+    "A schema for users, organizations, memberships and external identities.",
+    "A switching design that cannot leak across tabs or requests.",
+    "A queued-job contract that carries explicit context.",
+    "An SSO plan with JIT provisioning, role mapping and break-glass access.",
+  ]}
+>
+  RetailOS is adding enterprise customers who require SSO, users who belong to several organizations, and a support team that occasionally impersonates customers. Design the identity architecture end to end. Show where each concern lives, how tenant context is resolved and verified, what a job receives, and what the audit record contains.
+</Challenge>
+
+<Exercise title="Find the ambient context" difficulty="warm-up">
+  Search a codebase for every read of the active organization: session keys, user columns, headers, route parameters and token claims. List each location and whether it verifies membership. The unverified ones are the audit findings.
+</Exercise>
+
+<Exercise title="Break the cross-tab switch" difficulty="applied">
+  Reproduce the cross-tab problem: render a form for organization A, switch to B in another session, then submit the form. Observe where the write lands. Add an organization check to the form and a test that a mismatched submission is rejected.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Authentication, identity, tenancy and authorization are separate concerns.",
+    "Tenant context belongs to the request, not to a user column.",
+    "Resolve context after authentication and verify membership before use.",
+    "Register the context as `scoped()` so Octane and workers do not leak it.",
+    "Jobs carry organization and actor IDs explicitly.",
+    "Switching organizations is a privilege change; regenerate the session.",
+    "SSO changes authentication; membership and roles stay local.",
+    "Audit the actor, effective user and tenant for every sensitive action.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Authentication](https://laravel.com/docs/authentication) — guards and providers
+- Laravel docs: [Sanctum](https://laravel.com/docs/sanctum) — token and SPA modes
+- Laravel docs: [Octane and the container](https://laravel.com/docs/octane#dependency-injection-and-octane)
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization) — policies and gates
+- OWASP: [Authorization cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
+- Book: *Multi-Tenant Applications with Laravel* — tenancy patterns and trade-offs

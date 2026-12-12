@@ -1,0 +1,397 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+An API is the only part of a system you cannot deploy atomically with its consumers. You ship a change on Tuesday; the mobile app in the store ships when Apple and Google say so, the partner integrates on their quarterly cycle, and one internal script was last touched two years ago. Versioning is the discipline of changing the contract without a flag day.
+
+This lesson is about distinguishing a breaking change from an additive one, choosing a versioning scheme you can live with, and running a deprecation that clients can act on instead of discovering in an outage.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Classify a change as breaking or additive.
+- Compare URI, header and media-type versioning.
+- Evolve responses additively with feature flags and sunset headers.
+- Run a deprecation window with telemetry.
+- Detect breaking changes before release.
+- Decide when a new major version is genuinely necessary.
+
+## The real-world problem: the field that became required
+
+RetailOS added a required `supplier_id` to order creation and shipped it. The mobile app still sent orders without it and started failing with 422. The team's reasoning was reasonable: "we own the app, we will ship a fix." The app store review took nine days, and during that window every order from the mobile client failed.
+
+A second change was even quieter. A resource renamed `unit_price` to `price` to match the domain language. The API stayed "the same version". Three partner integrations silently read `null` and displayed zero-priced products for a week before anyone noticed.
+
+Neither change was malicious; both were breaking. The API had no mechanism to tell a partner that a field was going away, and no version boundary that would let the mobile app keep working while it waited for review.
+
+<Callout variant="insight" title="Breaking is about consumers, not intent">
+  A change is breaking if an existing client can stop working without changing its code. Renaming a field, removing a field, changing a type, tightening validation or changing an error code all qualify, even when they feel like improvements.
+</Callout>
+
+## Breaking versus additive
+
+| Change | Breaking? | Why |
+| --- | --- | --- |
+| Add an optional request field | No | Existing clients omit it |
+| Add a response field | No | Clients ignore unknown keys |
+| Add a new endpoint | No | Nothing calls it yet |
+| Rename a field | Yes | Clients read the old key |
+| Remove a field | Yes | Clients read `null` |
+| Change a type (`int` → `string`) | Yes | Parsers break |
+| Make an optional field required | Yes | Existing payloads rejected |
+| Change an error code | Yes | Clients branch on it |
+| Change pagination envelope | Yes | Parsers assume the old shape |
+| Add an enum value | Usually yes | Strict clients reject unknown values |
+
+Two subtle cases deserve their own rules:
+
+- **New enum values.** A client that validates `status in ('draft','submitted')` breaks when `'cancelled'` appears. Either version the enum change or document that clients must tolerate unknown values. The latter only works if you enforce it in your own clients.
+- **Changing validation to accept more.** Loosening validation is additive; tightening it is breaking. A new rule that rejects previously valid input is a breaking change even though no field moved.
+
+<Callout variant="warning" title="Adding a response field is additive only if clients ignore unknown keys">
+  Some clients use strict deserialization that fails on unexpected properties. Publish the rule — "clients must ignore unknown fields" — and test your own SDKs against it. Otherwise additive changes are breaking for exactly the clients that are hardest to update.
+</Callout>
+
+## Versioning schemes
+
+| Scheme | Example | Strengths | Costs |
+| --- | --- | --- | --- |
+| URI path | `/api/v1/orders` | Visible, cacheable, easy to route | URL churn; version in every link |
+| Custom header | `X-Api-Version: 2` | Clean URLs | Invisible; easy to omit |
+| Media type | `Accept: application/vnd.retailos.v2+json` | Semantically correct | Obscure; tooling friction |
+| Query parameter | `?version=2` | Simple to try | Pollutes caching; usually accidental |
+| No version | evolve in place | Fewer surfaces | Every change is breaking or risky |
+
+For most teams, URI versioning with a single major number is the pragmatic choice: `/api/v1`. It is visible in logs, trivially routeable, and does not require clients to change headers. Use it for **breaking** changes only; additive changes stay in `v1`.
+
+```php title="routes/api.php (excerpt)"
+Route::prefix('v1')->group(function () {
+    require __DIR__ . '/api/v1/orders.php';
+    require __DIR__ . '/api/v1/products.php';
+});
+
+Route::prefix('v2')->group(function () {
+    require __DIR__ . '/api/v2/orders.php';
+});
+```
+
+The `v1` and `v2` directories can share controllers and resources where behaviour is identical, and diverge only where it is not.
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "URI path versioning",
+      strengths: "Visible, cacheable, simple routing",
+      costs: "Version in every URL; client bookmarks",
+      useWhen: "Default for public and partner APIs",
+    },
+    {
+      approach: "Header versioning",
+      strengths: "Stable URLs",
+      costs: "Invisible; easy to forget; hard to test by hand",
+      useWhen: "APIs with strict URL stability requirements",
+    },
+    {
+      approach: "Media-type versioning",
+      strengths: "Semantically precise",
+      costs: "Poor tooling support; obscure",
+      useWhen: "Standards-heavy environments",
+    },
+    {
+      approach: "No explicit version",
+      strengths: "Fewer surfaces",
+      costs: "Every change is risky; no migration path",
+      useWhen: "Internal APIs with a single deployable client",
+    },
+  ]}
+  caption="Pick one scheme and apply it consistently. The scheme matters less than the discipline of classifying changes."
+/>
+
+## Additive evolution
+
+Most changes should never need a new version. Design responses so that adding is safe:
+
+- **Return objects, not positional arrays.** A new key is ignorable; a new array element shifts positions.
+- **Prefer nullable optional fields over required ones.** Adding an optional field is additive.
+- **Never reuse a field name for a different meaning.** Deprecate and add a new one.
+- **Keep error codes stable.** Add new codes; do not rename existing ones.
+
+```json
+{
+  "data": {
+    "id": "o_0192...",
+    "status": "submitted",
+    "submitted_at": "2026-02-01T10:00:00Z",
+    "estimated_delivery": null
+  }
+}
+```
+
+`estimated_delivery` was added in a minor release. Clients that ignore it keep working; clients that use it opt in. No version bump.
+
+<Hint title="Add before you remove">
+  To rename `unit_price` to `price`, add `price` first, keep `unit_price` populated, announce the deprecation, and remove `unit_price` only after the window closes. Clients migrate at their pace; the contract stays valid throughout.
+</Hint>
+
+## Deprecation windows
+
+A deprecation is a scheduled breaking change. Run it like one:
+
+1. **Announce** with a date. Publish it in the changelog and email integration owners.
+2. **Signal in-band.** Return `Deprecation` and `Sunset` headers on affected responses:
+
+```http
+Deprecation: Sun, 01 Jun 2026 00:00:00 GMT
+Sunset: Sun, 01 Sep 2026 00:00:00 GMT
+Link: <https://docs.retailos.example/migrate/price>; rel="deprecation"
+```
+
+3. **Measure usage.** Track calls to the deprecated field or endpoint, by client and API key. You cannot deprecate safely without telemetry.
+4. **Warn, then enforce.** Log warnings for a period, then start returning the new shape. Keep the old behaviour until the sunset date.
+5. **Remove and record.** Delete the code, update the changelog, and note the removal in the version history.
+
+```php title="app/Http/Middleware/FlagDeprecatedFields.php (excerpt)"
+public function handle(Request $request, Closure $next): Response
+{
+    $response = $next($request);
+
+    if ($this->usesDeprecatedField($request)) {
+        $response->headers->set('Deprecation', 'Sun, 01 Jun 2026 00:00:00 GMT');
+        $response->headers->set('Sunset', 'Sun, 01 Sep 2026 00:00:00 GMT');
+    }
+
+    return $response;
+}
+```
+
+`Deprecation` and `Sunset` are standard headers (RFC 8594 and RFC 9745). A client that inspects headers learns about the change without reading release notes.
+
+## Telemetry before removal
+
+You cannot remove what you cannot see. Instrument the deprecated path:
+
+```php
+Log::channel('deprecations')->info('deprecated.field', [
+    'field' => 'unit_price',
+    'endpoint' => $request->path(),
+    'client' => $request->user()?->id,
+    'api_key' => $request->attributes->get('token_id'),
+]);
+```
+
+Then aggregate by client. A deprecation with zero remaining callers can be removed early; one with an active partner needs a conversation, not a deadline that passes silently.
+
+<Callout variant="danger" title="Removing without telemetry is guessing">
+  Teams often believe "nobody uses that field" and remove it. The one caller is usually the partner whose integration generates the most revenue. Measure first, then remove.
+</Callout>
+
+## Detecting breaking changes in CI
+
+Two practical layers:
+
+- **Schema diffing.** Generate the OpenAPI spec on every pull request and diff it against the published one. Flag removed paths, removed properties, type changes, new required fields and changed enums.
+- **Contract tests.** Consumers keep tests against the API. When the contract changes, the consumer's test fails before the producer ships.
+
+```bash
+# Example: fail the build on a breaking OpenAPI diff
+npx oasdiff breaking \
+  openapi/published.json \
+  openapi/generated.json \
+  --fail-on ERR
+```
+
+Combine this with a reviewer rule: a breaking diff requires an explicit label, a sunset date and a version bump, or it does not merge.
+
+<FlowDiagram
+  title="Shipping a contract change"
+  steps={[
+    { title: "Classify", detail: "Breaking or additive? Use the checklist, not intuition." },
+    { title: "Additive path", detail: "Add optional fields, keep old ones, ship in the current version." },
+    { title: "Breaking path", detail: "New major version or a deprecation window with a date." },
+    { title: "Signal", detail: "Deprecation and Sunset headers, changelog and owner emails." },
+    { title: "Measure", detail: "Telemetry by client; confirm the old path is unused." },
+    { title: "Remove", detail: "Delete code, update docs, record the removal." },
+  ]}
+  caption="Breakage is scheduled, signalled and measured. Nothing disappears without a date and a telemetry check."
+/>
+
+## When a new major version is justified
+
+A new `v2` is expensive: two surfaces to maintain, two test suites, two documentation sets. Reserve it for changes that cannot be additive:
+
+- A fundamentally different resource model (for example, orders split into orders and fulfilments).
+- Removal of a large deprecated surface after the window.
+- A change to authentication or error semantics that affects every endpoint.
+- A new tenancy model that changes identifiers.
+
+For everything else, evolve `v1` additively. The goal is not to have many versions; it is to change the contract without a flag day.
+
+## Testing version behaviour
+
+```php title="tests/Feature/Api/VersioningTest.php"
+<?php
+
+it('keeps the deprecated field populated until sunset', function () {
+    $order = Order::factory()->create();
+
+    $this->getJson("/api/v1/orders/{$order->id}")
+        ->assertOk()
+        ->assertJsonPath('data.price', $order->unit_price)
+        ->assertJsonPath('data.unit_price', $order->unit_price);
+});
+
+it('returns the new shape in v2 without the deprecated field', function () {
+    $order = Order::factory()->create();
+
+    $this->getJson("/api/v2/orders/{$order->id}")
+        ->assertOk()
+        ->assertJsonPath('data.price', $order->unit_price)
+        ->assertJsonMissingPath('data.unit_price');
+});
+```
+
+Run the `v1` suite until the sunset date passes, then delete it with the code.
+
+<Steps>
+  <Step title="Write the change classifier">
+    Turn the breaking/additive table into a checklist reviewers apply to every API diff.
+  </Step>
+  <Step title="Default to additive">
+    Add fields and endpoints; deprecate before removing; never reuse names.
+  </Step>
+  <Step title="Automate the diff">
+    Generate and diff OpenAPI in CI; fail on breaking changes without a label.
+  </Step>
+  <Step title="Signal deprecations">
+    Deprecation, Sunset and Link headers, plus a changelog entry with dates.
+  </Step>
+  <Step title="Instrument usage">
+    Log deprecated calls by client; aggregate before you remove.
+  </Step>
+  <Step title="Retire on schedule">
+    Remove the code and the tests at sunset, and record it in the version history.
+  </Step>
+</Steps>
+
+## Common mistakes
+
+- **Treating a rename as additive.** Clients read the old key and get `null`.
+- **Making an optional field required without a version.** Payloads are rejected.
+- **Changing an error code in place.** Clients branch on it.
+- **Adding an enum value without a tolerance rule.** Strict clients break.
+- **Removing a field because "nobody uses it".** Nobody measured.
+- **No `Deprecation`/`Sunset` headers.** Clients learn from outages.
+- **A new major version for every change.** Two surfaces to maintain forever.
+- **No spec diff in CI.** Breaking changes reach production.
+- **Documenting the migration only in release notes.** Integration owners miss it.
+- **Keeping the old version alive indefinitely.** Cost grows silently.
+
+## Summary
+
+A change is breaking if an existing client can fail without changing its code. Add optional fields, endpoints and looser validation freely in the current version; version or deprecate renames, removals, type changes, tightened validation and error-code changes. Use one scheme consistently — URI major versions are the pragmatic default — and run deprecations with dates, `Deprecation`/`Sunset` headers, telemetry and a removal step.
+
+Automate the classification with an OpenAPI diff in CI so a breaking change needs a label, a sunset and a version, not a reviewer's memory. The final lesson makes the whole surface verifiable: documentation generated from the implementation so it cannot drift.
+
+<KnowledgeCheck
+  question="Which change is genuinely additive?"
+  options={[
+    "Renaming a response field.",
+    "Adding an optional response field that clients may ignore.",
+    "Making an optional request field required.",
+    "Changing an error code string.",
+  ]}
+  answer={1}
+  explanation="Adding an optional field keeps existing payloads and parsers working. Renames, tightened validation and error-code changes break consumers."
+/>
+
+<KnowledgeCheck
+  question="Why is adding a new enum value potentially breaking?"
+  options={[
+    "Enums cannot be serialized to JSON.",
+    "Strict clients may reject values they do not recognize.",
+    "It changes the HTTP status code.",
+    "It forces a new major version by definition.",
+  ]}
+  answer={1}
+  explanation="Clients that validate against a fixed set fail on unknown values. Either version the change or enforce tolerance in your clients."
+/>
+
+<KnowledgeCheck
+  question="What is the purpose of the `Sunset` header?"
+  options={[
+    "To indicate the server's local time.",
+    "To announce the date after which a deprecated resource will stop working.",
+    "To cache the response.",
+    "To authenticate the request.",
+  ]}
+  answer={1}
+  explanation="`Sunset` (RFC 8594) tells clients when a deprecated endpoint or field will be removed, so they can schedule migration."
+/>
+
+<KnowledgeCheck
+  question="Why measure usage before removing a deprecated field?"
+  options={[
+    "To satisfy the HTTP specification.",
+    "You cannot safely remove what you cannot see; an unmeasured caller may be a critical integration.",
+    "Telemetry makes the response faster.",
+    "It is required for versioning to work.",
+  ]}
+  answer={1}
+  explanation="Telemetry by client reveals who still depends on the field. Removal without measurement is a guess that often breaks the most important consumer."
+/>
+
+## Challenge
+
+<Challenge
+  title="Run a deprecation end to end"
+  deliverables={[
+    "A classification of the change as breaking or additive.",
+    "Deprecation and Sunset headers plus a changelog entry.",
+    "Telemetry that counts remaining callers by client.",
+    "An OpenAPI diff step that fails CI on unlabelled breakage.",
+    "A removal commit and a version-history record.",
+  ]}
+>
+  Choose a field to rename. Add the new field while keeping the old one populated, announce a sunset date, emit the headers, measure remaining usage, and migrate the internal clients. At the sunset date, remove the old field and the `v1` tests, and document the removal. Show the telemetry reaching zero before removal.
+</Challenge>
+
+<Exercise title="Classify the diff" difficulty="warm-up">
+  Take ten changes from a changelog and label each breaking or additive using the table. For the breaking ones, write the migration path a client would need.
+</Exercise>
+
+<Exercise title="Add the headers" difficulty="applied">
+  Add `Deprecation`, `Sunset` and `Link` headers to an endpoint that still serves a deprecated field. Write a test asserting the headers are present only when the deprecated field is used, and log a counter for each call.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "A change is breaking if an existing client can fail without code changes.",
+    "Add optional fields and endpoints freely; version removals and renames.",
+    "URI major versioning is the pragmatic default; apply it consistently.",
+    "Add new fields before removing old ones, and never reuse a name.",
+    "Signal deprecations with `Deprecation` and `Sunset` headers and a date.",
+    "Measure remaining usage by client before removal.",
+    "Diff the OpenAPI spec in CI and fail on unlabelled breakage.",
+    "Reserve a new major version for changes that cannot be additive.",
+  ]}
+/>
+
+## Further reading
+
+- RFC 8594: [The Sunset HTTP header](https://www.rfc-editor.org/rfc/rfc8594)
+- RFC 9745: [The Deprecation HTTP header](https://www.rfc-editor.org/rfc/rfc9745)
+- OpenAPI: [Specification](https://spec.openapis.org/oas/latest.html)
+- oasdiff: [Breaking change detection](https://github.com/oasdiff/oasdiff)
+- Microsoft: [API versioning guidance](https://learn.microsoft.com/en-us/azure/architecture/best-practices/api-design#versioning-a-restful-web-api)
+- Book: *Building Evolvable Software Systems* — versioning and compatibility

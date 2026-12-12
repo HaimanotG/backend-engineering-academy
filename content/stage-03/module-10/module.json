@@ -8,7 +8,7 @@
   "description": "Architecture is the art of making change cheap. This module examines layering, dependency direction, domain boundaries, actions, services and repositories in the context of a modular monolith, with explicit trade-offs instead of dogma.",
   "level": "advanced",
   "estimatedHours": 10,
-  "status": "outline",
+  "status": "available",
   "prerequisites": [
     "Module 09 — Professional REST API Design"
   ],
@@ -36,12 +36,38 @@
       "title": "SOLID in Practical Laravel Code",
       "summary": "Use the principles as heuristics for change, not as a folder taxonomy.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Recognise single-responsibility violations in controllers and models.",
         "Apply dependency inversion at real seams.",
         "Avoid speculative abstractions."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "single responsibility",
+        "open/closed",
+        "dependency inversion",
+        "Liskov substitution",
+        "cohesion"
+      ],
+      "references": [
+        {
+          "label": "Robert C. Martin — Principles of OOD",
+          "url": "http://butunclebob.com/ArticleS.UncleBob.PrinciplesOfOod"
+        },
+        {
+          "label": "Laravel — Service container",
+          "url": "https://laravel.com/docs/container"
+        },
+        {
+          "label": "Martin Fowler — Inversion of control",
+          "url": "https://martinfowler.com/bliki/InversionOfControl.html"
+        },
+        {
+          "label": "Book — A Philosophy of Software Design",
+          "url": "https://web.stanford.edu/~ouster/cgi-bin/book.php"
+        }
       ]
     },
     {
@@ -50,12 +76,38 @@
       "title": "DDD Building Blocks",
       "summary": "Entities, value objects, aggregates and domain services without ceremonial overhead.",
       "durationMinutes": 50,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Define aggregate boundaries around invariants.",
         "Model value objects that encode domain rules.",
         "Keep domain code independent of HTTP and Eloquent."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "entities",
+        "value objects",
+        "aggregates",
+        "invariants",
+        "domain services"
+      ],
+      "references": [
+        {
+          "label": "Martin Fowler — Anemic domain model",
+          "url": "https://martinfowler.com/bliki/AnemicDomainModel.html"
+        },
+        {
+          "label": "Martin Fowler — Value object",
+          "url": "https://martinfowler.com/bliki/ValueObject.html"
+        },
+        {
+          "label": "Laravel — Custom casts",
+          "url": "https://laravel.com/docs/eloquent-mutators#custom-casts"
+        },
+        {
+          "label": "Book — Domain-Driven Design Distilled",
+          "url": "https://www.oreilly.com/library/view/domain-driven-design-distilled/9780134434964/"
+        }
       ]
     },
     {
@@ -64,12 +116,38 @@
       "title": "Clean and Hexagonal Architecture",
       "summary": "Control dependency direction while keeping Laravel's strengths.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Map ports and adapters onto Laravel components.",
         "Decide where framework types are allowed.",
         "Test domain logic without booting the framework."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "ports and adapters",
+        "dependency rule",
+        "hexagonal architecture",
+        "mapping tax",
+        "framework-free domain"
+      ],
+      "references": [
+        {
+          "label": "Alistair Cockburn — Hexagonal architecture",
+          "url": "https://alistair.cockburn.us/hexagonal-architecture/"
+        },
+        {
+          "label": "Martin Fowler — Presentation domain data layering",
+          "url": "https://martinfowler.com/bliki/PresentationDomainDataLayering.html"
+        },
+        {
+          "label": "Laravel — Service container",
+          "url": "https://laravel.com/docs/container"
+        },
+        {
+          "label": "Book — Get Your Hands Dirty on Clean Architecture",
+          "url": "https://www.packtpub.com/product/get-your-hands-dirty-on-clean-architecture/9781839211966"
+        }
       ]
     },
     {
@@ -78,12 +156,38 @@
       "title": "Actions, Services and Repositories",
       "summary": "Choose orchestration patterns based on lifecycle and transaction boundaries.",
       "durationMinutes": 50,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Compare single-purpose actions with cohesive services.",
         "Evaluate repository abstraction costs and benefits.",
         "Place transaction boundaries at use-case edges."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "actions",
+        "application services",
+        "repositories",
+        "transaction boundaries",
+        "use cases"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Database transactions",
+          "url": "https://laravel.com/docs/database#database-transactions"
+        },
+        {
+          "label": "Martin Fowler — Repository",
+          "url": "https://martinfowler.com/eaaCatalog/repository.html"
+        },
+        {
+          "label": "Laravel — Service container",
+          "url": "https://laravel.com/docs/container"
+        },
+        {
+          "label": "Book — Patterns of Enterprise Application Architecture",
+          "url": "https://martinfowler.com/books/eaa.html"
+        }
       ]
     },
     {
@@ -92,12 +196,38 @@
       "title": "Designing RetailOS as a Modular Monolith",
       "summary": "Split by business capability, not by technical layer.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Define module boundaries for catalog, inventory and procurement.",
         "Enforce boundaries with namespaces and dependency rules.",
         "Plan for extraction without premature microservices."
+      ],
+      "file": "lesson-05.mdx",
+      "relatedConcepts": [
+        "modular monolith",
+        "module boundaries",
+        "public contracts",
+        "table ownership",
+        "architecture tests"
+      ],
+      "references": [
+        {
+          "label": "Martin Fowler — Microservice premium",
+          "url": "https://martinfowler.com/bliki/MicroservicePremium.html"
+        },
+        {
+          "label": "Pest — Architecture testing",
+          "url": "https://pestphp.com/docs/arch-testing"
+        },
+        {
+          "label": "Laravel — Package development",
+          "url": "https://laravel.com/docs/packages"
+        },
+        {
+          "label": "Book — Monolith to Microservices",
+          "url": "https://samnewman.io/books/monolith-to-microservices/"
+        }
       ]
     }
   ],

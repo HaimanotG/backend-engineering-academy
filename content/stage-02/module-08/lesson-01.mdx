@@ -1,0 +1,526 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Authentication tells you who is acting. Authorization tells you what they may do, and it is the part most likely to be duplicated, forgotten or quietly widened. A check in a controller, a copy in a Blade template, a third in an API resource: three places to drift, and one new endpoint away from a missing decision.
+
+Laravel offers two primitives. Gates are closures for decisions that are not tied to a model instance. Policies are classes for decisions about a model type or instance. Choosing between them is mostly about where the rule belongs, not about which API is shorter.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Write gates for cross-cutting, model-free decisions.
+- Write policies for model-specific actions with conventional method names.
+- Invoke authorization consistently in controllers, middleware and views.
+- Use `before()` and response objects without creating silent bypasses.
+- Keep authorization out of templates and ad-hoc conditionals.
+- Test a policy directly and through HTTP.
+
+## The real-world problem: the check that lived in three places
+
+RetailOS lets a supplier user update their own purchase orders. The rule starts in a controller:
+
+```php
+public function update(Request $request, PurchaseOrder $order)
+{
+    abort_unless(
+        $request->user()->id === $order->user_id || $request->user()->isAdmin(),
+        403,
+    );
+
+    // ...
+}
+```
+
+It is copied into the Blade view to hide the edit button, and into an API resource to expose a `can_update` flag. Six months later a new bulk endpoint is added:
+
+```php
+Route::post('/orders/bulk-cancel', BulkCancelOrders::class);
+```
+
+It loops over IDs and cancels them. Nobody copies the check. The endpoint is authenticated, so it passes review, and any supplier can cancel any order in any organization.
+
+The fix is not another copy. It is one policy method that every path calls:
+
+```php
+final class PurchaseOrderPolicy
+{
+    public function update(User $user, PurchaseOrder $order): bool
+    {
+        return $user->can('orders.update')
+            && $user->belongsToOrganization($order->organization_id);
+    }
+}
+```
+
+The controller, the bulk action and the resource all ask the same question. A new endpoint that forgets to ask is a visible omission, not a hidden divergence.
+
+<Callout variant="insight" title="Authorization is a decision, not a UI hint">
+  Hiding a button is not access control. The same decision must be enforced on every path that can perform the action, including bulk operations, exports and queued jobs.
+</Callout>
+
+## Gates
+
+A gate is a named closure that answers a question without a model instance:
+
+```php title="app/Providers/AuthServiceProvider.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Providers;
+
+use App\Models\User;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\ServiceProvider;
+
+final class AuthServiceProvider extends ServiceProvider
+{
+    public function boot(): void
+    {
+        Gate::define('view-reports', function (User $user): bool {
+            return $user->hasPermission('reports.view');
+        });
+
+        Gate::define('manage-billing', function (User $user): bool {
+            return $user->hasPermission('billing.manage');
+        });
+
+        Gate::define('access-admin', function (User $user): bool {
+            return $user->hasRole('platform-admin');
+        });
+    }
+}
+```
+
+Gates fit decisions such as "may this user view reports at all?" or "may this account manage billing?" They do not need a specific record.
+
+Invoke them consistently:
+
+```php
+Gate::authorize('view-reports');           // throws AuthorizationException (403)
+Gate::allows('view-reports');              // bool
+$request->user()->can('view-reports');     // bool
+```
+
+Use `authorize` at the boundary that performs the action. Use `allows` when you need a boolean for a conditional. Do not mix them by accident: `allows` returning false and being ignored is a silent bypass.
+
+## Policies
+
+A policy groups decisions about a model:
+
+```bash
+php artisan make:policy PurchaseOrderPolicy --model=PurchaseOrder
+```
+
+```php title="app/Policies/PurchaseOrderPolicy.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Policies;
+
+use App\Models\PurchaseOrder;
+use App\Models\User;
+
+final class PurchaseOrderPolicy
+{
+    public function viewAny(User $user): bool
+    {
+        return $user->can('orders.view');
+    }
+
+    public function view(User $user, PurchaseOrder $order): bool
+    {
+        return $user->can('orders.view')
+            && $user->belongsToOrganization($order->organization_id);
+    }
+
+    public function create(User $user): bool
+    {
+        return $user->can('orders.create');
+    }
+
+    public function update(User $user, PurchaseOrder $order): bool
+    {
+        return $user->can('orders.update')
+            && $user->belongsToOrganization($order->organization_id)
+            && $order->status === 'draft';
+    }
+
+    public function delete(User $user, PurchaseOrder $order): bool
+    {
+        return $user->can('orders.delete')
+            && $user->belongsToOrganization($order->organization_id)
+            && $order->status === 'draft';
+    }
+}
+```
+
+The conventional method names map to abilities: `viewAny`, `view`, `create`, `update`, `delete`, `restore`, `forceDelete`. Laravel discovers policies by naming convention (`App\Models\PurchaseOrder` → `App\Policies\PurchaseOrderPolicy`), or you can register them explicitly when the names differ.
+
+### Invoking policies
+
+```php
+// Controller helper (throws 403).
+$this->authorize('update', $order);
+
+// Gate facade with an instance.
+Gate::authorize('update', $order);
+
+// Middleware, using route model binding.
+Route::put('/orders/{order}', [OrderController::class, 'update'])
+    ->middleware('can:update,order');
+
+// Policy for a class, for create-style checks.
+$this->authorize('create', PurchaseOrder::class);
+
+// Blade.
+@can('update', $order)
+    <a href="...">Edit</a>
+@endcan
+```
+
+`authorizeResource()` registers the conventional abilities for a resource controller, but it is easy to forget which methods it covers. Explicit middleware per route is often clearer in review.
+
+<Callout variant="warning" title="`authorize` and `allows` fail differently">
+  `authorize()` throws and becomes a 403. `allows()` returns false and lets execution continue if the caller ignores it. Prefer `authorize()` in controllers and actions; use `allows()` only when the boolean is genuinely part of the logic.
+</Callout>
+
+## Automatic discovery and explicit registration
+
+Laravel's auto-discovery is convenient: a policy named after the model is found without configuration. Two situations need explicit registration:
+
+- The policy lives in a different namespace or has a different name.
+- You want a single place to see every mapping during a security review.
+
+```php title="app/Providers/AuthServiceProvider.php (excerpt)"
+public function boot(): void
+{
+    Gate::policy(PurchaseOrder::class, PurchaseOrderPolicy::class);
+    Gate::policy(Product::class, ProductPolicy::class);
+}
+```
+
+Explicit mapping costs three lines and makes the policy surface visible. In a codebase with a security review, that is usually worth it.
+
+## `before()` and `after()`
+
+A `before()` hook runs before every policy method for that model:
+
+```php
+public function before(User $user, string $ability): ?bool
+{
+    if ($user->isPlatformAdmin()) {
+        return true;
+    }
+
+    return null; // fall through to the specific method
+}
+```
+
+Returning `true` grants everything; returning `null` defers to the method; returning `false` denies everything. This is the most dangerous line in an authorization layer.
+
+Problems with a broad `before()`:
+
+- It bypasses tenant checks, so a platform admin can act across organizations with no record of why.
+- It bypasses state checks, so a draft-only rule stops applying.
+- It is invisible at the call site and easy to add to a base policy that every model extends.
+- A boolean like `is_admin` often gets reused for unrelated purposes, widening access by accident.
+
+If you need platform administrators, make the bypass explicit and audited:
+
+```php
+public function before(User $user, string $ability): ?bool
+{
+    if (! $user->isPlatformAdmin()) {
+        return null;
+    }
+
+    // Only for abilities explicitly listed, and only with an audit entry.
+    if (in_array($ability, ['view', 'viewAny'], true)) {
+        Audit::record($user, 'admin.override', ['ability' => $ability]);
+
+        return true;
+    }
+
+    return null;
+}
+```
+
+<Callout variant="danger" title="A base policy with `before()` grants everything to everyone with the flag">
+  If `before()` is defined on a parent policy class, every child policy inherits it. One mis-set flag becomes global access across every model. Audit the flag's meaning and the hook's scope before adding it.
+</Callout>
+
+## Denying with a response
+
+Sometimes a denial needs a specific status or message. `Response::denyAsNotFound()` avoids leaking existence:
+
+```php
+use Illuminate\Auth\Access\Response;
+
+public function view(User $user, PurchaseOrder $order): Response
+{
+    if (! $user->belongsToOrganization($order->organization_id)) {
+        return Response::denyAsNotFound();
+    }
+
+    return $user->can('orders.view')
+        ? Response::allow()
+        : Response::deny('You do not have permission to view this order.');
+}
+```
+
+Returning 404 for a resource in another tenant is often better than 403: it does not confirm that the record exists. Be consistent; mixed 403/404 responses across endpoints leak the same information in aggregate.
+
+## Where authorization must not live
+
+Three anti-patterns:
+
+- **In the view.** `@if ($user->role === 'admin')` duplicates the rule and drifts. Views may use `@can`, which delegates to the policy.
+- **In the controller as an inline condition.** It is easy to forget in the next action and impossible to test in isolation.
+- **In the model as a side effect.** A `saving` hook that silently rejects writes hides the decision and produces confusing errors.
+
+Put the rule in a policy or gate, and call it from the boundary. The boundary can be a controller, a form request's `authorize()`, a middleware, a job or a console command. Each caller asks the same question.
+
+<LayerDiagram
+  title="Where the decision lives"
+  layers={[
+    {
+      title: "Policy / gate",
+      detail: "the rule",
+      items: ["permissions", "tenant membership", "state"],
+    },
+    {
+      title: "Boundaries",
+      detail: "the callers",
+      items: ["controllers", "form requests", "middleware", "jobs"],
+    },
+    {
+      title: "Presentation",
+      detail: "the hints",
+      items: ["`@can`", "resource flags", "navigation"],
+    },
+    {
+      title: "Tests",
+      detail: "the proof",
+      items: ["policy unit tests", "feature matrix"],
+    },
+  ]}
+  caption="One rule, many callers, one test suite. Presentation may ask; it must not decide."
+/>
+
+## Testing gates and policies
+
+Policy tests are fast and precise:
+
+```php title="tests/Unit/Policies/PurchaseOrderPolicyTest.php"
+<?php
+
+use App\Models\Organization;
+use App\Models\PurchaseOrder;
+use App\Models\User;
+use App\Policies\PurchaseOrderPolicy;
+
+it('allows an owner in the same organization to update a draft', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->forOrganization($organization)->create();
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'draft']);
+
+    expect((new PurchaseOrderPolicy())->update($user, $order))->toBeTrue();
+});
+
+it('denies update once the order is submitted', function () {
+    $organization = Organization::factory()->create();
+    $user = User::factory()->forOrganization($organization)->create();
+    $order = PurchaseOrder::factory()->for($organization)->create(['status' => 'submitted']);
+
+    expect((new PurchaseOrderPolicy())->update($user, $order))->toBeFalse();
+});
+
+it('denies a user from another organization', function () {
+    $user = User::factory()->forOrganization(Organization::factory()->create())->create();
+    $order = PurchaseOrder::factory()->create();
+
+    expect((new PurchaseOrderPolicy())->update($user, $order))->toBeFalse();
+});
+```
+
+Then one HTTP test proves the policy is actually wired to the route:
+
+```php
+it('returns 403 when the policy denies the update', function () {
+    $user = User::factory()->create();
+    $order = PurchaseOrder::factory()->create(['status' => 'submitted']);
+
+    $this->actingAs($user)
+        ->putJson("/api/v1/orders/{$order->id}", ['notes' => 'x'])
+        ->assertForbidden();
+});
+```
+
+Unit tests cover the rule; feature tests cover the wiring. You need both, because a perfect policy that no route calls protects nothing.
+
+<Hint title="Test the `before()` hook explicitly">
+  If a policy has a `before()` bypass, write a test that a platform admin is allowed and a non-admin is not, and a test that a normal organization admin is still subject to tenant rules. The hook is where accidental global access lives.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Gates for everything",
+      strengths: "One place, simple closures",
+      costs: "Model-specific rules lose type safety and convention",
+      useWhen: "Global, model-free decisions",
+    },
+    {
+      approach: "Policies for every model",
+      strengths: "Conventional, discoverable, testable per model",
+      costs: "A class per model; boilerplate for simple rules",
+      useWhen: "Any decision about a model instance",
+    },
+    {
+      approach: "Inline controller checks",
+      strengths: "Fast to write",
+      costs: "Duplicated, forgotten on new endpoints, hard to test",
+      useWhen: "Never",
+    },
+    {
+      approach: "Broad `before()` bypass",
+      strengths: "Convenient for admins",
+      costs: "Bypasses tenant and state rules invisibly",
+      useWhen: "Only with explicit abilities and audit",
+    },
+    {
+      approach: "404 for cross-tenant access",
+      strengths: "Does not confirm existence",
+      costs: "Can confuse legitimate users; must be consistent",
+      useWhen: "Resources whose existence is sensitive",
+    },
+  ]}
+  caption="One rule, one home. Policies for models, gates for global decisions, and no decision in the view."
+/>
+
+## Common mistakes
+
+- **Hiding UI without enforcing the action.** The endpoint remains open.
+- **Inline checks in controllers.** Duplicated and skipped on new endpoints.
+- **A broad `before()` in a base policy.** Inherited global access.
+- **Ignoring the boolean from `allows()`.** Execution continues on denial.
+- **Checking `create` with an instance.** Use the class form for model-less abilities.
+- **Using `@can` with a different ability name than the policy.** The check silently fails.
+- **Mixed 403 and 404 for the same class of denial.** Leaks existence in aggregate.
+- **Bulk actions without per-item authorization.** One missing check cancels everything.
+- **Testing only the allowed path.** Denials are the contract.
+- **No test that the route calls the policy.** The rule can be perfect and unused.
+
+## Summary
+
+Gates answer model-free questions; policies answer questions about a model type or instance. Write the rule once, invoke it at every boundary, and let views ask rather than decide. Use `authorize()` when a denial should stop execution, and reserve `before()` for explicit, audited platform overrides.
+
+Test the policy directly for the rule and through HTTP for the wiring. The next lesson goes deeper into the model behind those checks: roles, permissions and the capability design that avoids both role explosion and implicit superusers.
+
+<KnowledgeCheck
+  question="When is a gate a better fit than a policy?"
+  options={[
+    "When the decision concerns a specific model instance.",
+    "When the decision is global and does not depend on a model, such as viewing reports.",
+    "When the decision must be tested.",
+    "When the decision involves a tenant.",
+  ]}
+  answer={1}
+  explanation="Gates are closures for model-free decisions. Model-specific rules belong in policies, where conventions and type safety help."
+/>
+
+<KnowledgeCheck
+  question="What does returning `true` from a policy `before()` hook do?"
+  options={[
+    "Runs the policy method and combines the results.",
+    "Grants the ability without running the method, bypassing tenant and state checks.",
+    "Denies the ability.",
+    "Defers to the method.",
+  ]}
+  answer={1}
+  explanation="A `true` from `before()` short-circuits the policy. That is why a broad admin bypass can silently override tenancy and state rules."
+/>
+
+<KnowledgeCheck
+  question="Why is an inline `abort_unless` check in a controller worse than a policy?"
+  options={[
+    "It runs slower.",
+    "It must be duplicated on every path and is easy to omit on a new endpoint.",
+    "It cannot return 403.",
+    "It bypasses authentication.",
+  ]}
+  answer={1}
+  explanation="The rule has no single home. Bulk actions, jobs and new endpoints each need a copy, and a missing copy is invisible in review."
+/>
+
+<KnowledgeCheck
+  question="What is the difference between `Gate::authorize()` and `Gate::allows()`?"
+  options={[
+    "`authorize()` throws on denial; `allows()` returns a boolean.",
+    "`allows()` throws on denial; `authorize()` returns a boolean.",
+    "They are identical.",
+    "`authorize()` only works in views.",
+  ]}
+  answer={0}
+  explanation="`authorize()` stops execution with a 403; `allows()` returns false and relies on the caller to handle it, which is easy to ignore."
+/>
+
+## Challenge
+
+<Challenge
+  title="Consolidate authorization into policies"
+  deliverables={[
+    "A policy per protected model with conventional methods.",
+    "Every controller, bulk action and export calling the same policy.",
+    "Unit tests for each rule and feature tests for each route.",
+    "A note on any `before()` bypass and why it is safe.",
+  ]}
+>
+  Find a codebase with authorization checks spread across controllers, views and resources. Inventory every check, map each to a policy method, and replace the inline logic. Add a bulk or export path that was previously unprotected and prove with tests that it now enforces the same rule.
+</Challenge>
+
+<Exercise title="Policy or gate?" difficulty="warm-up">
+  Classify ten authorization checks from a real application as gate or policy. For each, state whether the decision depends on a model instance and where it should live. Identify any that are duplicated.
+</Exercise>
+
+<Exercise title="Break the bypass" difficulty="applied">
+  Add a `before()` hook that grants a platform admin every ability, then write tests showing it bypasses a tenant check and a draft-only rule. Narrow the hook to view-only abilities and confirm the tests now fail for update and delete.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Gates are for model-free decisions; policies are for model-specific ones.",
+    "Write the rule once and call it from every boundary.",
+    "`authorize()` throws; `allows()` returns a boolean that is easy to ignore.",
+    "A `before()` hook can silently bypass tenant and state checks.",
+    "Restrict admin overrides to explicit abilities and audit them.",
+    "Views may ask with `@can`; they must not decide.",
+    "Unit-test the rule and feature-test the wiring.",
+    "Bulk actions and exports need the same checks as single-record endpoints.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Authorization](https://laravel.com/docs/authorization) — gates, policies, middleware
+- Laravel docs: [Policy filters](https://laravel.com/docs/authorization#policy-filters) — `before` and `after`
+- Laravel docs: [Blade directives](https://laravel.com/docs/blade#authentication-directives)
+- OWASP: [Authorization cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)
+- OWASP: [Access control](https://owasp.org/Top10/A01_2021-Broken_Access_Control/)
+- Book: *Web Application Security* by Andrew Hoffman — access control failures

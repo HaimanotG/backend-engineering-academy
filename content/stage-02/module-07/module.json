@@ -8,7 +8,7 @@
   "description": "Authentication answers who is acting. This module covers Laravel's guards and providers, Sanctum's token and SPA modes, password hashing, verification, reset flows and the architecture RetailOS needs for users who belong to organizations.",
   "level": "intermediate",
   "estimatedHours": 9,
-  "status": "outline",
+  "status": "available",
   "prerequisites": [
     "Module 04 — Laravel Application Fundamentals",
     "Module 05 — Relational Database Engineering"
@@ -37,12 +37,38 @@
       "title": "Identity, Sessions and State",
       "summary": "Understand what a session actually is and when stateful authentication is appropriate.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Explain cookie, session and CSRF relationships.",
         "Choose stateless or stateful authentication per client type.",
         "Model users, memberships and organization context."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "session lifecycle",
+        "cookie attributes",
+        "CSRF",
+        "session fixation",
+        "memberships"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Authentication",
+          "url": "https://laravel.com/docs/authentication"
+        },
+        {
+          "label": "Laravel — Session",
+          "url": "https://laravel.com/docs/session"
+        },
+        {
+          "label": "Laravel — CSRF protection",
+          "url": "https://laravel.com/docs/csrf"
+        },
+        {
+          "label": "OWASP — Session management",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html"
+        }
       ]
     },
     {
@@ -51,12 +77,38 @@
       "title": "API Tokens with Sanctum",
       "summary": "Implement first-party and third-party token access with explicit abilities.",
       "durationMinutes": 45,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Issue, scope and revoke personal access tokens.",
         "Configure token expiry and rotation.",
         "Protect against token leakage and over-privileged clients."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "personal access tokens",
+        "token abilities",
+        "token expiry",
+        "rotation",
+        "SPA cookie mode"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Sanctum",
+          "url": "https://laravel.com/docs/sanctum"
+        },
+        {
+          "label": "Laravel — Token abilities",
+          "url": "https://laravel.com/docs/sanctum#token-abilities"
+        },
+        {
+          "label": "Laravel — Token expiration",
+          "url": "https://laravel.com/docs/sanctum#token-expiration"
+        },
+        {
+          "label": "RFC 6750 — Bearer token usage",
+          "url": "https://www.rfc-editor.org/rfc/rfc6750"
+        }
       ]
     },
     {
@@ -65,12 +117,38 @@
       "title": "Password Security and Credential Handling",
       "summary": "Use the right primitives and avoid the classic credential leaks.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Use Argon2id or bcrypt with correct cost parameters.",
         "Implement rehashing and credential stuffing defenses.",
         "Avoid logging, timing and enumeration leaks."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "Argon2id",
+        "bcrypt",
+        "rehashing",
+        "credential stuffing",
+        "enumeration"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Hashing",
+          "url": "https://laravel.com/docs/hashing"
+        },
+        {
+          "label": "OWASP — Password storage",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html"
+        },
+        {
+          "label": "OWASP — Authentication",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html"
+        },
+        {
+          "label": "NIST SP 800-63B",
+          "url": "https://pages.nist.gov/800-63-4/"
+        }
       ]
     },
     {
@@ -79,12 +157,38 @@
       "title": "Verification, Reset and Account Recovery",
       "summary": "Design flows that are usable and resistant to abuse.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Implement signed, single-use verification and reset links.",
         "Throttle recovery endpoints without leaking account existence.",
         "Handle organization invitations and membership changes."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "email verification",
+        "password reset",
+        "signed URLs",
+        "host header poisoning",
+        "invitations"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Password reset",
+          "url": "https://laravel.com/docs/passwords"
+        },
+        {
+          "label": "Laravel — Email verification",
+          "url": "https://laravel.com/docs/verification"
+        },
+        {
+          "label": "Laravel — Signed URLs",
+          "url": "https://laravel.com/docs/urls#signed-urls"
+        },
+        {
+          "label": "OWASP — Forgot password",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html"
+        }
       ]
     },
     {
@@ -93,12 +197,38 @@
       "title": "Authentication Architecture for RetailOS",
       "summary": "Fit identity into a multi-tenant platform without coupling every query to a session.",
       "durationMinutes": 40,
-      "status": "outline",
+      "status": "available",
       "type": "lesson",
       "objectives": [
         "Separate authentication, identity and tenancy concerns.",
         "Decide where tenant context is established.",
         "Plan for SSO and future identity providers."
+      ],
+      "file": "lesson-05.mdx",
+      "relatedConcepts": [
+        "tenant context",
+        "middleware ordering",
+        "organization switching",
+        "SSO",
+        "audit"
+      ],
+      "references": [
+        {
+          "label": "Laravel — Authentication",
+          "url": "https://laravel.com/docs/authentication"
+        },
+        {
+          "label": "Laravel — Authorization",
+          "url": "https://laravel.com/docs/authorization"
+        },
+        {
+          "label": "Laravel — Octane",
+          "url": "https://laravel.com/docs/octane"
+        },
+        {
+          "label": "OWASP — Authorization",
+          "url": "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html"
+        }
       ]
     }
   ],

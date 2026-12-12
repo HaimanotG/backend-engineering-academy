@@ -1,0 +1,442 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Microservices are a deployment and organizational answer to a scaling problem, and most applications have a different problem: their code is tangled. Splitting a tangled monolith into services produces distributed tangles, which are worse: now the coupling is over a network, with latency, partial failure and version skew.
+
+A modular monolith attacks the tangle directly. It keeps one deployable unit but enforces boundaries between business capabilities, so the code has the seams a future extraction would need — without paying for distribution before it is justified.
+
+This lesson is about designing RetailOS as a modular monolith: choosing boundaries by capability, enforcing them with namespaces and dependency rules, and planning an extraction path that does not require a rewrite.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Split a monolith by business capability, not technical layer.
+- Define modules with explicit public surfaces.
+- Enforce boundaries with architecture tests.
+- Share data without sharing tables.
+- Decide what to extract and when.
+- Keep the option to extract without committing to microservices.
+
+## The real-world problem: the layer cake nobody could cut
+
+RetailOS was organized by technical layer:
+
+```text
+app/
+  Models/          (all entities)
+  Services/        (all logic)
+  Http/Controllers/ (all endpoints)
+  Repositories/    (all data access)
+```
+
+This looks tidy and is the opposite of modular. Every feature touches every folder. A change to inventory touches `StockItem`, `StockService`, `InventoryController`, `StockRepository` and three tests. There is no "inventory module" to reason about, only an inventory-shaped path through five layers.
+
+When the team tried to extract inventory into a service, they found that `StockService` called `PricingService`, which called `OrderService`, which imported `Product` from catalog and `Supplier` from procurement. Every boundary they wanted crossed another coupling they had not seen, because the layer structure hid it.
+
+The rebuild grouped by capability:
+
+```text
+app/
+  Modules/
+    Catalog/
+      Domain/ Application/ Http/ Providers/
+    Inventory/
+    Procurement/
+    Billing/
+  Shared/
+    Money/ Clock/ Support/
+```
+
+Now a feature change lives in one module. The couplings are visible: inventory depends on catalog for product identity, billing depends on orders for amounts, and nothing depends on billing. The dependency graph became an artifact the team could review.
+
+<Callout variant="insight" title="Organize by what changes together">
+  A module is a business capability that changes as a unit. Layers change for technical reasons; capabilities change for business reasons. Group by the thing the business talks about, and the code follows the organization.
+</Callout>
+
+## Choosing boundaries
+
+A good module boundary has four properties:
+
+- **High cohesion inside.** The things in the module change together and share a vocabulary.
+- **Low coupling outside.** It depends on few other modules, through explicit interfaces.
+- **One reason to exist.** "Inventory" is a capability; "utils" is not.
+- **An owner.** A person or team can be responsible for it.
+
+For RetailOS:
+
+<LayerDiagram
+  title="Module map"
+  layers={[
+    {
+      title: "Catalog",
+      detail: "what is sold",
+      items: ["Product", "Variant", "Price", "Supplier"],
+    },
+    {
+      title: "Inventory",
+      detail: "what is held",
+      items: ["StockItem", "Reservation", "Movement"],
+    },
+    {
+      title: "Procurement",
+      detail: "what is bought",
+      items: ["PurchaseOrder", "Receipt", "Approval"],
+    },
+    {
+      title: "Billing",
+      detail: "what is owed",
+      items: ["Invoice", "Payment", "Credit"],
+    },
+    {
+      title: "Shared",
+      detail: "kernel",
+      items: ["Money", "Clock", "DomainEvent", "TenantContext"],
+    },
+  ]}
+  caption="Modules depend inward on shared types, and on each other only through explicit contracts."
+/>
+
+Differences that do not justify a module boundary:
+
+| Tempting split | Why it is usually wrong |
+| --- | --- |
+| By layer (models, services) | Cross-cuts every capability; hides coupling |
+| By CRUD operation (creates, updates) | Same data, no independent change |
+| By framework concern (jobs, listeners) | Technical, not business |
+| One module per table | Tables are not capabilities |
+| A module per team meeting | Org chart will change |
+
+## The public surface
+
+A module exposes a small API and hides the rest. In PHP, without a runtime module system, the surface is a convention enforced by code review and architecture tests.
+
+```php title="app/Modules/Catalog/CatalogApi.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Modules\Catalog;
+
+use App\Modules\Catalog\Contracts\ProductSummary;
+
+interface CatalogApi
+{
+    public function productSummary(int $productId): ProductSummary;
+
+    /** @return list<ProductSummary> */
+    public function summariesForOrganization(int $organizationId): array;
+}
+```
+
+Other modules depend on `CatalogApi`, not on `Catalog\Models\Product`. That single rule lets catalog evolve — rename a column, split a model — without touching inventory, as long as the contract holds.
+
+```php title="app/Modules/Inventory/Application/ReserveStock.php"
+use App\Modules\Catalog\Contracts\ProductSummary;
+
+final readonly class ReserveStock
+{
+    public function __construct(private \App\Modules\Catalog\CatalogApi $catalog)
+    {
+    }
+
+    public function forProduct(int $productId, int $quantity): void
+    {
+        $product = $this->catalog->productSummary($productId);
+        // ...
+    }
+}
+```
+
+The contract type `ProductSummary` is a small, read-only DTO. Inventory never sees the catalog's Eloquent model.
+
+<Callout variant="warning" title="A shared model is a shared schema">
+  If two modules both use `Catalog\Models\Product`, they are one module with two folders. Any change to that model is a change to both. Cross-module references go through contracts and DTOs.
+</Callout>
+
+## Enforcing boundaries
+
+Conventions erode. Enforce them with repeatable checks:
+
+**Architecture tests.** Tools such as Pest's architecture plugin or PHPArkitect assert namespace dependency rules:
+
+```php title="tests/Architecture/ModulesTest.php"
+<?php
+
+arch('inventory does not depend on procurement internals')
+    ->expect('App\Modules\Inventory')
+    ->not->toUse('App\Modules\Procurement\Models');
+
+arch('modules depend on catalog only through its api')
+    ->expect('App\Modules\Inventory')
+    ->not->toUse('App\Modules\Catalog\Models');
+
+arch('shared kernel stays small and framework-free')
+    ->expect('App\Shared')
+    ->not->toUse('Illuminate\Http');
+```
+
+**Composer boundary (optional).** For stricter enforcement, modules can be separate Composer packages with explicit `require` entries. Heavier, but the dependency graph becomes the package manager's problem.
+
+**Database ownership.** Each module owns its tables. Others read through the module's API, not through joins across ownership. This is the rule that survives extraction.
+
+<Hint title="Enforce the database boundary first">
+  Namespace rules catch imports; they do not catch a query that joins across two modules' tables. Start by assigning table ownership and forbidding cross-module joins in review. It is the boundary that matters most for later extraction.
+</Hint>
+
+## Sharing data without sharing tables
+
+Two modules often need the same fact. Options, from best to worst:
+
+1. **Ask the owner.** Inventory calls `CatalogApi::productSummary()` for the product name and price basis.
+2. **Subscribe to events.** Billing listens to `OrderPlaced` and stores what it needs, rather than querying orders live.
+3. **Project a read model.** A reporting module maintains a denormalized view updated by events.
+4. **Join across modules.** Fast to write, couples the schemas, blocks extraction.
+
+```php
+// Good: ask the owner.
+$product = $this->catalog->productSummary($productId);
+
+// Bad: reach into another module's table.
+$product = DB::table('catalog_products')->where('id', $productId)->first();
+```
+
+The fourth option is sometimes pragmatic inside one deployable unit, but it must be a conscious, documented exception, because it is the coupling that makes extraction expensive.
+
+## Extraction planning
+
+The point of a modular monolith is that extraction stays possible. Keep the option cheap:
+
+| Capability | Kept in-process | Extraction signal |
+| --- | --- | --- |
+| Catalog | Yes | Read-heavy, stable, rarely extracted first |
+| Inventory | Yes | Contention under load; independent scaling need |
+| Procurement | Yes | Third-party integration boundaries |
+| Billing | Yes | Regulatory isolation or separate team |
+| Notifications | Yes | High fan-out; a good first extraction |
+
+Before extracting, the boundary must already exist: a public contract, no shared tables, events instead of synchronous reads where possible. Extracting a module that is still entangled produces a distributed monolith.
+
+<Callout variant="danger" title="Extracting before the boundary exists">
+  Moving a tangled module into its own service hides the coupling behind a network hop. Latency, partial failure and version skew are added to problems that were previously local. Establish the module boundary first; extract second.
+</Callout>
+
+## A request through modules
+
+<FlowDiagram
+  title="Placing an order across modules"
+  steps={[
+    { title: "HTTP", detail: "Order endpoint in the Billing or Orders module validates input." },
+    { title: "Catalog", detail: "Fetch product summaries through `CatalogApi`." },
+    { title: "Inventory", detail: "Reserve stock through the inventory contract." },
+    { title: "Persistence", detail: "The owning module writes its tables in one transaction." },
+    { title: "Event", detail: "`OrderPlaced` is dispatched after commit." },
+    { title: "Reaction", detail: "Billing and notifications react without querying order tables." },
+  ]}
+  caption="Each module owns its write. Cross-module reads go through contracts; reactions go through events."
+/>
+
+## Testing module boundaries
+
+Two kinds of test keep the design honest:
+
+- **Architecture tests** prove the dependency rules at build time.
+- **Contract tests** prove each module's public API behaves as promised.
+
+```php title="tests/Feature/Modules/CatalogApiTest.php"
+<?php
+
+use App\Modules\Catalog\CatalogApi;
+
+it('returns a summary for an existing product', function () {
+    $product = Product::factory()->create(['name' => 'Espresso Beans']);
+
+    $summary = app(CatalogApi::class)->productSummary($product->id);
+
+    expect($summary->name)->toBe('Espresso Beans');
+});
+```
+
+Contract tests are the ones that survive extraction: the same assertions run whether the API is a local class or an HTTP client.
+
+<Steps>
+  <Step title="List capabilities">
+    Write the business capabilities in the language the company uses: catalog, inventory, procurement, billing.
+  </Step>
+  <Step title="Assign ownership">
+    Give every table and every feature an owning module.
+  </Step>
+  <Step title="Define public APIs">
+    Each module exposes a small contract and hides its models.
+  </Step>
+  <Step title="Forbid cross-module internals">
+    Architecture tests fail on imports of another module's models.
+  </Step>
+  <Step title="Replace joins with contracts or events">
+    Ask the owner or subscribe to events; document pragmatic exceptions.
+  </Step>
+  <Step title="Keep extraction cheap">
+    Contract tests, no shared tables, events for reactions.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Modular monolith",
+      strengths: "Enforced boundaries; one deployable; cheap extraction path",
+      costs: "Discipline and architecture tests required",
+      useWhen: "Most growing applications",
+    },
+    {
+      approach: "Layer cake monolith",
+      strengths: "Familiar Laravel structure",
+      costs: "Features cut across layers; hidden coupling",
+      useWhen: "Small apps before a boundary is needed",
+    },
+    {
+      approach: "Microservices",
+      strengths: "Independent scaling and deployment",
+      costs: "Network latency, partial failure, ops burden",
+      useWhen: "Real scaling or org constraints",
+    },
+    {
+      approach: "Shared tables across modules",
+      strengths: "Fast to write joins",
+      costs: "Couples schemas; blocks extraction",
+      useWhen: "Documented exceptions only",
+    },
+    {
+      approach: "Composer-package modules",
+      strengths: "Strongest in-process boundary",
+      costs: "Setup and versioning overhead",
+      useWhen: "Large teams needing hard walls",
+    },
+  ]}
+  caption="One deployable unit, explicit module contracts, and boundaries enforced in CI. Extract only when a real signal appears."
+/>
+
+## Common mistakes
+
+- **Splitting by technical layer.** Hides coupling instead of reducing it.
+- **A module per table.** Tables are not capabilities.
+- **Shared models across modules.** They are one module with two folders.
+- **Architecture rules without tests.** Boundaries erode in a quarter.
+- **Cross-module joins as the default.** Couples schemas and blocks extraction.
+- **Events used for synchronous reads.** Turns a call into an async puzzle.
+- **Extracting a module before its boundary exists.** A distributed monolith.
+- **No table ownership.** Anyone can write anywhere.
+- **Microservices for an organizational fashion.** Cost without a signal.
+- **Modules without owners.** No one defends the boundary.
+
+## Summary
+
+A modular monolith groups code by business capability, gives each module a small public contract, and enforces the boundaries with architecture tests and table ownership. Cross-module data flows through contracts or events, never through another module's models or tables. The result is a single deployable unit with the seams a future extraction needs.
+
+Reserve microservices for signals that justify distribution — independent scaling, regulatory isolation, separate teams — and extract only after the boundary already exists. With Module 10's architecture in place, the next module makes correctness explicit where money, inventory and concurrency meet.
+
+<KnowledgeCheck
+  question="Why is organizing by technical layer a poor module boundary?"
+  options={[
+    "It uses too many folders.",
+    "Every feature cuts across all layers, so coupling is hidden rather than reduced.",
+    "Laravel requires capability folders.",
+    "It prevents dependency injection.",
+  ]}
+  answer={1}
+  explanation="Layers group by technical role, not business change. Features touch every layer, which hides which capabilities depend on which."
+/>
+
+<KnowledgeCheck
+  question="How should one module access another module's data?"
+  options={[
+    "By importing its Eloquent models.",
+    "By joining its tables directly.",
+    "Through the owning module's public contract or events.",
+    "By copying the tables.",
+  ]}
+  answer={2}
+  explanation="Contracts and events keep modules decoupled. Importing models or joining tables makes them one module with two folders."
+/>
+
+<KnowledgeCheck
+  question="When is extracting a module into a service reasonable?"
+  options={[
+    "As soon as the code compiles.",
+    "After a clear boundary exists and a signal justifies distribution.",
+    "Whenever there are more than three developers.",
+    "Before defining any contracts.",
+  ]}
+  answer={1}
+  explanation="Extraction adds network and operational costs. It pays when the boundary already exists and scaling, isolation or team ownership justify it."
+/>
+
+<KnowledgeCheck
+  question="What do architecture tests enforce that code review often misses?"
+  options={[
+    "Database performance.",
+    "Namespace dependency rules between modules.",
+    "HTTP status codes.",
+    "Queue throughput.",
+  ]}
+  answer={1}
+  explanation="Architecture tests assert that one module does not import another's internals, catching boundary erosion that review overlooks over time."
+/>
+
+## Challenge
+
+<Challenge
+  title="Design RetailOS as a modular monolith"
+  deliverables={[
+    "A capability map with an owning module for every table and feature.",
+    "A public contract per module and the models it hides.",
+    "Architecture tests forbidding cross-module internals.",
+    "A data-flow plan using contracts or events instead of cross-module joins.",
+    "An extraction readiness note for one module.",
+  ]}
+>
+  Take a layer-organized application and regroup it by capability. Assign table ownership, define each module's public API, and write architecture tests that fail on illegal imports. Replace three cross-module joins with contracts or events, and document one exception you chose to keep.
+</Challenge>
+
+<Exercise title="Find the hidden module" difficulty="warm-up">
+  Take a feature and list every folder it touches in a layer cake. Rewrite the list as the capability it belongs to, then note which couplings would need a contract.
+</Exercise>
+
+<Exercise title="Break a boundary on purpose" difficulty="applied">
+  Add an architecture test forbidding one module from importing another module's models, then make an illegal import and confirm the test fails. Fix the import by introducing a contract method.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Organize by business capability, not technical layer.",
+    "A module is a capability that changes as a unit and has an owner.",
+    "Expose a small public contract; hide models and internals.",
+    "Enforce boundaries with architecture tests and table ownership.",
+    "Share data through contracts or events, not cross-module joins.",
+    "Extract only after the boundary exists and a signal justifies it.",
+    "Keep the extraction path cheap with contract tests.",
+    "Microservices are a deployment answer, not a code-organization fix.",
+  ]}
+/>
+
+## Further reading
+
+- Sam Newman: *Monolith to Microservices* — seams and extraction
+- Martin Fowler: [Microservice premium](https://martinfowler.com/bliki/MicroservicePremium.html)
+- Laravel docs: [Package development](https://laravel.com/docs/packages)
+- Pest: [Architecture testing](https://pestphp.com/docs/arch-testing)
+- Book: *Software Architecture: The Hard Parts* — decomposition trade-offs
+- Article: "Modular monolith" — Shopify and other engineering blogs

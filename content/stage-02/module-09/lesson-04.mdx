@@ -1,0 +1,440 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Clients spend most of their code handling success and most of their debugging handling failure. If every endpoint invents its own error shape, every client writes a different parser, and support has no way to correlate a user's report with a server log.
+
+This lesson is about making failure a first-class part of the API contract: a consistent error envelope, validation errors that point at fields, domain errors mapped to HTTP status codes without ambiguity, and a correlation identifier that ties the response to the log line.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Define one error envelope for the whole API.
+- Map domain failures to status codes deliberately.
+- Shape validation errors so clients can highlight fields.
+- Avoid leaking stack traces, SQL and internal identifiers.
+- Include a correlation ID end to end.
+- Test error responses as carefully as success responses.
+
+## The real-world problem: five shapes for one failure
+
+RetailOS's API returned whatever each framework layer produced:
+
+- A validation failure: `{"message": "...", "errors": {"email": ["..."]}}` from Laravel.
+- A policy denial: plain `"Forbidden"` text.
+- A missing model: a 404 with `{"message": "No query results for model [App\\Models\\Order] 42"}`.
+- A database deadlock: a 500 HTML page from the debug renderer.
+- A domain rule: `{"error": "order_locked", "msg": "Cannot edit a submitted order"}` written by hand.
+
+The mobile app handled three of them. The fourth crashed its parser. The fifth was invisible because the app looked for `message`, not `msg`. Support tickets said "it just fails", and the logs had no identifier to connect them to a request.
+
+The fix was a single error contract modelled on RFC 9457 (Problem Details):
+
+```json
+{
+  "type": "https://docs.retailos.example/errors/order-locked",
+  "title": "Order is locked",
+  "status": 409,
+  "detail": "Orders cannot be edited after submission.",
+  "instance": "/api/v1/orders/42",
+  "code": "order_locked",
+  "request_id": "01J8Z9K3..."
+}
+```
+
+Every failure, from validation to a 500, used the same keys.
+
+<Callout variant="insight" title="Errors are part of the contract">
+  A client's error handling is exercised far less than its success path, so it is more fragile. A stable, documented error shape is worth more than a clever one.
+</Callout>
+
+## The envelope
+
+Pick keys once and never change them:
+
+| Key | Purpose | Stable |
+| --- | --- | --- |
+| `type` | A URI identifying the error class | Yes |
+| `title` | Short, human-readable summary | Yes |
+| `status` | HTTP status code, repeated in the body | Yes |
+| `detail` | Human-readable explanation for this occurrence | Yes |
+| `instance` | The request path that failed | Yes |
+| `code` | Machine-readable constant for branching | Yes |
+| `request_id` | Correlation identifier | Yes |
+| `errors` | Field-level validation errors, when applicable | Yes, additive |
+
+`type` and `code` serve different audiences: `type` is a documentation URL humans can visit; `code` is the string a client switches on. Keep both, and never make a client parse `detail`.
+
+```php title="app/Exceptions/ApiExceptionRenderer.php (excerpt)"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Exceptions;
+
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Throwable;
+
+final class ApiExceptionRenderer
+{
+    public function render(Throwable $e, Request $request): JsonResponse
+    {
+        $status = $e instanceof HttpExceptionInterface
+            ? $e->getStatusCode()
+            : 500;
+
+        return response()->json([
+            'type' => $this->typeFor($e),
+            'title' => $this->titleFor($status),
+            'status' => $status,
+            'detail' => $this->detailFor($e, $status),
+            'instance' => $request->path(),
+            'code' => $this->codeFor($e),
+            'request_id' => $request->attributes->get('request_id'),
+        ], $status);
+    }
+
+    private function detailFor(Throwable $e, int $status): string
+    {
+        return $status >= 500
+            ? 'An unexpected error occurred. Quote the request id when contacting support.'
+            : $e->getMessage();
+    }
+}
+```
+
+The `detailFor` branch is the important line: a 500 must never expose the exception message, because it may contain SQL, file paths or secrets.
+
+<Callout variant="danger" title="500 details are an information leak">
+  A production 500 that returns the exception message hands an attacker the stack shape. Log the details with the request id; return a generic message and the id to the client.
+</Callout>
+
+## Mapping domain failures to status
+
+| Situation | Status | Code | Notes |
+| --- | --- | --- | --- |
+| Validation failed | 422 | `validation_failed` | Include `errors` keyed by field |
+| Unauthenticated | 401 | `unauthenticated` | No actor or expired credential |
+| Authenticated but not allowed | 403 | `forbidden` | Do not reveal the resource |
+| Resource does not exist | 404 | `not_found` | Use for cross-tenant too |
+| Method not allowed | 405 | `method_not_allowed` | Include `Allow` header |
+| State conflict | 409 | `conflict` | e.g. order locked, version mismatch |
+| Precondition failed | 412 | `precondition_failed` | `If-Match` mismatch |
+| Rate limited | 429 | `rate_limited` | Include `Retry-After` |
+| Server fault | 500 | `server_error` | Generic detail, log the rest |
+| Upstream unavailable | 503 | `unavailable` | Include `Retry-After` |
+
+The distinction that teams blur most is **400 vs 422**. Use 400 for a malformed request the server cannot parse (bad JSON). Use 422 for a well-formed request whose values fail validation. Both are client errors; the difference tells the client whether to retry with different syntax or different values.
+
+## Validation errors
+
+Validation is the error clients see most, so its shape matters:
+
+```json
+{
+  "type": "https://docs.retailos.example/errors/validation-failed",
+  "title": "The request could not be validated",
+  "status": 422,
+  "detail": "2 fields are invalid.",
+  "instance": "/api/v1/orders",
+  "code": "validation_failed",
+  "request_id": "01J8Z9K3...",
+  "errors": {
+    "supplier_id": ["The selected supplier is invalid."],
+    "lines.0.quantity": ["The quantity must be at least 1."]
+  }
+}
+```
+
+Rules:
+
+- **Key by field path.** `lines.0.quantity` lets a client highlight the exact input, including nested arrays.
+- **Arrays of strings.** A client can render the first or all; a nested object invites format drift.
+- **No HTML.** Escape when rendering; never send markup in an API error.
+- **Stable messages are optional; stable codes are not.** The human message may be localised; the field path and code are the contract.
+
+Override Laravel's default validation response in the exception handler so it uses the same envelope:
+
+```php title="bootstrap/app.php (excerpt)"
+->withExceptions(function (Exceptions $exceptions) {
+    $exceptions->render(function (ValidationException $e, Request $request) {
+        if (! $request->is('api/*')) {
+            return null;
+        }
+
+        return response()->json([
+            'type'   => 'https://docs.retailos.example/errors/validation-failed',
+            'title'  => 'The request could not be validated',
+            'status' => 422,
+            'detail' => count($e->errors()) . ' fields are invalid.',
+            'instance' => $request->path(),
+            'code'   => 'validation_failed',
+            'request_id' => $request->attributes->get('request_id'),
+            'errors' => $e->errors(),
+        ], 422);
+    });
+})
+```
+
+<Hint title="Do not leak the tenant check as a 403">
+  For a resource in another tenant, return 404, not 403. A 403 confirms the record exists, which is itself information. Be consistent across every endpoint so an attacker cannot infer existence from the status mix.
+</Hint>
+
+## Correlation identifiers
+
+Every response — success and failure — should carry a request id. On success it is a header; on failure it is also in the body so the client can display it.
+
+```php title="app/Http/Middleware/AssignRequestId.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\Response;
+
+final class AssignRequestId
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $requestId = $request->header('X-Request-Id') ?? (string) Str::ulid();
+
+        $request->attributes->set('request_id', $requestId);
+
+        $response = $next($request);
+        $response->headers->set('X-Request-Id', $requestId);
+
+        return $response;
+    }
+}
+```
+
+Add the id to the log context so a support ticket number leads straight to the log line:
+
+```php
+Log::withContext(['request_id' => $request->attributes->get('request_id')]);
+```
+
+Respect an inbound `X-Request-Id` when it comes from a trusted gateway, so a trace spans services. Do not trust it blindly: validate its format and length, or an attacker can inject log-parsing payloads.
+
+## Error handling flow
+
+<FlowDiagram
+  title="From failure to contract"
+  steps={[
+    { title: "Throw or abort", detail: "Domain code throws a typed exception; controllers authorize and abort." },
+    { title: "Map", detail: "The exception renderer maps the type to status, code and title." },
+    { title: "Redact", detail: "5xx detail becomes generic; stack traces and SQL are logged, not returned." },
+    { title: "Correlate", detail: "Attach the request id to body, header and log context." },
+    { title: "Respond", detail: "One envelope, one content type, consistent across every endpoint." },
+  ]}
+  caption="Application code expresses intent; the renderer owns the wire format. That separation keeps the contract stable as code changes."
+/>
+
+## Testing errors
+
+Error tests are usually missing. Add them at the contract level:
+
+```php title="tests/Feature/Api/ErrorContractTest.php"
+<?php
+
+use App\Models\Order;
+
+it('returns the error envelope for a missing resource', function () {
+    $this->getJson('/api/v1/orders/0192-does-not-exist')
+        ->assertNotFound()
+        ->assertJsonPath('code', 'not_found')
+        ->assertJsonPath('status', 404)
+        ->assertJsonStructure(['type', 'title', 'status', 'detail', 'instance', 'request_id']);
+});
+
+it('returns field-level validation errors', function () {
+    $this->postJson('/api/v1/orders', ['supplier_id' => 999999])
+        ->assertStatus(422)
+        ->assertJsonPath('code', 'validation_failed')
+        ->assertJsonStructure(['errors' => ['supplier_id']]);
+});
+
+it('does not leak internals on a server error', function () {
+    $this->mock(OrderService::class)->shouldReceive('submit')->andThrow(new RuntimeException('SQL: select * from secrets'));
+
+    $response = $this->postJson('/api/v1/orders/0192/submit');
+
+    $response->assertStatus(500)
+        ->assertJsonPath('code', 'server_error')
+        ->assertJsonMissingPath('detail_sql');
+    expect($response->json('detail'))->not->toContain('SQL');
+});
+```
+
+The third test is the one that catches a debug renderer left enabled in production.
+
+<Callout variant="warning" title="Debug mode changes the contract">
+  `APP_DEBUG=true` returns stack traces and different shapes. Ensure staging and production run with debug off, and test the error envelope in an environment that matches production.
+</Callout>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Problem Details (RFC 9457)",
+      strengths: "Standard, documented, extensible",
+      costs: "More keys than a bare message",
+      useWhen: "Public and partner APIs",
+    },
+    {
+      approach: "Minimal `{message}` envelope",
+      strengths: "Simple to produce",
+      costs: "No machine code; clients parse prose",
+      useWhen: "Internal tools with one client",
+    },
+    {
+      approach: "Per-endpoint error shapes",
+      strengths: "Tailored messages",
+      costs: "Every client writes a parser per endpoint",
+      useWhen: "Never",
+    },
+    {
+      approach: "Generic 500 detail",
+      strengths: "No information leak",
+      costs: "Support needs the request id",
+      useWhen: "Every production server error",
+    },
+    {
+      approach: "404 for cross-tenant resources",
+      strengths: "Does not confirm existence",
+      costs: "Can confuse legitimate users",
+      useWhen: "Consistently, across all endpoints",
+    },
+  ]}
+  caption="One envelope, stable codes, safe details and a correlation id. Test the failures as carefully as the successes."
+/>
+
+## Common mistakes
+
+- **A different error shape per layer.** Clients write many parsers.
+- **Returning exception messages on 500.** Leaks SQL, paths and internals.
+- **403 for another tenant's resource.** Confirms existence.
+- **400 for validation failures.** Ambiguous retry semantics.
+- **Validation errors keyed only by top-level field.** Nested inputs cannot be highlighted.
+- **No machine-readable code.** Clients parse human prose.
+- **No request id.** Support cannot correlate a report with a log.
+- **Trusting an inbound `X-Request-Id` blindly.** Log injection.
+- **Shipping HTML error pages for API routes.** Content-type mismatch.
+- **Testing only the success path.** The error contract drifts unnoticed.
+
+## Summary
+
+Define one error envelope, ideally Problem Details, with stable `type`, `code` and `status`, a safe `detail`, the failing `instance` and a `request_id`. Map domain failures to status codes deliberately: 422 for validation, 409 for state conflicts, 404 for missing or cross-tenant resources, generic detail for 5xx. Shape validation errors by field path so clients can highlight inputs.
+
+Attach a correlation id to every response and to the log context, and test the error contract in a production-like environment. The next lesson addresses how to change all of this — routes, shapes, errors — without breaking the clients already depending on it.
+
+<KnowledgeCheck
+  question="Why should a 500 response return a generic detail message?"
+  options={[
+    "Generic messages are shorter.",
+    "Exception messages can contain SQL, file paths and secrets that aid an attacker.",
+    "The HTTP specification requires it.",
+    "It improves caching.",
+  ]}
+  answer={1}
+  explanation="Server error messages often include internal details. Return a generic message plus a request id, and keep the specifics in the logs."
+/>
+
+<KnowledgeCheck
+  question="When should an endpoint return 422 instead of 400?"
+  options={[
+    "When the request body is malformed JSON.",
+    "When the request is well-formed but field values fail validation.",
+    "When the user is unauthenticated.",
+    "When the server is down.",
+  ]}
+  answer={1}
+  explanation="400 is for requests the server cannot parse; 422 is for well-formed requests whose values are invalid. The distinction guides the client's retry."
+/>
+
+<KnowledgeCheck
+  question="Why return 404 for a resource that exists in another tenant?"
+  options={[
+    "Because the database query failed.",
+    "A 403 would confirm that the resource exists, which leaks information.",
+    "404 is faster to render.",
+    "It bypasses authorization.",
+  ]}
+  answer={1}
+  explanation="Returning 403 for a resource the caller cannot see confirms its existence. A consistent 404 avoids that signal."
+/>
+
+<KnowledgeCheck
+  question="What is the purpose of a request id in API responses?"
+  options={[
+    "To authenticate the client.",
+    "To correlate a client-visible failure with server logs and traces.",
+    "To version the API.",
+    "To compress the response.",
+  ]}
+  answer={1}
+  explanation="A request id connects a response, a support ticket and a log line, which is essential for diagnosing failures that return a generic message."
+/>
+
+## Challenge
+
+<Challenge
+  title="Implement the error contract"
+  deliverables={[
+    "A single error envelope used by every endpoint.",
+    "A mapping table from domain failures to status and code.",
+    "Validation errors keyed by nested field path.",
+    "A correlation id attached to body, header and logs.",
+    "Tests for 404, 422 and a redacted 500.",
+  ]}
+>
+  Audit an API's failure responses, collect one example of each distinct shape, and unify them under one renderer. Preserve the status codes clients already branch on, add a machine-readable code and request id, and prove with tests that a 500 never leaks internals. Then document the envelope for consumers.
+</Challenge>
+
+<Exercise title="Collect the shapes" difficulty="warm-up">
+  Trigger five different failures against an API — validation, unauthorized, missing, conflict and server error — and record the response body and status for each. Identify which keys differ and which are duplicated.
+</Exercise>
+
+<Exercise title="Redact the server error" difficulty="applied">
+  Force an exception that includes a SQL fragment and confirm the current response exposes it. Add a renderer that returns a generic detail with a request id, and a test asserting the SQL text is absent from the body but present in the logs.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Errors are part of the API contract, not an afterthought.",
+    "Use one envelope with stable `type`, `code` and `status`.",
+    "422 for validation, 409 for conflicts, 404 for missing or cross-tenant.",
+    "Never return exception messages on 500.",
+    "Key validation errors by nested field path.",
+    "Include a request id in every response and in the logs.",
+    "Keep debug mode off in production-like environments.",
+    "Test error responses as carefully as success responses.",
+  ]}
+/>
+
+## Further reading
+
+- RFC 9457: [Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
+- Laravel docs: [Error handling](https://laravel.com/docs/errors)
+- Laravel docs: [Validation](https://laravel.com/docs/validation)
+- RFC 9110: [HTTP status codes](https://www.rfc-editor.org/rfc/rfc9110#name-status-codes)
+- Microsoft: [API error handling guidance](https://learn.microsoft.com/en-us/azure/architecture/best-practices/api-design#error-handling)
+- OWASP: [Error handling cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html)

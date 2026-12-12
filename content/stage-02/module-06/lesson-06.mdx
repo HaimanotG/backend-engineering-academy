@@ -1,0 +1,490 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Eloquent's ergonomics are optimized for the single-aggregate case: load a model, change it, save it. Most production systems also have the other cases — the nightly export, the idempotent import, the dashboard over millions of rows, the read path that joins six tables. Those do not fit the active record shape, and forcing them into it produces the worst bugs in a Laravel codebase: out-of-memory workers, duplicate rows under concurrency, and queries that look innocent but scan a table.
+
+This lesson covers the patterns that handle those cases: subqueries, upserts, streaming, and the deliberate read model. It ends with the honest question of when Eloquent is the wrong tool.
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Use subqueries and `withAggregate` instead of loading rows to filter on them.
+- Write idempotent upserts backed by real unique constraints.
+- Stream large datasets with `chunkById`, `lazyById` or `cursor`.
+- Recognise the race in `updateOrCreate` and close it.
+- Decide when a read model or query object is justified.
+- Test the concurrency and memory behavior that these patterns protect.
+
+## The real-world problem: the export that killed the worker
+
+RetailOS runs a nightly export of stock movements to a warehouse system. The command loads everything:
+
+```php
+$movements = StockMovement::with('product')->get();
+
+foreach ($movements as $movement) {
+    $rows[] = [
+        'sku' => $movement->product->sku,
+        'delta' => $movement->delta,
+        'occurred_at' => $movement->occurred_at->toIso8601String(),
+    ];
+}
+
+Storage::put('exports/stock.csv', csv($rows));
+```
+
+It worked when the table had 50,000 rows. At four million, the worker exhausts memory and is killed. The retry starts from zero, fails again, and the export is three days stale. The `with('product')` does not help: it is one query for products and one giant result set for movements, all hydrated into models.
+
+A second incident shares the cause. An import uses `updateOrCreate()` per row to keep supplier prices current. Two import workers run in parallel, both find no row, both insert, and the supplier price table now has duplicate `(supplier_id, product_id)` pairs. The application reads the first one; the second is invisible until a report sums both.
+
+Both bugs come from using the aggregate-oriented API for bulk work. The fixes are a streaming read and a constraint-backed upsert.
+
+<Callout variant="insight" title="Bulk work is a different problem">
+  Loading two million models optimizes for object convenience you never use. Streaming and set-based writes optimize for the shape of the work. Choose the tool for the work, not for the abstraction you use elsewhere.
+</Callout>
+
+## Subqueries
+
+A subquery lets the database answer a question without hydrating rows to answer it in PHP.
+
+### Selecting a derived value
+
+```php
+$latestPrice = PriceHistory::query()
+    ->select('price_minor')
+    ->whereColumn('price_history.product_id', 'products.id')
+    ->orderByDesc('effective_at')
+    ->limit(1);
+
+$products = Product::query()
+    ->where('tenant_id', $tenantId)
+    ->select('id', 'sku', 'name')
+    ->addSelect(['current_price_minor' => $latestPrice])
+    ->get();
+```
+
+The subquery is correlated: it runs per product inside the database, not per product over the network.
+
+### Filtering on a relationship
+
+`whereHas` compiles to an `exists` subquery:
+
+```php
+PurchaseOrder::query()
+    ->whereHas('lines', fn ($query) => $query->where('quantity', '>', 100))
+    ->get();
+```
+
+It answers "orders that have at least one large line" without loading lines. `whereDoesntHave` is the inverse. `whereRelation` is a shortcut for a condition on a relationship:
+
+```php
+PurchaseOrder::query()
+    ->whereRelation('supplier', 'active', true)
+    ->get();
+```
+
+For counts and sums, `withAggregate` is the general form behind `withCount` and `withSum`:
+
+```php
+PurchaseOrder::query()
+    ->withAggregate('lines as total_quantity', 'sum(quantity)')
+    ->withAggregate('lines as max_unit_cost', 'max(unit_cost_minor)')
+    ->get();
+```
+
+<Callout variant="warning" title="`whereHas` is not free">
+  A correlated `exists` runs per outer row unless the planner can decorrelate it. On large tables, compare it with a join to a grouped subquery using `EXPLAIN`. The readable form is not always the fast form.
+</Callout>
+
+## Upserts
+
+An upsert inserts new rows and updates existing ones in a single statement. In PostgreSQL it compiles to `INSERT ... ON CONFLICT DO UPDATE`, which is atomic.
+
+```php
+DB::table('supplier_prices')->upsert(
+    [
+        ['supplier_id' => 1, 'product_id' => 10, 'unit_cost_minor' => 499, 'updated_at' => now()],
+        ['supplier_id' => 1, 'product_id' => 11, 'unit_cost_minor' => 899, 'updated_at' => now()],
+    ],
+    uniqueBy: ['supplier_id', 'product_id'],
+    update: ['unit_cost_minor', 'updated_at'],
+);
+```
+
+Three properties matter:
+
+- **`uniqueBy` must match a real unique index.** Without it, `ON CONFLICT` has no arbiter and the statement fails or inserts duplicates. In SQLite and some drivers the behavior differs; confirm on your database.
+- **The update list is explicit.** Columns not listed keep their existing values.
+- **No model events fire.** Upserts bypass Eloquent entirely. If a side effect must happen, it belongs in the calling action, not an observer.
+
+### The race in `updateOrCreate`
+
+```php
+// Two workers can both see "not found" and both insert.
+SupplierPrice::updateOrCreate(
+    ['supplier_id' => $supplierId, 'product_id' => $productId],
+    ['unit_cost_minor' => $cost],
+);
+```
+
+`updateOrCreate` is a `first()` followed by an `insert()` or `update()`. It is not atomic. The fix is a unique constraint plus one of:
+
+```php
+// Atomic upsert.
+SupplierPrice::upsert([[...]], ['supplier_id', 'product_id'], ['unit_cost_minor']);
+
+// Insert if absent, otherwise read the existing row.
+SupplierPrice::firstOrCreate([...], [...]); // still a race, but the unique index turns it into a recoverable conflict
+
+// Laravel 11+: atomic create-or-first.
+SupplierPrice::createOrFirst([...], [...]);
+```
+
+`createOrFirst` handles the unique-violation race by catching the conflict and reading the existing row. It still depends on the unique index existing. The index is the guarantee; the method is the recovery.
+
+```sql
+CREATE UNIQUE INDEX supplier_prices_pair
+    ON supplier_prices (supplier_id, product_id);
+```
+
+<Callout variant="danger" title="An upsert without a unique constraint is a duplicate generator">
+  `upsert` with `uniqueBy` on columns that are not unique will not protect you. Verify the index with `\d+ supplier_prices` before trusting the statement. The database enforces uniqueness; the method only specifies which conflict to handle.
+</Callout>
+
+## Streaming large datasets
+
+Four APIs, three trade-offs:
+
+| API | Memory | Stable under writes | Use when |
+| --- | --- | --- | --- |
+| `get()` | Whole result | n/a | Small, bounded results |
+| `chunk($n, $cb)` | One chunk | No (offset drift) | Static snapshots |
+| `chunkById($n, $cb)` | One chunk | Yes | Processing and updating rows |
+| `lazyById($n)` | One chunk | Yes | Same, as a generator |
+| `cursor()` | One row | No (open cursor) | Read-only export |
+
+### `chunkById`
+
+```php
+StockMovement::query()
+    ->with('product:id,sku')
+    ->orderBy('id')
+    ->chunkById(1000, function ($movements) use ($writer) {
+        foreach ($movements as $movement) {
+            $writer->write([
+                'sku' => $movement->product->sku,
+                'delta' => $movement->delta,
+                'occurred_at' => $movement->occurred_at->toIso8601String(),
+            ]);
+        }
+    });
+```
+
+`chunkById` paginates by the last seen primary key rather than an offset, so inserting or deleting rows mid-run does not skip or duplicate. It still eager-loads products per chunk, which is correct: 1,000 movements produce one query for products, not 1,000.
+
+Do not modify the chunk key. If the callback updates `id`, the next page can skip or repeat rows. If you must change a column used for ordering, use a separate `updated_at` cursor and accept the trade.
+
+### `lazyById`
+
+`lazyById` returns a lazy collection you can iterate with `foreach`, with the same keyset stability:
+
+```php
+foreach (StockMovement::query()->lazyById(1000) as $movement) {
+    // ...
+}
+```
+
+It is the ergonomic version of `chunkById` when you do not need the chunk boundaries.
+
+### `cursor`
+
+`cursor()` uses an unbuffered database cursor and hydrates one model at a time:
+
+```php
+foreach (StockMovement::query()->with('product:id,sku')->cursor() as $movement) {
+    // ...
+}
+```
+
+Memory stays flat, but the cursor holds a connection open for the whole run, and only one cursor can be active on a connection. It is ideal for read-only exports and wrong for anything that issues other queries inside the loop on the same connection.
+
+<Callout variant="note" title="Streaming does not remove the query count">
+  `cursor()` streams rows, but accessing a relationship inside the loop still lazy-loads per row unless eager-loaded. Eager loading with a cursor loads the relation for the whole cursor in one query, which can itself be large. Measure memory, not just row count.
+</Callout>
+
+## Read models and query objects
+
+Some reads are not aggregates. A dashboard that joins orders, refunds, suppliers and stock, groups by month and computes conditional totals is a query, not a model graph. Forcing it into Eloquent produces a chain that hides the SQL and hydrates objects nobody uses.
+
+A query object makes the read explicit:
+
+```php title="app/Queries/MonthlyRevenue.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Queries;
+
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+
+final class MonthlyRevenue
+{
+    /** @return Collection<int, object{month: string, net_minor: int}> */
+    public function forTenant(int $tenantId, string $from, string $to): Collection
+    {
+        return DB::table('orders')
+            ->where('orders.tenant_id', $tenantId)
+            ->whereBetween('orders.created_at', [$from, $to])
+            ->leftJoin('refunds', 'refunds.order_id', '=', 'orders.id')
+            ->groupByRaw("date_trunc('month', orders.created_at at time zone 'UTC')")
+            ->orderByRaw('1')
+            ->selectRaw("to_char(date_trunc('month', orders.created_at at time zone 'UTC'), 'YYYY-MM') as month")
+            ->selectRaw('coalesce(sum(orders.total_minor - coalesce(refunds.amount_minor, 0)), 0)::bigint as net_minor')
+            ->get();
+    }
+}
+```
+
+The class has a name, a typed return, a tenant argument and a test. It is not a repository and it does not pretend to be a model. It is a read model, and it is allowed to use SQL directly.
+
+### CQRS-lite
+
+You do not need event sourcing to separate reads from writes. A pragmatic split is:
+
+- **Writes** go through models and actions, with transactions and domain rules.
+- **Reads** that span aggregates or need aggregates go through query objects returning DTOs.
+
+This keeps the model focused on invariants and lets reports evolve without dragging the write model along.
+
+<LayerDiagram
+  title="A pragmatic split"
+  layers={[
+    {
+      title: "Write model",
+      detail: "aggregates and invariants",
+      items: ["Eloquent models", "actions", "transactions", "events"],
+    },
+    {
+      title: "Read model",
+      detail: "shaped for one consumer",
+      items: ["query objects", "DTOs", "SQL / query builder"],
+    },
+    {
+      title: "Reports",
+      detail: "scheduled and analytical",
+      items: ["materialized views", "aggregate tables", "exports"],
+    },
+  ]}
+  caption="Use models for invariants and query objects for reads. Reports can bypass both and read projections directly."
+/>
+
+## Testing bulk behavior
+
+```php title="tests/Feature/BulkTest.php"
+<?php
+
+use App\Models\SupplierPrice;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+
+it('upserts without duplicating under a unique constraint', function () {
+    SupplierPrice::upsert([
+        ['supplier_id' => 1, 'product_id' => 1, 'unit_cost_minor' => 100],
+        ['supplier_id' => 1, 'product_id' => 1, 'unit_cost_minor' => 120],
+    ], ['supplier_id', 'product_id'], ['unit_cost_minor']);
+
+    expect(SupplierPrice::count())->toBe(1)
+        ->and(SupplierPrice::first()->unit_cost_minor)->toBe(120);
+});
+
+it('rejects a duplicate pair when the constraint is the only guard', function () {
+    SupplierPrice::create(['supplier_id' => 1, 'product_id' => 1, 'unit_cost_minor' => 100]);
+
+    $this->expectException(QueryException::class);
+
+    SupplierPrice::create(['supplier_id' => 1, 'product_id' => 1, 'unit_cost_minor' => 120]);
+});
+```
+
+For streaming, assert memory or row counts rather than timing:
+
+```php
+it('streams movements without loading them all', function () {
+    StockMovement::factory()->count(500)->create();
+
+    $processed = 0;
+
+    StockMovement::query()->lazyById(50)->each(function () use (&$processed) {
+        $processed++;
+    });
+
+    expect($processed)->toBe(500);
+});
+```
+
+The test proves the iteration completes; a memory assertion belongs in a dedicated benchmark, not the unit suite.
+
+<Hint title="Watch the clock on chunk sizes">
+  A very small chunk size adds round trips; a very large one raises memory. Start at 1,000 and measure on production-shaped data. The right size is the one that keeps both the database and the worker comfortable.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    {
+      approach: "Model with subqueries",
+      strengths: "Typed results; familiar API",
+      costs: "Correlated subqueries can be slow; hydration cost",
+      useWhen: "Small aggregates with one derived field",
+    },
+    {
+      approach: "`withAggregate` / `withCount`",
+      strengths: "Counts and sums without hydration",
+      costs: "Subquery per aggregate; plan needs checking",
+      useWhen: "Lists and dashboards",
+    },
+    {
+      approach: "`upsert`",
+      strengths: "Atomic, set-based, fast",
+      costs: "No events; requires a real unique index",
+      useWhen: "Idempotent imports and syncs",
+    },
+    {
+      approach: "`chunkById` / `lazyById`",
+      strengths: "Stable under writes; bounded memory",
+      costs: "Multiple queries; chunk key must not change",
+      useWhen: "Processing millions of rows",
+    },
+    {
+      approach: "Query object with raw SQL",
+      strengths: "Explicit, typed, testable read model",
+      costs: "Another class; SQL maintenance",
+      useWhen: "Reports that span aggregates",
+    },
+  ]}
+  caption="Use the model for invariants, set-based statements for bulk writes, and streaming for large reads."
+/>
+
+## Common mistakes
+
+- **`Model::all()` on a large table.** Memory exhaustion and a killed worker.
+- **`updateOrCreate` without a unique index.** Duplicate rows under concurrency.
+- **`upsert` with `uniqueBy` on non-unique columns.** The conflict arbiter does nothing.
+- **Relying on observers for upserts.** Bulk statements fire no model events.
+- **`chunk()` while updating rows.** Offset drift skips or repeats records.
+- **`cursor()` while issuing other queries in the loop.** A second cursor on the connection fails or interferes.
+- **Hydrating models for a read-only export.** Pays for casts and events you never use.
+- **Forcing a six-table report into an Eloquent chain.** The SQL becomes invisible.
+- **Testing bulk work with ten rows.** Memory and race bugs need volume and concurrency.
+- **Assuming a query object is a repository.** It is a read, not a persistence abstraction.
+
+## Summary
+
+Advanced Eloquent is mostly knowing when not to use it. Subqueries and `withAggregate` let the database answer questions without hydrating rows. Upserts are atomic only when a real unique constraint backs them, and `updateOrCreate` has a race that the index must absorb. Large reads stream with `chunkById`, `lazyById` or `cursor`, each with its own stability and memory trade.
+
+When a read spans aggregates, a query object with explicit SQL is clearer than a model chain. Keep models for invariants, use set-based statements for bulk writes, and stream for volume. The next module moves from data access to authentication, where the same discipline applies to identity, sessions and tokens.
+
+<KnowledgeCheck
+  question="Why can `updateOrCreate` create duplicate rows under concurrency?"
+  options={[
+    "It uses a transaction that cannot see concurrent inserts.",
+    "It performs a read followed by a write, and two workers can both read 'not found'.",
+    "It ignores the model's unique index by default.",
+    "It always inserts and never updates.",
+  ]}
+  answer={1}
+  explanation="`updateOrCreate` is a `first()` plus an `insert()` or `update()`. The gap between the read and the write allows two workers to insert. A unique constraint plus `upsert` or `createOrFirst` closes it."
+/>
+
+<KnowledgeCheck
+  question="Which API is stable when rows are inserted during processing?"
+  options={[
+    "`chunk()` with an offset",
+    "`get()`",
+    "`chunkById()`",
+    "`paginate()`",
+  ]}
+  answer={2}
+  explanation="`chunkById` paginates by the last seen primary key, so inserts and deletes do not shift the offset and cause skipped or repeated rows."
+/>
+
+<KnowledgeCheck
+  question="What is required for `upsert` to prevent duplicates?"
+  options={[
+    "A model observer that checks for existing rows.",
+    "A unique index on the columns passed as `uniqueBy`.",
+    "A transaction around the statement.",
+    "`withTimestamps()` on the model.",
+  ]}
+  answer={1}
+  explanation="`ON CONFLICT` needs a unique index as its arbiter. Without it, the database has no conflict to detect and duplicates can be inserted."
+/>
+
+<KnowledgeCheck
+  question="When is a query object with raw SQL preferable to an Eloquent chain?"
+  options={[
+    "Whenever the query has a `join`.",
+    "When the read spans several aggregates and returns a projection no model represents.",
+    "When the table has more than 10,000 rows.",
+    "When you want to skip tests.",
+  ]}
+  answer={1}
+  explanation="A query object makes a complex read explicit and typed. Joins alone do not justify it; the deciding factor is whether the result is a projection rather than an aggregate."
+/>
+
+## Challenge
+
+<Challenge
+  title="Replace a bulk path end to end"
+  deliverables={[
+    "A streaming export that keeps memory flat on production-shaped data.",
+    "An idempotent import backed by a unique index and an atomic upsert.",
+    "Tests for duplicate conflict recovery and for resuming after a failure.",
+  ]}
+>
+  Take one nightly job in a codebase you know. Replace `get()` with `chunkById` or `lazyById`, and replace any `updateOrCreate` loop with a constraint-backed `upsert` or `createOrFirst`. Run it twice and confirm the second run changes nothing. Kill it mid-run and confirm the next run resumes without duplicates.
+</Challenge>
+
+<Exercise title="Measure the cursor" difficulty="warm-up">
+  Write a command that iterates 100,000 rows three ways: `get()`, `chunkById(1000)` and `cursor()`. Record peak memory and elapsed time for each. Explain the difference in terms of hydration and buffering.
+</Exercise>
+
+<Exercise title="Prove the race" difficulty="stretch">
+  Write a test that runs two `updateOrCreate` calls concurrently against the same key, with and without a unique index. Observe the duplicate in the unconstrained case, then add the index and switch to `upsert` or `createOrFirst`. Document which failure each layer catches.
+</Exercise>
+
+<KeyTakeaways
+  items={[
+    "Subqueries and `withAggregate` answer questions without hydrating rows.",
+    "`whereHas` compiles to `exists`; measure it on large tables.",
+    "`upsert` is atomic only when `uniqueBy` matches a real unique index.",
+    "`updateOrCreate` races; use a constraint plus `upsert` or `createOrFirst`.",
+    "Bulk statements bypass model events; put side effects in the action.",
+    "Stream large reads with `chunkById`, `lazyById` or `cursor`.",
+    "Never modify the chunk key during `chunkById`.",
+    "Query objects are legitimate read models for cross-aggregate reports.",
+  ]}
+/>
+
+## Further reading
+
+- Laravel docs: [Eloquent — subqueries](https://laravel.com/docs/eloquent#advanced-subqueries)
+- Laravel docs: [Upserts](https://laravel.com/docs/queries#upserts)
+- Laravel docs: [Chunking results](https://laravel.com/docs/queries#chunking-results)
+- Laravel docs: [Lazy collections](https://laravel.com/docs/collections#lazy-collections)
+- PostgreSQL docs: [INSERT ... ON CONFLICT](https://www.postgresql.org/docs/current/sql-insert.html)
+- Book: *Designing Data-Intensive Applications* by Martin Kleppmann — batch and stream processing
