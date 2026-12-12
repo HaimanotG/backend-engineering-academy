@@ -56,18 +56,32 @@ export function DashboardPage() {
 
   return (
     <PageContainer>
-      <section className="mb-9 max-w-3xl">
-        <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.18em] text-accent-strong">
-          Welcome back
-        </p>
-        <h1 className="text-[1.9rem] font-semibold leading-[1.12] tracking-[-0.03em] text-foreground sm:text-[2.35rem]">
-          Your journey to becoming a production-ready backend engineer.
-        </h1>
-        <p className="mt-3 max-w-2xl text-[14px] leading-relaxed text-muted-foreground">
-          A project-based curriculum in Laravel, PHP and backend engineering. You are building{" "}
-          <span className="font-medium text-foreground">RetailOS</span>, a multi-tenant inventory
-          and procurement platform, one production concern at a time.
-        </p>
+      <section className="hero-panel mb-9 p-6 sm:p-8">
+        <div className="max-w-3xl">
+          <p className="mb-3 inline-flex items-center gap-1.5 rounded-full border border-accent/20 bg-accent-soft/60 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-accent-strong">
+            <Sparkles className="h-3 w-3" />
+            Welcome back
+          </p>
+          <h1 className="text-[2rem] font-semibold leading-[1.08] tracking-[-0.03em] text-foreground sm:text-[2.55rem]">
+            Your journey to becoming a production-ready backend engineer.
+          </h1>
+          <p className="mt-3 max-w-2xl text-[14px] leading-relaxed text-muted-foreground">
+            A project-based curriculum in Laravel, PHP and backend engineering. You are building{" "}
+            <span className="font-medium text-foreground">RetailOS</span>, a multi-tenant inventory
+            and procurement platform, one production concern at a time.
+          </p>
+          <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-[11.5px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <Layers className="h-3.5 w-3.5 text-accent" /> {stages.length} stages
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <FolderKanban className="h-3.5 w-3.5 text-accent" /> Project-based
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Target className="h-3.5 w-3.5 text-accent" /> Local-first progress
+            </span>
+          </div>
+        </div>
       </section>
 
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_310px]">

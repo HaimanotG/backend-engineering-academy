@@ -114,7 +114,7 @@ function QuestionCard({
                   <span
                     className={cn(
                       "mt-px flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-border font-mono text-[9px] text-muted-foreground",
-                      selected && !review && "border-accent bg-accent text-accent-foreground",
+                      selected && !review && "border-accent bg-accent text-primary-foreground",
                       review && isAnswer && "border-success bg-success text-white",
                       review && selected && !isAnswer && "border-danger bg-danger text-white",
                     )}
@@ -542,7 +542,7 @@ export function AssessmentPage() {
                             className={cn(
                               "h-7 w-7 rounded-md border text-[11px] font-medium transition-colors",
                               selected
-                                ? "border-accent bg-accent text-accent-foreground"
+                                ? "border-accent bg-accent text-primary-foreground"
                                 : "border-border bg-surface text-muted-foreground hover:text-foreground",
                             )}
                             aria-label={`Self-score ${value} of 4`}

@@ -38,7 +38,7 @@ export function Brand({ compact = false }: { compact?: boolean }) {
       <AcademyMark className="shrink-0 transition-transform duration-200 group-hover:-translate-y-0.5" />
       {compact ? null : (
         <span className="flex flex-col leading-none">
-          <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+          <span className="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
             Backend Engineering
           </span>
           <span className="mt-1 text-[9.5px] font-medium uppercase tracking-[0.18em] text-muted-foreground">

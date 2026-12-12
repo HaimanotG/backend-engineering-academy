@@ -44,7 +44,8 @@ function SidebarLink({
       className={({ isActive }) =>
         cn(
           "group relative flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] font-medium text-foreground-muted transition-colors duration-150 hover:bg-surface-2 hover:text-foreground",
-          isActive && "nav-active-bar bg-surface-2 text-foreground",
+          isActive &&
+            "nav-active-bar bg-accent-soft/70 text-foreground [&>svg]:text-accent",
           collapsed && "justify-center px-0",
         )
       }
@@ -226,7 +227,7 @@ export function SidebarContent({
                               <div
                                 className={cn(
                                   "flex items-center rounded-md transition-colors",
-                                  isActiveModule && "bg-surface-2/70",
+                                  isActiveModule && "bg-accent-soft/45",
                                 )}
                               >
                                 <NavLink
@@ -272,7 +273,7 @@ export function SidebarContent({
                                         className={cn(
                                           "flex items-start gap-2 rounded-md py-1 pl-2 pr-1.5 text-[11px] leading-[1.45] transition-colors",
                                           active
-                                            ? "bg-surface-2 text-foreground"
+                                            ? "bg-accent-soft/55 text-foreground"
                                             : "text-muted-foreground hover:bg-surface-2/60 hover:text-foreground",
                                           lesson.status === "outline" && !active && "opacity-70",
                                         )}

@@ -123,7 +123,7 @@ export function Stat({
 }) {
   return (
     <div className={cn("min-w-0", className)}>
-      <p className="text-[1.35rem] font-semibold leading-none tracking-[-0.02em] text-foreground tabular-nums">
+      <p className="font-display text-[1.4rem] font-semibold leading-none tracking-[-0.02em] text-foreground tabular-nums">
         {value}
       </p>
       <p className="mt-2 text-[10px] font-semibold uppercase tracking-[0.13em] text-muted-foreground">

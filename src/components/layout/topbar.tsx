@@ -38,7 +38,7 @@ function SearchTrigger() {
     <button
       type="button"
       onClick={open}
-      className="group flex h-8 w-8 items-center justify-center gap-2 rounded-md border border-border bg-surface/60 text-muted-foreground transition-colors hover:bg-surface-2 hover:text-foreground sm:w-full sm:max-w-[300px] sm:justify-start sm:px-2.5"
+      className="group flex h-8 w-8 items-center justify-center gap-2 rounded-lg border border-border bg-surface-2/60 text-muted-foreground transition-colors hover:border-border-strong hover:bg-surface-2 hover:text-foreground sm:w-full sm:max-w-[300px] sm:justify-start sm:px-2.5"
       aria-label="Search lessons, labs and documentation"
     >
       <Search className="h-3.5 w-3.5 shrink-0" />
@@ -162,7 +162,7 @@ function MobileNav() {
 
 export function Topbar() {
   return (
-    <header className="sticky top-0 z-40 h-14 border-b border-border bg-background/85 backdrop-blur-md supports-[backdrop-filter]:bg-background/72">
+    <header className="sticky top-0 z-40 h-14 border-b border-border bg-background/80 backdrop-blur-xl supports-[backdrop-filter]:bg-background/68">
       <div className="flex h-full items-center gap-2 px-3 sm:gap-3 sm:px-4">
         <MobileNav />
         <Brand />

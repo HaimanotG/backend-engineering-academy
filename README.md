@@ -102,7 +102,11 @@ future Supabase adapter can replace `localStorage` without changing page compone
 
 ## Design
 
-Warm-paper light theme and near-black dark theme, Inter for prose and JetBrains Mono for
-code, with a restrained amber accent. Theme preference supports `system` and follows OS
-changes. The layout includes a persistent sidebar, top navigation, reading-progress rail,
-keyboard-first search dialog and responsive mobile navigation.
+A crisp, cool-toned documentation palette with an indigo-to-violet accent, inspired by the
+developer platforms people return to (Stripe Docs, Vercel, Linear, Tailwind) and the progress
+cues of modern learning products. Instrument Sans gives headings and the wordmark their own
+voice while Inter keeps long-form prose comfortable; JetBrains Mono carries code. Cards use
+soft elevation and larger radii, primary actions are confident and tactile, and reading
+progress is expressed as a gradient rail. Light and dark themes both support `system` and
+follow OS changes. The layout includes a persistent sidebar, top navigation, reading-progress
+rail, keyboard-first search dialog and responsive mobile navigation.
