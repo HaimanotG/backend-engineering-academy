@@ -29,6 +29,17 @@
         }
       })();
     </script>
+    <script>
+      // Restore the deep link recorded by 404.html on static hosts.
+      (function () {
+        try {
+          var target = sessionStorage.getItem("bea:redirect");
+          if (!target) return;
+          sessionStorage.removeItem("bea:redirect");
+          window.history.replaceState(null, "", "%BASE_URL%" + target.replace(/^\//, ""));
+        } catch (error) {}
+      })();
+    </script>
   </head>
   <body class="h-full">
     <div id="root" class="h-full"></div>

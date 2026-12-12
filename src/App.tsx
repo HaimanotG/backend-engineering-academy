@@ -66,34 +66,37 @@ const NotFoundPage = lazy(() =>
   import("@/pages/not-found").then((module) => ({ default: module.NotFoundPage })),
 );
 
-const router = createBrowserRouter([
-  {
-    element: <AppShell />,
-    children: [
-      { path: "/", element: <DashboardPage /> },
-      { path: "/roadmap", element: <RoadmapPage /> },
-      { path: "/modules", element: <ModulesPage /> },
-      { path: "/learn/:stageSlug/:moduleSlug", element: <ModulePage /> },
-      { path: "/learn/:stageSlug/:moduleSlug/:lessonSlug", element: <LessonPage /> },
-      { path: "/labs", element: <LabsPage /> },
-      { path: "/labs/:labSlug", element: <LabPage /> },
-      { path: "/assessments", element: <AssessmentsPage /> },
-      { path: "/assessments/:assessmentSlug", element: <AssessmentPage /> },
-      { path: "/project", element: <ProjectPage /> },
-      { path: "/reference", element: <ReferenceIndexPage /> },
-      { path: "/reference/:handbookSlug", element: <HandbookPage /> },
-      { path: "/reference/:handbookSlug/:entrySlug", element: <ReferenceEntryPage /> },
-      { path: "/cheatsheets", element: <CheatsheetsPage /> },
-      { path: "/cheatsheets/:sheetSlug", element: <CheatsheetPage /> },
-      { path: "/glossary", element: <GlossaryPage /> },
-      { path: "/bookmarks", element: <BookmarksPage /> },
-      { path: "/notes", element: <NotesPage /> },
-      { path: "/progress", element: <ProgressPage /> },
-      { path: "/search", element: <SearchPage /> },
-      { path: "*", element: <NotFoundPage /> },
-    ],
-  },
-]);
+const router = createBrowserRouter(
+  [
+    {
+      element: <AppShell />,
+      children: [
+        { path: "/", element: <DashboardPage /> },
+        { path: "/roadmap", element: <RoadmapPage /> },
+        { path: "/modules", element: <ModulesPage /> },
+        { path: "/learn/:stageSlug/:moduleSlug", element: <ModulePage /> },
+        { path: "/learn/:stageSlug/:moduleSlug/:lessonSlug", element: <LessonPage /> },
+        { path: "/labs", element: <LabsPage /> },
+        { path: "/labs/:labSlug", element: <LabPage /> },
+        { path: "/assessments", element: <AssessmentsPage /> },
+        { path: "/assessments/:assessmentSlug", element: <AssessmentPage /> },
+        { path: "/project", element: <ProjectPage /> },
+        { path: "/reference", element: <ReferenceIndexPage /> },
+        { path: "/reference/:handbookSlug", element: <HandbookPage /> },
+        { path: "/reference/:handbookSlug/:entrySlug", element: <ReferenceEntryPage /> },
+        { path: "/cheatsheets", element: <CheatsheetsPage /> },
+        { path: "/cheatsheets/:sheetSlug", element: <CheatsheetPage /> },
+        { path: "/glossary", element: <GlossaryPage /> },
+        { path: "/bookmarks", element: <BookmarksPage /> },
+        { path: "/notes", element: <NotesPage /> },
+        { path: "/progress", element: <ProgressPage /> },
+        { path: "/search", element: <SearchPage /> },
+        { path: "*", element: <NotFoundPage /> },
+      ],
+    },
+  ],
+  { basename: import.meta.env.BASE_URL.replace(/\/$/, "") || "/" },
+);
 
 export function App() {
   return (
