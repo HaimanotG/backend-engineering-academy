@@ -1,0 +1,143 @@
+import { Callout, KeyTakeaways, Term, TradeoffTable } from "@/components/mdx";
+
+## Features that changed the language
+
+Modern PHP is not the PHP 5 many engineers remember. The features below are now idiomatic in professional codebases. The question for each is not "is it new?" but "does it make intent clearer and invalid states harder to express?"
+
+## match
+
+`match` is an expression, compares strictly, and throws on an unhandled value. It is the right tool for mapping closed sets.
+
+```php
+$channel = match ($status) {
+    Status::Draft => null,
+    Status::Submitted, Status::Received => 'email',
+    Status::Cancelled => 'in_app',
+};
+```
+
+Omit `default`. If the type grows, an unhandled case should fail loudly rather than silently return null.
+
+## Enums
+
+Backed enums serialize cleanly and can implement interfaces and carry methods. They replace stringly-typed status fields and make exhaustive mapping possible.
+
+```php
+enum Reason: string
+{
+    case Receipt = 'receipt';
+    case Sale = 'sale';
+
+    public function increasesStock(): bool
+    {
+        return match ($this) {
+            self::Receipt => true,
+            self::Sale => false,
+        };
+    }
+}
+```
+
+Use `tryFrom()` for untrusted input; `from()` throws `ValueError` on an unknown value.
+
+## Attributes
+
+An <Term definition="Structured metadata attached to a declaration, read at runtime via reflection.">attribute</Term> is inert until a consumer reads it. Laravel uses attributes for routes, middleware, validation and factories. If you add one, be able to name the code that reads it.
+
+```php
+#[Attribute(Attribute::TARGET_CLASS)]
+final readonly class Retryable
+{
+    public function __construct(public int $attempts = 3) {}
+}
+```
+
+## Constructor promotion and readonly
+
+Promotion removes boilerplate. Readonly prevents reassignment. Together they make immutable DTOs ergonomic. They do not validate; pair them with a private constructor and named constructors when invariants matter.
+
+```php
+final readonly class Money
+{
+    private function __construct(public int $minorUnits, public string $currency)
+    {
+        if ($minorUnits < 0) {
+            throw new InvalidArgumentException('Negative money');
+        }
+    }
+
+    public static function of(int $minorUnits, string $currency): self
+    {
+        return new self($minorUnits, $currency);
+    }
+}
+```
+
+## Property hooks and asymmetric visibility
+
+PHP 8.4 lets a property validate on assignment and expose different read/write visibility.
+
+```php
+final class Product
+{
+    public string $sku {
+        set (string $value) {
+            if (preg_match('/^[A-Z0-9-]{4,32}$/', $value) !== 1) {
+                throw new InvalidArgumentException('Invalid SKU');
+            }
+            $this->sku = $value;
+        }
+    }
+
+    public private(set) int $available = 0;
+}
+```
+
+Use hooks for single-property guards. If a value has arithmetic or several invariants, make it a value object.
+
+## First-class callables
+
+`strtolower(...)` creates a `Closure` without a string. It is safer for static analysis and refactoring.
+
+```php
+$normalise = strtolower(...);
+$skus = array_map($normalise, $input);
+```
+
+## Fibers
+
+A <Term definition="A cooperative coroutine primitive that suspends and resumes userland code.">fiber</Term> suspends only where the code calls `Fiber::suspend()`. It does not make blocking I/O non-blocking and does not provide parallelism. It is a primitive for async frameworks, not a replacement for async/await in application code.
+
+<Callout variant="danger" title="Fibers are not async/await">
+  Without an event loop and non-blocking drivers, fibers add complexity without concurrency. Do not introduce them into Laravel controllers to "make things async".
+</Callout>
+
+## Readonly and `with` methods
+
+When you need a modified copy of an immutable object, return a new instance through a named method.
+
+```php
+public function withExpiry(DateTimeImmutable $expiresAt): self
+{
+    return new self($this->id, $this->sku, $this->quantity, $expiresAt, $this->status);
+}
+```
+
+## Adoption checklist
+
+- Does the feature remove a named pain?
+- Is it supported by the production runtime and dependencies?
+- Does PHPStan and the IDE understand it?
+- Is the team convention documented?
+- Is it used consistently in one area before spreading?
+
+<KeyTakeaways
+  items={[
+    "`match` is strict and exhaustive; omit `default` to catch new cases.",
+    "Enums close sets and can carry domain behaviour.",
+    "Attributes are inert until a consumer reads them.",
+    "Property hooks validate assignment; value objects model concepts.",
+    "Readonly is shallow; `with` methods make immutable updates explicit.",
+    "Fibers are cooperative suspension, not parallelism.",
+  ]}
+/>

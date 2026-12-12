@@ -1,0 +1,190 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+The procurement workflow depends on three external things: PostgreSQL, Redis (for queues and locks) and a supplier API. In staging, all three are reliable. In production, each fails in a different way: the database fails over for 20 seconds, Redis evicts keys under memory pressure, and the supplier API times out during its own maintenance window.
+
+This lab is deliberate failure injection. You will break each dependency, observe what the system does, and add the timeouts, retries and fallbacks that keep procurement correct. The goal is not "no errors" — it is "errors that do not corrupt state or hang indefinitely".
+
+## Failure modes to inject
+
+| Dependency | Injection | Desired behaviour |
+| --- | --- | --- |
+| PostgreSQL | Kill the connection mid-transaction | Transaction rolls back; client gets a 503; retry is safe |
+| PostgreSQL | Lock a row for 10 seconds | Bounded wait; timeout produces a clear error, not a hang |
+| Redis | Stop the queue worker | Jobs remain queued; depth alert fires; web requests stay fast |
+| Supplier API | Timeout after 30 seconds | Request aborts at a configured timeout; idempotency prevents duplicates |
+| Supplier API | Return 500 repeatedly | Circuit opens after a threshold; calls fail fast; recovery is probed |
+| Supplier API | Return 400 | Permanent failure; no retry; quarantined with context |
+
+## Requirements
+
+1. Every outbound call has an explicit connect and read timeout. No default infinite wait.
+2. Retries are bounded, use exponential backoff with jitter, and only apply to retryable failures.
+3. A circuit breaker opens after a configurable failure threshold and probes recovery.
+4. Database transactions are short; no external calls inside a transaction.
+5. A failed dependency produces a stable error code and a safe client message.
+6. Work that cannot complete is recorded for later replay, not silently dropped.
+7. Metrics expose timeouts, retries, circuit state and queue depth.
+8. A runbook documents what to do when each dependency fails.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Build a failure harness">
+    Add a test-only switch that makes each dependency fail on demand. For HTTP, a fake gateway that can time out, return 5xx, return 4xx or succeed after N attempts. For the database, a connection that can be killed.
+  </Step>
+  <Step title="Remove unbounded waits">
+    Set connect and read timeouts on the HTTP client, the database and Redis. A call without a timeout is a latent outage.
+  </Step>
+  <Step title="Classify failures">
+    Timeout, connection refused, 429 and 5xx are retryable with backoff. 400 and 422 are permanent. Authentication failures are permanent until configuration changes but should alert.
+  </Step>
+  <Step title="Add the circuit breaker">
+    After N consecutive failures, stop calling for a cooldown. Return a fast, safe failure. Probe with a single request before closing. Record state transitions.
+  </Step>
+  <Step title="Keep transactions short">
+    Fetch or reserve stock in a transaction, commit, then call the supplier. If the supplier call must be part of the flow, use an outbox and a job rather than holding a lock across the network.
+  </Step>
+  <Step title="Make retries safe">
+    Idempotency keys on order submission and webhook handling. A retry must not create a second order or post a second movement.
+  </Step>
+  <Step title="Record and replay">
+    Persist failed outbound work with enough context to retry later. A dead-letter queue or a failed-jobs table is production data.
+  </Step>
+  <Step title="Write the runbook">
+    For each dependency: how to detect the failure, what the system does, what the operator should do, and how to verify recovery.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- Killing the database mid-transaction rolls back cleanly and returns a 503, not a partial write.
+- A supplier timeout returns within the configured budget and does not hang the worker.
+- Repeated supplier 500s open the circuit; calls fail fast during cooldown.
+- A supplier 400 is not retried and is recorded with context.
+- Duplicate submissions caused by retries do not create duplicate orders.
+- Metrics show timeouts, retries and circuit state.
+- A runbook covers all three dependencies.
+
+## Testing
+
+```php title="tests/Feature/Resilience/SupplierFailureTest.php"
+it('times out instead of hanging', function () {
+    Supplier::fake()->timeoutAfter(seconds: 60);
+
+    $start = hrtime(true);
+
+    $this->postJson("/api/v1/purchase-orders/{$order->id}/submit")
+        ->assertStatus(503)
+        ->assertJsonPath('error.code', 'supplier.timeout');
+
+    expect((hrtime(true) - $start) / 1_000_000)->toBeLessThan(5_000);
+});
+
+it('opens the circuit after repeated failures', function () {
+    Supplier::fake()->failTimes(5, status: 500);
+
+    foreach (range(1, 5) as $attempt) {
+        $this->postJson("/api/v1/purchase-orders/{$order->id}/submit");
+    }
+
+    $this->postJson("/api/v1/purchase-orders/{$order->id}/submit")
+        ->assertStatus(503)
+        ->assertJsonPath('error.code', 'supplier.circuit_open');
+
+    expect(Supplier::recordedRequests())->toHaveCount(5);
+});
+```
+
+```php title="Retries are safe"
+it('does not double-submit when a retry succeeds', function () {
+    Supplier::fake()->failTimes(2, status: 503)->thenSucceed();
+    $key = Str::uuid()->toString();
+
+    $this->postJson("/api/v1/purchase-orders/{$order->id}/submit", [], [
+        'Idempotency-Key' => $key,
+    ])->assertAccepted();
+
+    $this->postJson("/api/v1/purchase-orders/{$order->id}/submit", [], [
+        'Idempotency-Key' => $key,
+    ])->assertAccepted();
+
+    expect(Supplier::successfulSubmissions())->toHaveCount(1);
+});
+```
+
+<Callout variant="danger" title="Retries without idempotency are a duplication engine">
+  A retry is a second request. If the supplier accepts both, you have ordered twice. Idempotency is not an optimisation; it is the precondition for retrying safely.
+</Callout>
+
+## Progressive hints
+
+<Hint title="Hint 1 — Where do timeouts belong?">
+  At every network boundary: HTTP client, database connection, Redis client. Set a connect timeout shorter than the read timeout, and a total request budget shorter than the queue visibility timeout.
+</Hint>
+
+<Hint title="Hint 2 — What should the circuit breaker protect?">
+  The caller and the dependency. It prevents a failing supplier from consuming all workers with long timeouts. It should fail fast with a clear code, not pretend the order succeeded.
+</Hint>
+
+<Hint title="Hint 3 — How do I test a timeout without waiting 30 seconds?">
+  Inject a fake clock or a gateway that fails immediately with a timeout exception. Test the policy (classification, retry, circuit state), not the wall-clock duration. Keep one integration test with a real short timeout for the transport.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Aggressive retries", strengths: "Rides out brief blips", costs: "Amplifies load during an outage; duplicate risk", useWhen: "Transient errors with idempotent operations" },
+    { approach: "Circuit breaker", strengths: "Fails fast; protects workers; allows recovery", costs: "Temporary unavailability; tuning thresholds", useWhen: "Calls to unreliable external services" },
+    { approach: "Queue and retry later", strengths: "Decouples from request; natural backpressure", costs: "Delayed outcome; operational surface", useWhen: "Work that does not need an immediate response" },
+    { approach: "Fail the request", strengths: "Simple; honest; no hidden state", costs: "User must retry; lost opportunity", useWhen: "The operation cannot be completed safely" },
+  ]}
+/>
+
+## Common mistakes
+
+- No timeout on an HTTP client; one hung dependency exhausts the worker pool.
+- Retrying a 400 or a validation failure.
+- Retrying without an idempotency key.
+- Holding a database lock while calling an external API.
+- A circuit breaker that never probes recovery, leaving the service down after the dependency heals.
+- Logging a timeout without the dependency name, endpoint and correlation ID.
+- Treating a failed job as gone because it left the request path.
+
+## Submission
+
+Save the PR link with the failure matrix, the observed behaviour before and after, and the runbook. In the reflection, describe one failure that was worse than expected and the change you made as a result.
+
+<Challenge
+  title="Run a game day"
+  deliverables={[
+    "A scripted failure sequence: database failover, Redis restart, supplier outage, then recovery.",
+    "A timeline of what the system did, including retries, circuit state and user-visible errors.",
+    "Two fixes for the worst behaviour observed.",
+    "An updated runbook with detection and recovery steps.",
+  ]}
+>
+  Run the failures in sequence, not isolation. Real incidents are compound: the database slows down, queues back up, and the supplier times out at the same time. Document what breaks first and what you would fix before the next game day.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Every network call needs an explicit timeout; unbounded waits become outages.",
+    "Retry only retryable failures, with backoff, jitter and a bound.",
+    "Idempotency is the precondition for safe retries.",
+    "Circuit breakers protect workers and let a failing dependency recover.",
+    "Never hold a transaction open across a network call.",
+    "Record failed work for replay; do not drop it silently.",
+    "A runbook turns failure knowledge into operational capability.",
+  ]}
+/>

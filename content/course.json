@@ -1,0 +1,8 @@
+{
+  "title": "Laravel Backend Engineering: From Framework Beginner to Production-Ready Engineer",
+  "subtitle": "Master Laravel, PHP and modern backend engineering by building a production-grade inventory and procurement platform.",
+  "description": "A deep, project-based curriculum for engineers who already understand backend fundamentals. Every module connects the underlying computer-science problem, Laravel's implementation, the trade-offs, and the production consequences.",
+  "projectName": "RetailOS",
+  "projectTagline": "Inventory and Procurement Management Platform",
+  "totalEstimatedHours": 260
+}

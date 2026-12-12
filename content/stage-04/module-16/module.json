@@ -1,0 +1,113 @@
+{
+  "code": "Module 16",
+  "number": 16,
+  "stageSlug": "testing-production",
+  "slug": "security",
+  "title": "Application Security",
+  "summary": "The OWASP surface of a Laravel API, from injection and XSS to sessions, tokens and hardening.",
+  "description": "Security is a property of the whole system. This module audits RetailOS against the OWASP Top 10, covers injection and output safety, CSRF and cookie policy, authentication and token threats, secret handling and production headers.",
+  "level": "advanced",
+  "estimatedHours": 9,
+  "status": "outline",
+  "prerequisites": [
+    "Module 08 — Authorization and Access Control",
+    "Module 09 — Professional REST API Design"
+  ],
+  "requiredAssessmentId": "stage-3-assessment",
+  "objectives": [
+    "Audit an API against the OWASP Top 10 with concrete evidence.",
+    "Prevent SQL injection, XSS and unsafe deserialization.",
+    "Configure sessions, cookies, CSRF and security headers correctly.",
+    "Manage secrets and reduce the blast radius of credential leaks."
+  ],
+  "topics": [
+    "OWASP Top 10",
+    "SQL injection",
+    "XSS and output encoding",
+    "Mass assignment",
+    "CSRF",
+    "Cookie flags",
+    "Token theft",
+    "Secret management",
+    "Security headers"
+  ],
+  "lessons": [
+    {
+      "id": "m16-l01",
+      "slug": "owasp",
+      "title": "The OWASP Surface of a Laravel API",
+      "summary": "Map each risk category to a concrete control and test.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Identify broken access control as the top practical risk.",
+        "Build a threat model for RetailOS endpoints.",
+        "Turn findings into testable controls."
+      ]
+    },
+    {
+      "id": "m16-l02",
+      "slug": "injection-xss",
+      "title": "Injection, XSS and Output Safety",
+      "summary": "Never let untrusted input become code or markup.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use parameter binding everywhere.",
+        "Escape by context and avoid raw HTML.",
+        "Validate uploads and rich text safely."
+      ]
+    },
+    {
+      "id": "m16-l03",
+      "slug": "csrf-sessions",
+      "title": "CSRF, Sessions and Cookie Security",
+      "summary": "Protect stateful clients without breaking API consumers.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Configure SameSite, Secure and HttpOnly cookies.",
+        "Apply CSRF protection where sessions are used.",
+        "Avoid mixing token and cookie trust models."
+      ]
+    },
+    {
+      "id": "m16-l04",
+      "slug": "auth-security",
+      "title": "Authentication and Token Security",
+      "summary": "Reduce the impact of stolen credentials and tokens.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Scope, expire and rotate tokens.",
+        "Detect credential stuffing and brute force.",
+        "Design secure logout and revocation."
+      ]
+    },
+    {
+      "id": "m16-l05",
+      "slug": "hardening",
+      "title": "Secrets, Headers and Production Hardening",
+      "summary": "Ship a defensive default configuration.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Manage secrets outside source control.",
+        "Set CSP, HSTS and frame protections.",
+        "Disable debug surfaces and verbose errors in production."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-3"
+  ],
+  "assessmentId": "stage-4-assessment",
+  "milestoneIds": [
+    "security-hardening"
+  ]
+}

@@ -1,0 +1,128 @@
+{
+  "code": "Module 09",
+  "number": 9,
+  "stageSlug": "database-api",
+  "slug": "rest-api-design",
+  "title": "Professional REST API Design",
+  "summary": "Stable resource contracts, predictable pagination, explicit errors and documentation that stays true.",
+  "description": "Consumers depend on contracts, not controllers. This module designs RetailOS's API surface: resource modelling, response shapes, filtering, pagination, error semantics, versioning and OpenAPI documentation generated from the implementation.",
+  "level": "intermediate",
+  "estimatedHours": 10,
+  "status": "outline",
+  "prerequisites": [
+    "Module 06 — Eloquent ORM and Query Builder",
+    "Module 08 — Authorization and Access Control"
+  ],
+  "requiredAssessmentId": "stage-2-assessment",
+  "objectives": [
+    "Design resource-oriented endpoints with stable identifiers and relationships.",
+    "Shape responses with API resources and avoid leaking persistence details.",
+    "Implement pagination, filtering, sorting and sparse fields safely.",
+    "Document and version an API without breaking existing clients."
+  ],
+  "topics": [
+    "Resource modelling",
+    "URI design",
+    "API resources",
+    "Pagination strategies",
+    "Filtering and sorting",
+    "Error contracts",
+    "Idempotency and unsafe methods",
+    "Versioning",
+    "OpenAPI"
+  ],
+  "lessons": [
+    {
+      "id": "m09-l01",
+      "slug": "resource-modeling",
+      "title": "Resource Modeling and URI Design",
+      "summary": "Model nouns, relationships and actions without turning the API into an RPC dump.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Design stable resource identifiers and nested routes.",
+        "Distinguish actions from resources deliberately.",
+        "Avoid leaking database structure through URLs."
+      ]
+    },
+    {
+      "id": "m09-l02",
+      "slug": "api-resources",
+      "title": "API Resources and Response Shapes",
+      "summary": "Control exactly what leaves the application boundary.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use resources and resource collections consistently.",
+        "Shape relationships and conditional attributes.",
+        "Prevent accidental field exposure."
+      ]
+    },
+    {
+      "id": "m09-l03",
+      "slug": "pagination-filtering",
+      "title": "Pagination, Filtering and Sorting",
+      "summary": "Design list endpoints that stay fast and predictable at scale.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Choose offset, cursor and keyset pagination appropriately.",
+        "Validate and constrain filter and sort inputs.",
+        "Keep list responses index-friendly."
+      ]
+    },
+    {
+      "id": "m09-l04",
+      "slug": "error-contracts",
+      "title": "Error Contracts and Problem Details",
+      "summary": "Give clients machine-readable, stable failures.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Define a consistent error envelope and validation format.",
+        "Map domain failures to HTTP status codes without ambiguity.",
+        "Include correlation identifiers for support."
+      ]
+    },
+    {
+      "id": "m09-l05",
+      "slug": "versioning",
+      "title": "Versioning and API Evolution",
+      "summary": "Change APIs without a flag day.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Compare URI, header and media-type versioning.",
+        "Use additive evolution and deprecation windows.",
+        "Detect breaking changes before release."
+      ]
+    },
+    {
+      "id": "m09-l06",
+      "slug": "openapi",
+      "title": "OpenAPI and Living Documentation",
+      "summary": "Generate documentation that cannot drift from the code.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Describe resources, schemas and errors in OpenAPI.",
+        "Generate and validate the specification in CI.",
+        "Publish interactive documentation for consumers."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-1"
+  ],
+  "assessmentId": "stage-2-assessment",
+  "milestoneIds": [
+    "catalog-api",
+    "procurement-api"
+  ]
+}

@@ -1,0 +1,269 @@
+{
+  "code": "Module 01",
+  "number": 1,
+  "stageSlug": "foundations",
+  "slug": "modern-php",
+  "title": "Modern PHP for Laravel Engineers",
+  "summary": "Rebuild the PHP mental model Laravel assumes: execution, types, objects, modern syntax and failure design.",
+  "description": "Laravel is a thin, opinionated layer over PHP's runtime. Engineers arriving from Node often carry assumptions that do not survive contact with shared-nothing execution, copy-on-write arrays or value semantics. This module rebuilds the model from the engine up, then applies it to a rigorously tested inventory domain.",
+  "level": "intermediate",
+  "estimatedHours": 10,
+  "status": "available",
+  "prerequisites": [
+    "Intermediate PHP syntax",
+    "Working knowledge of OOP",
+    "Comfort with the command line"
+  ],
+  "objectives": [
+    "Explain how PHP compiles, caches and executes a request, including the role of PHP-FPM and OPcache.",
+    "Use PHP's type system deliberately, including strict types, unions, readonly properties and static analysis.",
+    "Model domain concepts with interfaces, traits, enums, value objects and immutable data.",
+    "Design exception hierarchies that separate programmer errors, domain failures and infrastructure faults.",
+    "Build and test a small inventory domain in plain PHP before involving Laravel."
+  ],
+  "topics": [
+    "Zend Engine and opcodes",
+    "PHP-FPM and the request lifecycle",
+    "OPcache and JIT",
+    "Memory management and copy-on-write",
+    "References, object handles and cloning",
+    "Strict types and static analysis",
+    "Enums, readonly classes and attributes",
+    "Exception and error design"
+  ],
+  "lessons": [
+    {
+      "id": "m01-l01",
+      "slug": "php-execution-model",
+      "title": "Understanding the PHP Execution Model",
+      "summary": "Follow a request from the web server through PHP-FPM and the Zend Engine, and learn why long-running processes change everything.",
+      "durationMinutes": 60,
+      "status": "available",
+      "type": "lesson",
+      "objectives": [
+        "Trace the complete path of an HTTP request through Nginx, PHP-FPM, the Zend Engine and back to the client.",
+        "Explain how PHP compiles source to opcodes and how OPcache changes the cost model.",
+        "Predict memory and identity behavior using zvals, copy-on-write, object handles and references.",
+        "Identify the failure modes that appear when PHP runs in long-lived workers instead of one-request processes.",
+        "Contrast PHP's shared-nothing model with the Node.js event loop and NestJS application lifecycle."
+      ],
+      "file": "lesson-01.mdx",
+      "relatedConcepts": [
+        "Zend Engine",
+        "PHP-FPM",
+        "OPcache",
+        "copy-on-write",
+        "object handles",
+        "Laravel Octane"
+      ],
+      "references": [
+        {
+          "label": "PHP Manual — Opcache",
+          "url": "https://www.php.net/manual/en/book.opcache.php"
+        },
+        {
+          "label": "PHP Manual — References Explained",
+          "url": "https://www.php.net/manual/en/language.references.php"
+        },
+        {
+          "label": "PHP-FPM configuration",
+          "url": "https://www.php.net/manual/en/install.fpm.configuration.php"
+        },
+        {
+          "label": "Laravel Octane documentation",
+          "url": "https://laravel.com/docs/octane"
+        }
+      ]
+    },
+    {
+      "id": "m01-l02",
+      "slug": "type-system",
+      "title": "PHP's Type System and Type Safety",
+      "summary": "Use PHP's type declarations and static analysis as a design tool, not as decoration.",
+      "durationMinutes": 45,
+      "status": "available",
+      "type": "lesson",
+      "objectives": [
+        "Distinguish coercive and strict type checking and decide where each belongs.",
+        "Model domain constraints with union types, literal types, enums and readonly properties.",
+        "Express generics and array shapes through PHPDoc and PHPStan templates.",
+        "Recognise the differences between PHP's nominal runtime types and TypeScript's structural types."
+      ],
+      "file": "lesson-02.mdx",
+      "relatedConcepts": [
+        "strict_types",
+        "variance",
+        "PHPStan generics",
+        "literal types",
+        "TypeScript structural typing"
+      ],
+      "references": [
+        {
+          "label": "PHP Manual — Type declarations",
+          "url": "https://www.php.net/manual/en/language.types.declarations.php"
+        },
+        {
+          "label": "PHPStan — Generics",
+          "url": "https://phpstan.org/blog/generics-by-examples"
+        },
+        {
+          "label": "PHP Manual — Enumerations",
+          "url": "https://www.php.net/manual/en/language.enumerations.php"
+        }
+      ]
+    },
+    {
+      "id": "m01-l03",
+      "slug": "advanced-oop",
+      "title": "Advanced Object-Oriented PHP",
+      "summary": "Composition, traits, late static binding and immutable value objects — the object model behind maintainable Laravel code.",
+      "durationMinutes": 45,
+      "status": "available",
+      "type": "lesson",
+      "objectives": [
+        "Choose between inheritance, composition, interfaces and traits for real design problems.",
+        "Use late static binding, magic methods and constructor promotion without creating hidden coupling.",
+        "Implement immutable value objects with named constructors and domain-specific equality.",
+        "Recognise when Laravel's container and Eloquent lifecycle conflict with object invariants."
+      ],
+      "file": "lesson-03.mdx",
+      "relatedConcepts": [
+        "composition",
+        "traits",
+        "late static binding",
+        "value objects",
+        "immutability"
+      ],
+      "references": [
+        {
+          "label": "PHP Manual — Traits",
+          "url": "https://www.php.net/manual/en/language.oop5.traits.php"
+        },
+        {
+          "label": "PHP Manual — Late Static Bindings",
+          "url": "https://www.php.net/manual/en/language.oop5.late-static-bindings.php"
+        },
+        {
+          "label": "PHP Manual — Object cloning",
+          "url": "https://www.php.net/manual/en/language.oop5.cloning.php"
+        }
+      ]
+    },
+    {
+      "id": "m01-l04",
+      "slug": "modern-php-features",
+      "title": "Modern PHP Language Features",
+      "summary": "The features that changed how professional PHP is written, and the ones that are easy to misuse.",
+      "durationMinutes": 40,
+      "status": "available",
+      "type": "lesson",
+      "objectives": [
+        "Apply match expressions, named arguments, nullsafe access and first-class callables idiomatically.",
+        "Use attributes, property hooks and asymmetric visibility to replace convention-heavy code.",
+        "Understand fibers as cooperative primitives, not as a replacement for async/await.",
+        "Evaluate new language features for readability, static analysability and upgrade risk."
+      ],
+      "file": "lesson-04.mdx",
+      "relatedConcepts": [
+        "match",
+        "attributes",
+        "property hooks",
+        "fibers",
+        "first-class callables"
+      ],
+      "references": [
+        {
+          "label": "PHP 8.4 release notes",
+          "url": "https://www.php.net/releases/8.4/en.php"
+        },
+        {
+          "label": "PHP 8.5 release notes",
+          "url": "https://www.php.net/releases/8.5/en.php"
+        },
+        {
+          "label": "PHP Manual — Attributes",
+          "url": "https://www.php.net/manual/en/language.attributes.php"
+        },
+        {
+          "label": "PHP Manual — Fibers",
+          "url": "https://www.php.net/manual/en/language.fibers.php"
+        }
+      ]
+    },
+    {
+      "id": "m01-l05",
+      "slug": "error-handling",
+      "title": "Error Handling and Exception Design",
+      "summary": "Build an exception hierarchy that tells operators what broke, why it broke, and whether retrying is safe.",
+      "durationMinutes": 40,
+      "status": "available",
+      "type": "lesson",
+      "objectives": [
+        "Distinguish Error, Exception and Throwable and use each at the correct boundary.",
+        "Design a domain exception hierarchy with stable codes and contextual payloads.",
+        "Translate infrastructure failures into retryable or terminal outcomes.",
+        "Integrate custom exceptions with Laravel's handler, logging and API error contracts."
+      ],
+      "file": "lesson-05.mdx",
+      "relatedConcepts": [
+        "Throwable hierarchy",
+        "domain exceptions",
+        "retryability",
+        "exception rendering",
+        "logging context"
+      ],
+      "references": [
+        {
+          "label": "PHP Manual — Exceptions",
+          "url": "https://www.php.net/manual/en/language.exceptions.php"
+        },
+        {
+          "label": "PHP Manual — Errors",
+          "url": "https://www.php.net/manual/en/language.errors.php"
+        },
+        {
+          "label": "Laravel — Error handling",
+          "url": "https://laravel.com/docs/errors"
+        }
+      ]
+    },
+    {
+      "id": "m01-l06",
+      "slug": "php-inventory-domain",
+      "title": "Practical Lab: Building a PHP Inventory Domain",
+      "summary": "Build a framework-free inventory domain with value objects, invariants, repositories and a Pest test suite.",
+      "durationMinutes": 90,
+      "status": "available",
+      "type": "lab",
+      "objectives": [
+        "Translate a business rule into explicit domain invariants that invalid states cannot violate.",
+        "Implement Money, Quantity, SKU and StockMovement as immutable value objects.",
+        "Design a repository contract and an in-memory implementation suitable for fast tests.",
+        "Prove the domain with Pest tests and PHPStan at a strict level."
+      ],
+      "file": "lesson-06.mdx",
+      "relatedConcepts": [
+        "value objects",
+        "invariants",
+        "repository contract",
+        "Pest",
+        "PHPStan"
+      ],
+      "references": [
+        {
+          "label": "Pest documentation",
+          "url": "https://pestphp.com/docs"
+        },
+        {
+          "label": "PHPStan documentation",
+          "url": "https://phpstan.org/user-guide/getting-started"
+        }
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-1-assessment",
+  "milestoneIds": [
+    "project-bootstrap"
+  ]
+}

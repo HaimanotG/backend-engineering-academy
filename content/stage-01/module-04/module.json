@@ -1,0 +1,122 @@
+{
+  "code": "Module 04",
+  "number": 4,
+  "stageSlug": "foundations",
+  "slug": "laravel-fundamentals",
+  "title": "Laravel Application Fundamentals",
+  "summary": "The HTTP layer done properly: routing, middleware, validation, responses, binding and configuration.",
+  "description": "This is the working vocabulary of every Laravel application. The module focuses on the boundaries that keep controllers thin: request validation, middleware ordering, explicit error responses, model binding and environment configuration.",
+  "level": "intermediate",
+  "estimatedHours": 9,
+  "status": "outline",
+  "prerequisites": [
+    "Module 03 — Laravel Architecture and Internals"
+  ],
+  "objectives": [
+    "Design route files and controllers with clear resource boundaries.",
+    "Order middleware correctly and understand its effect on requests, responses and errors.",
+    "Move validation into form requests with typed, reusable rules.",
+    "Return consistent error contracts and use route model binding safely."
+  ],
+  "topics": [
+    "Route definition and grouping",
+    "Resource controllers",
+    "Middleware pipeline",
+    "Form requests",
+    "Validation rules and messages",
+    "Exception rendering",
+    "Route model binding",
+    "Configuration and environment variables"
+  ],
+  "lessons": [
+    {
+      "id": "m04-l01",
+      "slug": "routing-and-controllers",
+      "title": "Routing and Controllers",
+      "summary": "Design route surfaces that mirror resources and controllers that stay thin.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Choose between resource, invokable and grouped routes.",
+        "Apply route naming and URL generation consistently.",
+        "Keep controllers limited to transport concerns."
+      ]
+    },
+    {
+      "id": "m04-l02",
+      "slug": "middleware",
+      "title": "Middleware and the HTTP Pipeline",
+      "summary": "Understand ordering, short-circuiting and the difference between request and response middleware.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Explain the onion model and middleware priority.",
+        "Write middleware that fails closed and is easy to test.",
+        "Diagnose ordering bugs affecting auth, tenancy and CORS."
+      ]
+    },
+    {
+      "id": "m04-l03",
+      "slug": "form-requests",
+      "title": "Form Requests and Validation",
+      "summary": "Turn validation into a typed boundary instead of a pile of controller conditionals.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Design form requests with authorization and custom rules.",
+        "Normalize input before validation without hiding it.",
+        "Test validation behavior independently of controllers."
+      ]
+    },
+    {
+      "id": "m04-l04",
+      "slug": "responses-and-errors",
+      "title": "Responses, Exceptions and Error Contracts",
+      "summary": "Make every failure a deliberate, documented response.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Map domain and infrastructure exceptions to HTTP semantics.",
+        "Use API resources and problem-details-style payloads.",
+        "Avoid leaking internals through debug responses."
+      ]
+    },
+    {
+      "id": "m04-l05",
+      "slug": "route-model-binding",
+      "title": "Route Model Binding and Implicit Resolution",
+      "summary": "Use binding for clarity, while keeping tenancy and authorization explicit.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Compare implicit, explicit and scoped binding.",
+        "Prevent cross-tenant binding leaks.",
+        "Decide when binding is the wrong abstraction."
+      ]
+    },
+    {
+      "id": "m04-l06",
+      "slug": "configuration-environments",
+      "title": "Configuration and Environment Management",
+      "summary": "Treat configuration as deployable code with explicit defaults and no hidden fallbacks.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Separate environment input from application configuration.",
+        "Cache configuration safely in production.",
+        "Detect configuration drift early."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-1-assessment",
+  "milestoneIds": [
+    "project-bootstrap"
+  ]
+}

@@ -1,0 +1,126 @@
+{
+  "code": "Module 15",
+  "number": 15,
+  "stageSlug": "testing-production",
+  "slug": "testing",
+  "title": "Testing Strategies",
+  "summary": "A test portfolio that catches real regressions: Pest, feature tests, fakes, databases and CI.",
+  "description": "Tests are an engineering investment with a return measured in change safety. This module designs the portfolio, builds a Pest foundation, covers database isolation and mocking, and wires it into a CI pipeline that stays fast.",
+  "level": "intermediate",
+  "estimatedHours": 10,
+  "status": "outline",
+  "prerequisites": [
+    "Module 06 — Eloquent ORM and Query Builder",
+    "Module 11 — Transactions and Concurrency"
+  ],
+  "requiredAssessmentId": "stage-3-assessment",
+  "objectives": [
+    "Choose the cheapest test type that provides confidence for each risk.",
+    "Write expressive Pest tests with factories and datasets.",
+    "Isolate test databases and handle transactions and parallelism.",
+    "Run a deterministic, fast test pipeline in CI."
+  ],
+  "topics": [
+    "Test pyramid and portfolio",
+    "Pest syntax",
+    "Feature tests",
+    "Database transactions and refresh",
+    "Factories and states",
+    "Mocking and fakes",
+    "Time and concurrency testing",
+    "CI pipelines"
+  ],
+  "lessons": [
+    {
+      "id": "m15-l01",
+      "slug": "test-strategy",
+      "title": "Designing a Test Strategy",
+      "summary": "Allocate effort by failure cost, not by coverage percentage.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Map risks to test types.",
+        "Define what deserves a feature test versus a unit test.",
+        "Set meaningful coverage and mutation goals."
+      ]
+    },
+    {
+      "id": "m15-l02",
+      "slug": "pest",
+      "title": "Pest Fundamentals",
+      "summary": "Write tests that read like specifications.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use expectations, datasets and higher-order tests.",
+        "Organise suites and shared helpers.",
+        "Debug failing tests efficiently."
+      ]
+    },
+    {
+      "id": "m15-l03",
+      "slug": "feature-integration",
+      "title": "Feature and Integration Tests",
+      "summary": "Test the real HTTP, database and queue boundaries.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Assert responses, database state and dispatched jobs.",
+        "Test middleware, auth and validation together.",
+        "Avoid brittle assertions on implementation details."
+      ]
+    },
+    {
+      "id": "m15-l04",
+      "slug": "mocking",
+      "title": "Mocking, Fakes and Contracts",
+      "summary": "Replace slow or unreliable dependencies without testing mocks instead of behavior.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Prefer framework fakes to ad-hoc mocks.",
+        "Mock at architectural seams.",
+        "Verify interactions only when the interaction is the contract."
+      ]
+    },
+    {
+      "id": "m15-l05",
+      "slug": "test-databases",
+      "title": "Test Databases and Isolation",
+      "summary": "Keep tests independent, fast and reproducible.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Choose transactions, refresh or migrated schemas.",
+        "Run parallel suites safely.",
+        "Seed deterministic reference data."
+      ]
+    },
+    {
+      "id": "m15-l06",
+      "slug": "ci-pipelines",
+      "title": "CI Test Pipelines",
+      "summary": "Make the pipeline the source of truth for merge readiness.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Split fast and slow suites.",
+        "Cache dependencies without hiding lockfile changes.",
+        "Fail on flaky tests and quarantine deliberately."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-7"
+  ],
+  "assessmentId": "stage-4-assessment",
+  "milestoneIds": [
+    "quality-gates"
+  ]
+}

@@ -1,0 +1,120 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Boundaries are about language
+
+A <Term definition="A boundary within which a model has a single, consistent meaning.">bounded context</Term> is not a folder. It is a region of the business where a word means one thing. In catalog, "product" is a sellable item with a name and attributes. In inventory, "product" is a stock-keeping unit with a balance and movements. In procurement, "product" is a line on an order with a cost.
+
+Trying to make one `Product` model serve all three produces a class with forty fields, half of them irrelevant in any given context. The boundary is the recognition that the same word legitimately means different things in different places.
+
+## Finding the seams
+
+You find boundaries by listening to the business, not by drawing boxes on a whiteboard.
+
+- **Language changes.** When a stakeholder says "order" and means two different things in two conversations, there is a boundary.
+- **Invariants are local.** Stock cannot go negative. That rule belongs to inventory and nothing outside it should be able to violate it.
+- **Teams change at different rates.** Catalog is stable; pricing changes weekly.
+- **Transactions cluster.** Operations that must be atomic belong together.
+
+<Callout variant="insight" title="Invariants define boundaries">
+  A boundary is where an invariant can be enforced without asking another context for permission. If reserving stock requires reading procurement's tables, the boundary is wrong or the transaction crosses it deliberately.
+</Callout>
+
+## Contexts, not entities
+
+A useful exercise is to list the core entities and, for each, write down what it means in every context.
+
+| Word | Catalog | Inventory | Procurement |
+| --- | --- | --- | --- |
+| Product | Sellable item, name, attributes | SKU with balance and movements | Line item with unit cost |
+| Order | Customer order (future) | Reservation set | Purchase order to a supplier |
+| Supplier | Reference for filtering | Not relevant | Party, terms, lead time |
+
+The cells that are empty are as informative as the ones that are filled. They tell you which context owns which behaviour.
+
+## Translation at the boundary
+
+Contexts need to exchange information without sharing models. The pattern is a translation layer: an anti-corruption layer or a simple DTO mapping at the edge.
+
+```php
+final readonly class CatalogProductSnapshot
+{
+    public function __construct(
+        public string $id,
+        public string $sku,
+        public string $name,
+        public bool $active,
+    ) {}
+}
+```
+
+Inventory stores the snapshot fields it needs and does not import catalog's model. When catalog renames a field, inventory's mapping changes in one place.
+
+<Callout variant="warning" title="Shared models are shared fate">
+  The moment two contexts share a mutable model, a change in one breaks the other. Share immutable snapshots or interfaces, and translate at the edge.
+</Callout>
+
+## The transactional seam
+
+A boundary is also a transactional seam. Inside a context, operations can be atomic. Across contexts, you choose:
+
+- **Same transaction** when the invariant truly spans contexts and the coupling is acceptable (common inside a modular monolith).
+- **Domain event plus eventual consistency** when the business tolerates a delay and the contexts must stay independent.
+- **Saga with compensation** when a multi-step process crosses contexts and partial failure is possible.
+
+Write the choice down. The worst outcome is an accidental distributed transaction nobody designed.
+
+## Sizing
+
+Too coarse and you get a ball of mud with one giant `Core` context. Too fine and every operation becomes a conversation between twelve contexts.
+
+A useful heuristic: a context should own a small number of aggregates and one clear responsibility, and a single team should be able to hold it in their head. If you cannot describe it in one sentence without "and", it is probably two contexts.
+
+## Events between contexts
+
+Events are the cleanest cross-context communication because they invert the dependency: the publisher does not know the subscriber.
+
+```php
+final readonly class GoodsReceived
+{
+    public function __construct(
+        public string $tenantId,
+        public string $purchaseOrderId,
+        public array $lines,
+        public string $correlationId,
+    ) {}
+}
+```
+
+Inventory listens and updates balances. Reporting listens and appends to its read model. Procurement does not import either.
+
+## Steps to map boundaries
+
+<Steps>
+  <Step title="List the core nouns">Product, order, supplier, stock, receipt, invoice, tenant.</Step>
+  <Step title="Write the meaning per context">Where the meaning differs, there is a boundary candidate.</Step>
+  <Step title="Locate the invariants">Each invariant belongs to exactly one context that enforces it.</Step>
+  <Step title="Map the transactions">Which operations must be atomic, and do they cross a candidate boundary?</Step>
+  <Step title="Map the teams">Align boundaries with ownership where possible.</Step>
+  <Step title="Define the contracts">Snapshots, events or interfaces for every cross-context call.</Step>
+  <Step title="Validate with a refactor">Try moving one use case across a boundary; the friction reveals the real seams.</Step>
+</Steps>
+
+## Common traps
+
+- Boundaries drawn around database tables rather than business capabilities.
+- One canonical `Product` model shared by every context.
+- A context that reads another's tables "temporarily".
+- Events that carry entire models, coupling subscribers to the publisher's schema.
+- Splitting so finely that every operation is a distributed workflow.
+- Boundaries that no test enforces, which decay into namespaces with imports across them.
+
+<KeyTakeaways
+  items={[
+    "A bounded context is a region where a word has one meaning.",
+    "Invariants define boundaries better than org charts or table layouts.",
+    "Translate at the edge; never share mutable models across contexts.",
+    "Cross-context transactions are a deliberate choice: same transaction, event, or saga.",
+    "Size contexts so one team can hold one in its head.",
+    "Boundaries decay without enforcement.",
+  ]}
+/>

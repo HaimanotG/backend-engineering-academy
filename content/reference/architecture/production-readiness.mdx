@@ -1,0 +1,133 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Demo versus production
+
+A demo works when everything goes right. A production system works when things go wrong: the database fails over, a queue backs up, a supplier times out, a deploy is half-rolled-back, a disk fills up. <Term definition="The state in which a system can be operated safely, observed and recovered by people other than its authors.">Production readiness</Term> is the checklist that closes the gap.
+
+It is not a phase at the end. It is a set of properties you build in and verify.
+
+## The checklist
+
+### Data
+
+- Backups run on a schedule and are **restored** in a drill, not just taken.
+- Point-in-time recovery is configured and tested.
+- Retention matches the contracts and regulations.
+- Migrations are reversible or have a documented forward-fix path.
+- Deleting a tenant is a tested procedure, not a `DELETE`.
+
+### Limits
+
+- Every network call has a timeout.
+- Every queue has a bounded retry policy and a dead-letter path.
+- Every endpoint has a request size limit and a rate limit.
+- The connection pool is sized for the worker count, not guessed.
+- Memory limits are derived from measured per-worker usage.
+
+### Observability
+
+- Structured logs with correlation IDs across HTTP and jobs.
+- Metrics for latency percentiles, error rate, queue depth and saturation.
+- Traces for critical paths.
+- Alerts on user-visible symptoms, each with a runbook.
+
+### Operations
+
+- A deploy is automated, repeatable and observable.
+- A rollback is practised, not theoretical.
+- A runbook exists for each dependency failure.
+- On-call has a clear escalation path.
+- The team knows who owns which service and table.
+
+### Security
+
+- Secrets are in a manager, not in the repository.
+- Authorization is covered by a role matrix test.
+- Tenant isolation is proven by an attack suite.
+- Dependencies are scanned for known vulnerabilities.
+- Audit records exist for sensitive actions.
+
+<Callout variant="danger" title="Untested backups are not backups">
+  The most common production failure is discovering, during an incident, that the backup was never restorable. Run a restore drill on a schedule and record the time to recovery. A backup you have not restored is a hope.
+</Callout>
+
+## Deploy and rollback
+
+A deploy should be:
+
+- **Automated:** one command or pipeline, no manual steps.
+- **Repeatable:** the same artefact promoted through environments.
+- **Observable:** deploy markers on dashboards, so a change correlates with a symptom.
+- **Reversible:** rollback is a known operation with a known time.
+
+```text title="A safe deploy sequence"
+build artefact
+  → run migrations (expand only)
+  → deploy new code
+  → verify health and key flows
+  → run contract smoke tests
+  → monitor error rate for N minutes
+  → contract old structures in a later release
+```
+
+A half-applied migration across a failed deploy is the worst state. Expand-and-contract keeps every phase compatible with both versions.
+
+## Runbooks
+
+A runbook is a short document that answers, for one failure:
+
+1. How do I know this is happening? (alert, symptom)
+2. How do I confirm it? (query, dashboard, log filter)
+3. What is the immediate mitigation? (failover, disable feature, scale, roll back)
+4. What is the root-cause investigation?
+5. How do I verify recovery?
+6. Who do I escalate to?
+
+Write runbooks for: database failover, queue backlog, supplier outage, disk full, certificate expiry, and a bad deploy.
+
+<Callout variant="insight" title="A runbook is written for someone who is tired">
+  Assume the reader is on-call at 3 a.m., has never seen this system, and is stressed. Concrete commands and expected output beat prose.
+</Callout>
+
+## Capacity
+
+- Know the first bottleneck under realistic load (usually the database).
+- State capacity estimates with their assumptions: workload mix, data volume, instance size.
+- Verify correctness under load, not just latency.
+- Plan for headroom; running at 90% saturation leaves no room for a failover.
+
+## Steps to production readiness
+
+<Steps>
+  <Step title="Run the checklist">Treat it as a gate, not a suggestion.</Step>
+  <Step title="Restore a backup">Measure the time and write down the procedure.</Step>
+  <Step title="Break each dependency">Confirm the system fails safely and recovers.</Step>
+  <Step title="Rehearse a rollback">On a staging deploy, with the real pipeline.</Step>
+  <Step title="Write the runbooks">One per failure mode, with commands.</Step>
+  <Step title="Load test past the knee">Find the first bottleneck and document it.</Step>
+  <Step title="Review the security suite">Tenancy, roles, secrets and audit.</Step>
+  <Step title="Assign ownership">Every service, table and alert has an owner.</Step>
+</Steps>
+
+## Common traps
+
+- Backups that were never restored.
+- Migrations that cannot be rolled back and have no forward fix.
+- No timeout on an external call.
+- A queue with unbounded retries and no dead-letter path.
+- Alerts without runbooks.
+- A deploy that requires manual steps only one person knows.
+- Capacity numbers without assumptions.
+- Security checked once before launch and never again.
+
+<KeyTakeaways
+  items={[
+    "Production readiness is about failure behaviour, not the happy path.",
+    "Restore a backup on a schedule; an untested backup is a hope.",
+    "Every network call, queue and endpoint needs limits.",
+    "Correlation IDs and symptom-based alerts make incidents tractable.",
+    "Deploys should be automated, observable and reversible.",
+    "Write runbooks for someone tired and unfamiliar.",
+    "State capacity with its assumptions and verify correctness under load.",
+  ]}
+/>

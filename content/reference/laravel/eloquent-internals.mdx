@@ -1,0 +1,123 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Active record, not identity map
+
+An Eloquent model represents a row and also acts as the query entry point, relationship container and event source. Hydration turns query results into model instances. There is no identity map: two queries for the same row produce two distinct objects that can drift apart in memory.
+
+```php
+$a = Product::find(1);
+$b = Product::find(1);
+
+$a === $b; // false — two objects
+```
+
+This matters when you mutate one and expect the other to reflect it. It does not. Re-query or pass the same instance explicitly.
+
+## Query builder versus model
+
+`Product::query()` returns a builder. The builder composes SQL and returns models when executed. Understanding the boundary helps you keep queries explicit:
+
+```php
+$products = Product::query()
+    ->where('organisation_id', $tenantId)
+    ->where('status', 'active')
+    ->with('category')
+    ->orderBy('name')
+    ->paginate(50);
+```
+
+## Relationships and N+1
+
+Lazy loading queries per parent row. Eager loading issues a fixed number of queries.
+
+```php
+// N+1
+foreach (Product::all() as $product) {
+    echo $product->category->name;
+}
+
+// Fixed
+foreach (Product::with('category')->get() as $product) {
+    echo $product->category->name;
+}
+```
+
+<Callout variant="danger" title="Lazy loading in production">
+  Consider `Model::preventLazyLoading()` outside production. It turns an accidental N+1 into a loud exception during development and tests, before it becomes a latency incident.
+</Callout>
+
+## Hydration and casts
+
+Casts convert database values into PHP types. They run on access, not on hydration. A cast can return a value object, but it cannot validate the whole model; invalid rows can still be represented.
+
+```php
+protected function casts(): array
+{
+    return [
+        'status' => PurchaseOrderStatus::class,
+        'metadata' => 'array',
+        'received_at' => 'immutable_datetime',
+    ];
+}
+```
+
+## Mass assignment
+
+`fill()` and `create()` accept arrays. `$fillable` restricts which attributes may be filled. This is a security boundary, not a domain invariant: it prevents a request from setting `organisation_id` or `role`, but it does not prevent an invalid status transition.
+
+Prefer validated DTOs and explicit assignment for sensitive fields. Never pass `$request->all()` to `create()`.
+
+## Model events
+
+`creating`, `created`, `updating`, `saved` and friends fire during persistence. They are convenient and easy to misuse:
+
+- They fire during seeders and tests unless disabled.
+- They can dispatch side effects inside a transaction.
+- They make behaviour implicit and hard to trace.
+- `saveQuietly()` bypasses them, which can hide a required effect.
+
+For important domain side effects, prefer explicit application services or domain events dispatched after commit.
+
+## Serialization
+
+`toArray()` and `toJson()` expose attributes and loaded relationships. API resources are a better contract: they make the output explicit and stable.
+
+```php
+final class ProductResource extends JsonResource
+{
+    public function toArray(Request $request): array
+    {
+        return [
+            'id' => $this->id,
+            'sku' => $this->sku,
+            'name' => $this->name,
+            'category' => CategoryResource::make($this->whenLoaded('category')),
+        ];
+    }
+}
+```
+
+## Steps to debug unexpected Eloquent behaviour
+
+<Steps>
+  <Step title="Log the SQL">Use `DB::listen` or `->dd()` on the builder to see exactly what ran.</Step>
+  <Step title="Check the connection">A model may use a different connection than you expect, especially in tests.</Step>
+  <Step title="Check global scopes">A global scope may be filtering rows silently.</Step>
+  <Step title="Check model events">An observer may be changing state or dispatching a job.</Step>
+  <Step title="Check casts">A cast may change comparison and serialization behaviour.</Step>
+</Steps>
+
+<Callout variant="insight" title="Eloquent is infrastructure">
+  The more an invariant costs when it is wrong, the less it should depend on Eloquent's mutable model. Keep active record for CRUD and move expensive rules into domain objects with explicit operations.
+</Callout>
+
+<KeyTakeaways
+  items={[
+    "Eloquent is active record with no identity map; two finds are two objects.",
+    "Lazy loading causes N+1; eager load what you serialize.",
+    "Casts convert values; they do not validate the whole model.",
+    "`$fillable` is a security boundary, not a domain invariant.",
+    "Model events are implicit and fire in tests and seeders.",
+    "API resources make the response contract explicit.",
+  ]}
+/>

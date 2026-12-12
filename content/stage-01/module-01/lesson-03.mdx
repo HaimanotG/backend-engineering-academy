@@ -1,0 +1,642 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LaravelPanel,
+  LayerDiagram,
+  NestComparison,
+  NestPanel,
+  Step,
+  Steps,
+  Term,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Object-oriented PHP is easy to learn and hard to use well. The syntax is familiar, which creates a false sense of mastery: engineers write classes, add inheritance where they meant composition, reach for traits to share code, then discover that their domain objects can be put into invalid states by any caller with a setter.
+
+This lesson is about the object model as a design tool. Not "what is a class" — you know that — but which mechanism expresses which intent, and where Laravel's conventions quietly conflict with the invariants you are trying to protect. By the end you will have a small, defensible object design for RetailOS's inventory and procurement domain.
+
+## What this lesson will give you
+
+- A decision procedure for choosing interfaces, composition, inheritance and traits.
+- A precise understanding of late static binding, magic methods and constructor promotion.
+- A working pattern for immutable value objects with named constructors and domain equality.
+- An honest account of where Eloquent's active-record lifecycle fights immutability, and how to separate them.
+- The discipline of designing objects around invariants rather than around database columns.
+
+## The real-world problem: a purchase order that can be edited after submission
+
+The first version of RetailOS modelled a purchase order as an Eloquent model with public mutators:
+
+```php title="The model that made illegal states easy"
+$order = PurchaseOrder::find($id);
+
+$order->status = 'submitted';
+$order->supplier_id = $newSupplier;
+$order->lines()->delete();
+$order->lines()->createMany($newLines);
+$order->total = $request->input('total');
+$order->save();
+```
+
+Every one of these lines is individually plausible. Together they allow a submitted order to be re-pointed at a different supplier, have its lines replaced, and report a total that no line item supports. The database has no idea. The controller has no idea. The bug appears weeks later when goods arrive against lines that no longer exist and the ledger cannot reconcile.
+
+The root cause is not missing validation. It is that the object exposes its state as data, so any caller can perform an operation that is not a legal domain operation. The fix is to model the order as an object with behaviour: named operations, guarded transitions and a total that is derived, never assigned.
+
+<Callout variant="insight" title="Objects versus records">
+  A record is a bag of columns. An object is a set of allowed operations over hidden state. Most "anemic domain model" problems are really record-thinking: the class exists, but it has no behaviour, so the invariants live wherever the last developer happened to write them.
+</Callout>
+
+## Four mechanisms, four intents
+
+PHP gives you four reuse mechanisms, and they are not interchangeable.
+
+| Mechanism | Expresses | Runtime relationship | Use when |
+| --- | --- | --- | --- |
+| Interface | A contract or capability | `implements`, checked at runtime | You need polymorphism or a test seam |
+| Composition | "Has a" | Object holds another object | Behaviour varies independently of identity |
+| Inheritance | "Is a" specialisation | `extends`, single parent | A genuine subtype with substitutable behaviour |
+| Trait | Horizontal code sharing | Flattened into the class | A small, stateless implementation detail is duplicated |
+
+The ordering matters. Most designs should reach for composition first, interfaces where variation is expected, inheritance only for true specialisation, and traits last — because traits are the mechanism most likely to hide coupling.
+
+A trait is not a type. It cannot be used in a type declaration, it cannot be mocked, and a change to a trait changes every class that uses it. Traits are useful for genuinely orthogonal mechanics (timestamps, a `toArray()` helper, a small comparison method), but they are a poor way to model domain concepts. If two classes share behaviour because they are both "money-like", define an interface and compose an implementation.
+
+<LayerDiagram
+  title="Where each mechanism belongs in RetailOS"
+  layers={[
+    { title: "Contracts", detail: "Interfaces", items: ["StockLedger", "SupplierGateway", "Clock"] },
+    { title: "Behaviour", detail: "Composition", items: ["ReserveStock uses StockLedger", "PurchaseOrder uses Money"] },
+    { title: "Specialisation", detail: "Inheritance", items: ["DomainException subclasses", "Base migration class"] },
+    { title: "Mechanics", detail: "Traits", items: ["HasTimestamps", "InteractsWithMoney"] },
+  ]}
+  caption="Reach downward only when the intent genuinely matches. Traits are mechanics, not domain models."
+/>
+
+## Interfaces as seams
+
+An interface earns its place when there is more than one implementation, or when you need to control a boundary in tests. Do not create an interface for every class "for testability"; concrete classes are perfectly testable. Create one when you are describing a capability that the domain depends on.
+
+```php title="app/Domain/Inventory/StockLedger.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Inventory;
+
+interface StockLedger
+{
+    /**
+     * Post an immutable movement to the ledger.
+     *
+     * @throws InsufficientStock when the movement would make stock negative
+     */
+    public function post(StockMovement $movement): void;
+
+    public function balance(Sku $sku): Quantity;
+}
+```
+
+The contract is deliberately small. It says what the domain needs, not how a database implements it. There is no `save()`, no `findAll()`, no query builder leaking through. A repository or gateway interface should describe the questions the domain asks, not the storage engine's API.
+
+```php title="A test double becomes trivial"
+final class InMemoryStockLedger implements StockLedger
+{
+    /** @var array<string, int> */
+    private array $balances = [];
+
+    /** @var list<StockMovement> */
+    public array $posted = [];
+
+    public function post(StockMovement $movement): void
+    {
+        $sku = $movement->sku->value;
+        $next = ($this->balances[$sku] ?? 0) + $movement->quantity->signed();
+
+        if ($next < 0) {
+            throw new InsufficientStock($movement->sku, $movement->quantity);
+        }
+
+        $this->balances[$sku] = $next;
+        $this->posted[] = $movement;
+    }
+
+    public function balance(Sku $sku): Quantity
+    {
+        return Quantity::of($this->balances[$sku->value] ?? 0);
+    }
+}
+```
+
+<Term definition="A seam is a boundary where you can substitute one implementation for another without changing the code around it.">Seams</Term> are what make a domain testable without a database. The in-memory ledger above enforces the same invariant as the database implementation, so the tests exercise real rules rather than mocking them away.
+
+## Inheritance: use it for genuine subtypes
+
+Inheritance is correct when the subclass is fully substitutable for the parent — the Liskov substitution principle, stated plainly: any code that works with the parent must work with the child. In practice, domain inheritance is rarer than engineers expect.
+
+A good use is a base exception. `DomainException` is a marker; subclasses add meaning. Nothing about the parent's behaviour breaks when a new subclass appears.
+
+A bad use is a base `Entity` class that gives models an `id`, timestamps and a `save()`. Now every entity is coupled to persistence, and testing a pure domain object requires a database connection.
+
+```php title="A defensible hierarchy"
+abstract class DomainException extends RuntimeException
+{
+    abstract public function errorCode(): string;
+
+    /** @return array<string, scalar> */
+    public function context(): array
+    {
+        return [];
+    }
+}
+
+final class InsufficientStock extends DomainException
+{
+    public function __construct(
+        public readonly Sku $sku,
+        public readonly Quantity $requested,
+    ) {
+        parent::__construct("Insufficient stock for {$sku->value}.");
+    }
+
+    public function errorCode(): string
+    {
+        return 'inventory.insufficient_stock';
+    }
+
+    public function context(): array
+    {
+        return ['sku' => $this->sku->value, 'requested' => $this->requested->value];
+    }
+}
+```
+
+Notice that the parent defines a contract for error codes and context, and each subclass supplies domain data. This is inheritance doing what it is good at: a shared protocol with specialised data.
+
+## Late static binding, precisely
+
+`self::` resolves at compile time to the class where the code is written. `static::` resolves at runtime to the class that was called. That difference is <Term definition="Runtime resolution of static:: to the called class, allowing subclasses to influence inherited static behaviour.">late static binding</Term>, and it is the mechanism behind factory methods that return the right subclass.
+
+```php title="static:: returns the called class"
+class Model
+{
+    public static function make(): static
+    {
+        return new static();
+    }
+
+    public function who(): string
+    {
+        return static::class . ' via ' . self::class;
+    }
+}
+
+class Product extends Model {}
+
+Product::make();          // Product
+(new Product())->who();   // "Product via Model"
+```
+
+Laravel uses this everywhere: `Model::query()` returns the called model's builder, `Relation::noConstraints()` relies on late binding, and `static::class` is how many framework internals locate the correct table or policy.
+
+<Callout variant="warning" title="Magic methods are API surface">
+  `__get`, `__set`, `__call` and `__callStatic` make code look simpler while making it harder to analyse. PHPStan cannot see dynamic properties, IDEs cannot autocomplete them, and refactors become guesswork. Use magic methods at framework boundaries, not in domain code. If you need `__get`, you probably want a real method.
+</Callout>
+
+## Constructor promotion, without losing the invariant
+
+Constructor property promotion is a readability win, but it is easy to promote yourself into a class that has no validation.
+
+```php
+// Convenient, but any caller can create an invalid range.
+final class DateRange
+{
+    public function __construct(
+        public readonly DateTimeImmutable $start,
+        public readonly DateTimeImmutable $end,
+    ) {}
+}
+```
+
+The fix is not to abandon promotion. It is to make the constructor private and expose named constructors that validate.
+
+```php title="app/Domain/Shared/DateRange.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Shared;
+
+use InvalidArgumentException;
+use DateTimeImmutable;
+
+final readonly class DateRange
+{
+    private function __construct(
+        public DateTimeImmutable $start,
+        public DateTimeImmutable $end,
+    ) {}
+
+    public static function between(DateTimeImmutable $start, DateTimeImmutable $end): self
+    {
+        if ($end < $start) {
+            throw new InvalidArgumentException('Range end must not precede start.');
+        }
+
+        return new self($start, $end);
+    }
+
+    public static function startingToday(Clock $clock): self
+    {
+        $start = $clock->now()->setTime(0, 0);
+
+        return new self($start, $start->modify('+1 day'));
+    }
+
+    public function contains(DateTimeImmutable $moment): bool
+    {
+        return $moment >= $this->start && $moment < $this->end;
+    }
+
+    public function equals(self $other): bool
+    {
+        return $this->start == $other->start && $this->end == $other->end;
+    }
+}
+```
+
+Now the only way to obtain a `DateRange` is through a method that has verified its invariants. The type itself carries the guarantee. That is worth more than a shorter constructor.
+
+## Immutability and domain equality
+
+A <Term definition="An object defined by its values rather than its identity; two instances with equal values are interchangeable.">value object</Term> has no identity. Two `Money` instances with the same amount and currency are the same money. Equality must be implemented deliberately; PHP's `==` compares properties recursively and `===` compares identity, so neither is the right default for a value object.
+
+```php title="app/Domain/Shared/Money.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Shared;
+
+use InvalidArgumentException;
+
+final readonly class Money
+{
+    private function __construct(
+        public int $minorUnits,
+        public string $currency,
+    ) {
+        if ($minorUnits < 0) {
+            throw new InvalidArgumentException('Money cannot be negative.');
+        }
+
+        if (preg_match('/^[A-Z]{3}$/', $currency) !== 1) {
+            throw new InvalidArgumentException('Currency must be an ISO 4217 code.');
+        }
+    }
+
+    public static function of(int $minorUnits, string $currency): self
+    {
+        return new self($minorUnits, $currency);
+    }
+
+    public static function zero(string $currency): self
+    {
+        return new self(0, $currency);
+    }
+
+    public function add(self $other): self
+    {
+        $this->assertSameCurrency($other);
+
+        return new self($this->minorUnits + $other->minorUnits, $this->currency);
+    }
+
+    public function multiply(int $factor): self
+    {
+        if ($factor < 0) {
+            throw new InvalidArgumentException('Factor cannot be negative.');
+        }
+
+        return new self($this->minorUnits * $factor, $this->currency);
+    }
+
+    public function equals(self $other): bool
+    {
+        return $this->minorUnits === $other->minorUnits
+            && $this->currency === $other->currency;
+    }
+
+    public function format(): string
+    {
+        return number_format($this->minorUnits / 100, 2) . ' ' . $this->currency;
+    }
+
+    private function assertSameCurrency(self $other): void
+    {
+        if ($this->currency !== $other->currency) {
+            throw new InvalidArgumentException('Cannot combine different currencies.');
+        }
+    }
+}
+```
+
+<Callout variant="danger" title="Never use floats for money">
+  `0.1 + 0.2 !== 0.3` in binary floating point. A purchase order total computed with floats will eventually disagree with the invoice by a cent, and reconciliation will consume a week. Store integer minor units and format only at the presentation boundary.
+</Callout>
+
+## Where Eloquent conflicts
+
+Eloquent is an active-record ORM. A model is simultaneously the persistence row, the query entry point, the relationship container and the event source. That is convenient for CRUD and hostile to invariants.
+
+Three conflicts recur:
+
+1. **Public attributes.** Eloquent exposes `$model->quantity = -5`. Even with casts, nothing stops an invalid assignment.
+2. **Lifecycle events during hydration.** Constructing a model from the database fires no constructor logic, so validation in `__construct` does not protect loaded rows.
+3. **`save()` as a universal operation.** Any state can be persisted at any time, which is the opposite of named domain transitions.
+
+There are two honest strategies. The first is to use Eloquent as an infrastructure detail behind repositories and map to domain objects. The second — more pragmatic for most teams — is to keep Eloquent models for simple CRUD and introduce domain objects only for the invariants that are expensive to get wrong: stock, money, order transitions.
+
+```php title="A domain object wrapped around an Eloquent row"
+final class PurchaseOrder
+{
+    /** @param list<PurchaseOrderLine> $lines */
+    private function __construct(
+        private PurchaseOrderId $id,
+        private SupplierId $supplierId,
+        private PurchaseOrderStatus $status,
+        private array $lines,
+    ) {}
+
+    public static function draft(PurchaseOrderId $id, SupplierId $supplierId): self
+    {
+        return new self($id, $supplierId, PurchaseOrderStatus::Draft, []);
+    }
+
+    public function addLine(Sku $sku, Quantity $quantity, Money $unitCost): void
+    {
+        $this->assertDraft();
+        $this->lines[] = new PurchaseOrderLine($sku, $quantity, $unitCost);
+    }
+
+    public function submit(Clock $clock): PurchaseOrderSubmitted
+    {
+        $this->assertDraft();
+
+        if ($this->lines === []) {
+            throw new EmptyPurchaseOrder($this->id);
+        }
+
+        if (! $this->status->canTransitionTo(PurchaseOrderStatus::Submitted)) {
+            throw new IllegalOrderTransition($this->status, PurchaseOrderStatus::Submitted);
+        }
+
+        $this->status = PurchaseOrderStatus::Submitted;
+
+        return new PurchaseOrderSubmitted($this->id, $clock->now());
+    }
+
+    public function total(): Money
+    {
+        return array_reduce(
+            $this->lines,
+            fn (Money $carry, PurchaseOrderLine $line) => $carry->add($line->total()),
+            Money::zero($this->currency()),
+        );
+    }
+
+    private function assertDraft(): void
+    {
+        if ($this->status !== PurchaseOrderStatus::Draft) {
+            throw new IllegalOrderTransition($this->status, PurchaseOrderStatus::Draft);
+        }
+    }
+}
+```
+
+The object is mutable in the narrow sense that `submit()` changes its status, but it exposes no way to set an arbitrary status. That is the distinction that matters: controlled mutation through named operations, not open state.
+
+<NestComparison title="Encapsulation in two ecosystems">
+  <NestPanel>
+    ```ts
+    // NestJS + TypeORM entity
+    @Entity()
+    export class PurchaseOrder {
+      @PrimaryGeneratedColumn('uuid') id: string;
+      @Column() status: string;
+
+      // Public fields are mutable by any service that loads the entity.
+      @OneToMany(() => OrderLine, (line) => line.order)
+      lines: OrderLine[];
+    }
+    ```
+    TypeScript can hide fields with `private`, but ORM hydration and serialization frequently need them exposed.
+  </NestPanel>
+  <LaravelPanel>
+    ```php
+    // Eloquent model
+    final class PurchaseOrder extends Model
+    {
+        protected $fillable = ['status', 'supplier_id'];
+
+        // Any caller can mass-assign status.
+    }
+    ```
+    `$fillable` limits mass assignment, not direct assignment. Invariants need a layer above the model.
+  </LaravelPanel>
+</NestComparison>
+
+## Step-by-step: redesign a record into an object
+
+<Steps>
+  <Step title="List the illegal states">
+    For a purchase order: submitted with no lines, total that disagrees with lines, supplier changed after submission, status set backwards. Write them down before writing code.
+  </Step>
+  <Step title="Name the operations">
+    `createDraft`, `addLine`, `removeLine`, `submit`, `receive`, `cancel`. If an operation is not on this list, the outside world should not be able to perform it.
+  </Step>
+  <Step title="Make construction validating">
+    Private constructor, named constructors, invariants checked at the boundary. No public setters.
+  </Step>
+  <Step title="Derive, do not store">
+    Totals, balances and counts should be computed from their source of truth. Storing them is a cache, and caches need invalidation.
+  </Step>
+  <Step title="Separate persistence">
+    Map the object to a row in a repository or an Eloquent adapter. Keep `save()` out of the domain.
+  </Step>
+  <Step title="Test the invariants">
+    Every illegal state gets a test that expects an exception. Every legal operation gets a test that asserts the resulting state and the emitted event.
+  </Step>
+</Steps>
+
+<Exercise title="Find the illegal states" difficulty="applied">
+  Take the `PurchaseOrder` class above and list five sequences of public method calls that leave it in a state the business would reject. If you cannot find five, the class is either well designed or under-specified. Then write the missing guard for each.
+</Exercise>
+
+## Traits: mechanics only
+
+A trait is appropriate when the behaviour is genuinely orthogonal to identity and has no dependencies on the class's internals beyond a documented contract.
+
+```php title="A trait with an explicit contract"
+trait HasDomainEvents
+{
+    /** @var list<object> */
+    private array $domainEvents = [];
+
+    protected function record(object $event): void
+    {
+        $this->domainEvents[] = $event;
+    }
+
+    /** @return list<object> */
+    public function releaseEvents(): array
+    {
+        $events = $this->domainEvents;
+        $this->domainEvents = [];
+
+        return $events;
+    }
+}
+```
+
+This works because the trait manages one concern and exposes a clear API. It would be a bad trait if it called `$this->save()` or assumed a `$this->id` property, because it would silently couple every user to a persistence model.
+
+<Callout variant="note" title="Trait conflict resolution is a smell">
+  If you find yourself writing `insteadof` and `as` to resolve method conflicts between traits, the design is telling you that two concerns are colliding in one class. Extract a collaborator instead.
+</Callout>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Eloquent everywhere", strengths: "Fast to build, familiar, excellent for CRUD", costs: "Weak invariants, easy illegal states, persistence in domain", useWhen: "Simple resources with low correctness cost" },
+    { approach: "Domain objects + repositories", strengths: "Strong invariants, testable without a database, explicit operations", costs: "Mapping code, more classes, team learning curve", useWhen: "Money, stock, orders and other high-risk invariants" },
+    { approach: "Traits for shared behaviour", strengths: "No inheritance coupling, small surface", costs: "Invisible coupling, no type, conflict complexity", useWhen: "Orthogonal mechanics with a documented contract" },
+    { approach: "Inheritance for reuse", strengths: "Immediate code sharing", costs: "Fragile base class, LSP violations, rigid hierarchies", useWhen: "Genuine substitutable specialisation only" },
+  ]}
+/>
+
+## Common mistakes
+
+- **Using a trait to model a domain concept.** A trait is not a type. If callers need to depend on the capability, define an interface.
+- **Making a base entity that owns persistence.** It forces every domain test through the database and couples the model to the framework.
+- **Adding setters "for flexibility".** A setter is an invitation to violate an invariant. Add a named operation instead.
+- **Storing derived values.** `total`, `balance` and `count` drift. Derive them or treat them as explicitly cached with an invalidation strategy.
+- **Implementing `__get` to avoid writing methods.** It defeats static analysis and turns typos into silent nulls.
+- **Using `==` for value-object equality.** It compares properties recursively and can consider unrelated objects equal if their properties coincide. Implement `equals()`.
+- **Mutating shared objects in place.** Because objects are handles, a method that mutates its argument changes the caller's object. Return a new instance.
+- **Forgetting that Eloquent hydration bypasses the constructor.** Validation in `__construct` does not run for rows loaded from the database.
+
+## Testing object design
+
+Tests should assert behaviour and invariants, not getters.
+
+```php title="tests/Unit/PurchaseOrderTest.php"
+it('cannot submit an empty order', function () {
+    $order = PurchaseOrder::draft(PurchaseOrderId::generate(), SupplierId::generate());
+
+    expect(fn () => $order->submit(new FrozenClock()))
+        ->toThrow(EmptyPurchaseOrder::class);
+});
+
+it('cannot add lines after submission', function () {
+    $order = PurchaseOrder::draft(PurchaseOrderId::generate(), SupplierId::generate());
+    $order->addLine(Sku::of('SKU-1'), Quantity::of(2), Money::of(500, 'USD'));
+    $order->submit(new FrozenClock());
+
+    expect(fn () => $order->addLine(Sku::of('SKU-2'), Quantity::of(1), Money::of(100, 'USD')))
+        ->toThrow(IllegalOrderTransition::class);
+});
+
+it('derives the total from its lines', function () {
+    $order = PurchaseOrder::draft(PurchaseOrderId::generate(), SupplierId::generate());
+    $order->addLine(Sku::of('SKU-1'), Quantity::of(2), Money::of(500, 'USD'));
+    $order->addLine(Sku::of('SKU-2'), Quantity::of(1), Money::of(1250, 'USD'));
+
+    expect($order->total()->format())->toBe('22.50 USD');
+});
+```
+
+<Hint title="A test that proves encapsulation">
+  Try to write a test that sets the order status directly. If it compiles and passes, the object is not encapsulated. The absence of a public path is the design.
+</Hint>
+
+## Challenge
+
+<Challenge
+  title="Replace a mutable record with a behavioural object"
+  deliverables={[
+    "A PurchaseOrder aggregate with a private constructor and named operations.",
+    "Value objects for PurchaseOrderId, Quantity, Money and Sku with validation.",
+    "A repository interface plus an in-memory implementation for tests.",
+    "A Pest suite covering five illegal transitions and the derived total.",
+    "A short ADR explaining where Eloquent remains and why.",
+  ]}
+>
+  Take the RetailOS purchase order and remove every public setter. Rebuild the state changes as named methods. Persist it through a repository interface, with an Eloquent adapter on one side and an in-memory adapter for tests on the other. The goal is that a controller cannot put the order into an invalid state even if it tries.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="Why is a trait a poor choice for modelling a domain capability that callers should depend on?"
+  options={[
+    "Traits cannot contain methods.",
+    "A trait is not a type, so it cannot appear in type declarations and cannot be substituted in tests.",
+    "Traits are slower than interfaces at runtime.",
+    "Traits cannot access private properties.",
+  ]}
+  answer={1}
+  explanation="Traits are flattened into the using class. They provide implementation, not a contract. If callers need to depend on a capability, define an interface and let classes implement it; use a trait only for shared mechanics."
+/>
+
+<KnowledgeCheck
+  question="What does `static::` resolve to inside a method inherited by a subclass?"
+  options={[
+    "Always the class where the method is declared.",
+    "The class that was actually called at runtime, which may be the subclass.",
+    "The parent class of the called class.",
+    "The interface implemented by the class.",
+  ]}
+  answer={1}
+  explanation="`self::` is compile-time and refers to the declaring class. `static::` is late static binding and resolves to the runtime called class, which is what allows inherited factory methods to return the correct subclass."
+/>
+
+<KnowledgeCheck
+  question="An Eloquent model validates its invariants in `__construct`. Why is this insufficient?"
+  options={[
+    "Eloquent does not call constructors at all, so the class cannot be instantiated.",
+    "Rows hydrated from the database bypass the constructor, so loaded data is never validated.",
+    "Constructors cannot throw exceptions in PHP.",
+    "Validation in constructors prevents mass assignment.",
+  ]}
+  answer={1}
+  explanation="Eloquent hydrates models from query results without invoking your constructor logic. Validation there protects only manually constructed instances. Invariants must be enforced in the domain layer or in the database, not only in the constructor."
+/>
+
+## Summary
+
+The object model is a set of choices about where state lives and who may change it. Interfaces describe capabilities and create seams. Composition lets behaviour vary independently. Inheritance is for genuine substitutability. Traits are mechanics with a contract, not domain types. Value objects make invalid values unrepresentable, and named constructors are where their invariants are enforced.
+
+Laravel's active-record models are excellent at CRUD and poor at protecting invariants. The pragmatic architecture keeps Eloquent at the edges and puts the expensive rules — stock, money, order transitions — in objects with behaviour. That is not dogma; it is a response to the cost of a wrong inventory state.
+
+<KeyTakeaways
+  items={[
+    "Prefer composition and interfaces; use inheritance only for substitutable specialisation.",
+    "Traits share mechanics, not domain concepts, and are invisible in type declarations.",
+    "Private constructors plus named constructors are how invariants become guarantees.",
+    "Value objects need explicit equality; `==` is not domain equality.",
+    "Eloquent hydration bypasses constructors, so invariants cannot live only there.",
+    "Model expensive-to-get-wrong rules as behavioural objects and keep persistence at the edge.",
+  ]}
+/>
+
+## Further reading
+
+- PHP Manual: [Classes and Objects](https://www.php.net/manual/en/language.oop5.php), [Traits](https://www.php.net/manual/en/language.oop5.traits.php), [Late Static Bindings](https://www.php.net/manual/en/language.oop5.late-static-bindings.php)
+- Book: *Object Design Style Guide* by Matthias Noback — named constructors and value objects
+- Book: *Refactoring* by Martin Fowler — replacing data with objects, encapsulating collections
+- Article: "The Anemic Domain Model" by Martin Fowler — read it as a caution, not a law

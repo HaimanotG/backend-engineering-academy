@@ -1,0 +1,198 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+RetailOS is about to onboard three mid-sized retail operators. The platform team has no idea how many concurrent buyers, warehouse operators and API clients it can handle, or which component will fail first. The only performance number anyone has is from a laptop with four seed products.
+
+This lab generates realistic procurement traffic, finds the first bottleneck, and makes the system explain its own behaviour with metrics and traces. The deliverable is not a bigger server; it is evidence.
+
+## What you are measuring
+
+| Layer | Signals | Questions it answers |
+| --- | --- | --- |
+| HTTP | Throughput, p50/p95/p99, error rate | How many requests can we serve, and how slowly at the tail? |
+| Database | Query latency, connections, locks, slow queries | Which query limits throughput? Are we connection-bound or lock-bound? |
+| Queues | Depth, wait time, processing time, failures | Is work accumulating? Are workers saturated? |
+| Application | CPU, memory, GC, event loop or worker utilisation | Which process is the constraint? |
+| Dependencies | Supplier latency, error rate, timeouts | Is an external service our bottleneck? |
+
+<Callout variant="insight" title="Load testing is an experiment, not a number">
+  A single throughput figure is meaningless without the workload mix, data volume, latency target and failure behaviour. Record all four. A system that does 500 requests per second but loses correctness under contention is worse than one that does 200 correctly.
+</Callout>
+
+## Requirements
+
+1. A realistic workload mix: 60% catalog reads, 20% stock checks, 15% reservations, 5% purchase order writes.
+2. Realistic data volume: at least 10,000 products, 100,000 movements and 5,000 orders, distributed across several tenants.
+3. A ramp from 10 to a documented target concurrency, with a steady-state period.
+4. Metrics exported for HTTP, database, queues and the supplier dependency.
+5. Distributed traces that connect a request to its database queries and queued jobs.
+6. A documented first bottleneck with evidence, not a guess.
+7. One fix applied, with before/after numbers under the same workload.
+8. A capacity estimate with assumptions stated explicitly.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Define the SLO">
+    Choose a target, for example p95 under 300 ms for catalog reads and p95 under 500 ms for reservations, with an error rate below 0.1%. Without a target, "slow" is an opinion.
+  </Step>
+  <Step title="Build realistic fixtures">
+    Seed multiple tenants with realistic catalog sizes and movement history. A benchmark on four rows measures the planner, not the system.
+  </Step>
+  <Step title="Build the workload">
+    Use k6, Artillery or a small PHP/Node script. Mix reads and writes in the documented ratio. Include a small percentage of conflict-inducing reservations; the worst bugs appear under contention.
+  </Step>
+  <Step title="Instrument before you ramp">
+    Add structured logs with correlation IDs, request and query timing, queue depth and dependency timing. A load test without telemetry produces a number and no understanding.
+  </Step>
+  <Step title="Ramp and hold">
+    Increase concurrency in steps, holding each step long enough for queues and caches to stabilise. Record throughput, latency percentiles, error rate and resource use per step.
+  </Step>
+  <Step title="Find the knee">
+    The knee is where latency rises faster than throughput. Identify the saturated resource at that point: CPU, connections, locks, a slow query, or a dependency.
+  </Step>
+  <Step title="Fix one thing">
+    Change one variable, rerun the identical workload, and compare. Multiple simultaneous changes make attribution impossible.
+  </Step>
+  <Step title="Estimate capacity">
+    State the assumptions: workload mix, data volume, instance size, database plan, dependency latency. Give a range, not a single heroic number.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- The workload mix and data volume are documented and reproducible.
+- p50, p95 and p99 latency are reported per endpoint.
+- The first bottleneck is identified with evidence (CPU, connections, lock waits, slow query, dependency).
+- One fix is applied and measured against the same workload.
+- Traces connect an HTTP request to its database queries and queued work.
+- The capacity estimate states its assumptions and its uncertainty.
+- Correctness is verified during the test: no overselling, no duplicate orders.
+
+## Testing
+
+```bash title="A k6 workload sketch"
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+export const options = {
+  stages: [
+    { duration: '2m', target: 20 },
+    { duration: '5m', target: 50 },
+    { duration: '5m', target: 100 },
+    { duration: '3m', target: 100 },
+    { duration: '2m', target: 0 },
+  ],
+  thresholds: {
+    http_req_failed: ['rate<0.001'],
+    'http_req_duration{endpoint:catalog}': ['p(95)<300'],
+    'http_req_duration{endpoint:reserve}': ['p(95)<500'],
+  },
+};
+
+export default function () {
+  const catalog = http.get(`${__ENV.BASE_URL}/api/v1/products?page[size]=50`, {
+    tags: { endpoint: 'catalog' },
+  });
+  check(catalog, { 'catalog ok': (r) => r.status === 200 });
+
+  if (Math.random() < 0.15) {
+    const reserve = http.post(
+      `${__ENV.BASE_URL}/api/v1/reservations`,
+      JSON.stringify({ product_id: __ENV.PRODUCT_ID, quantity: 1 }),
+      { headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() } },
+    );
+    check(reserve, { 'reserve handled': (r) => [201, 409].includes(r.status) });
+  }
+
+  sleep(0.2);
+}
+```
+
+```php title="Verify correctness during the load test"
+it('did not oversell under load', function () {
+    $product = Product::where('sku', 'LOAD-TEST-001')->firstOrFail();
+
+    $reserved = Reservation::query()->where('product_id', $product->id)->sum('quantity');
+    $movements = StockMovement::query()->where('sku', $product->sku)->sum('quantity');
+
+    expect($product->available_quantity)->toBeGreaterThanOrEqual(0)
+        ->and($reserved + $product->available_quantity)->toBe($movements);
+});
+```
+
+<Hint title="Measure the tail, not the average">
+  Averages hide the users who wait three seconds. Report p95 and p99. If p99 is ten times p95, you have contention, garbage collection or a lock convoy, not a uniform slowdown.
+</Hint>
+
+## Progressive hints
+
+<Hint title="Hint 1 — The database is usually first">
+  Check active connections, wait events and slow queries before adding application workers. If the pool is exhausted, more workers make it worse. If one query dominates, an index or a query rewrite changes everything.
+</Hint>
+
+<Hint title="Hint 2 — Contention changes the answer">
+  A read-only benchmark is easy and misleading. Include reservations and order writes at a realistic ratio. Locks and retries are where throughput collapses, and where correctness bugs appear.
+</Hint>
+
+<Hint title="Hint 3 — Traces connect the story">
+  A trace should show the HTTP span, the SQL spans and the job dispatch. If you cannot see where the time went, instrument before you optimise. OpenTelemetry or Laravel Telescope in a load environment is enough to start.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Optimise the slowest query", strengths: "Often the largest win; low risk", costs: "May not move the bottleneck if the system is connection-bound", useWhen: "One query dominates latency" },
+    { approach: "Add read replicas", strengths: "Scales reads without touching writes", costs: "Replication lag; routing complexity", useWhen: "Read-heavy workload with a staleness budget" },
+    { approach: "Add workers / instances", strengths: "Simple horizontal scaling", costs: "Database becomes the shared bottleneck; cost", useWhen: "Application CPU or worker saturation with headroom downstream" },
+    { approach: "Cache hot reads", strengths: "Huge latency reduction for stable data", costs: "Invalidation and staleness", useWhen: "Read-heavy, tolerant of a defined staleness budget" },
+  ]}
+/>
+
+## Common mistakes
+
+- Benchmarking with seed data so small that every query is fast.
+- Reporting an average and calling it performance.
+- Changing several things at once and guessing which helped.
+- Measuring throughput without verifying correctness under contention.
+- Ignoring queue depth; the API looks fast while work piles up.
+- Forgetting connection pool limits; the database falls over at a concurrency the app claims to support.
+- Publishing a capacity number without the workload assumptions behind it.
+
+## Submission
+
+Save the PR link with the workload definition, the metrics dashboard, the before/after comparison and the capacity estimate. In the reflection, state the first bottleneck, the evidence, and what you would measure next.
+
+<Challenge
+  title="Make the system degrade gracefully"
+  deliverables={[
+    "A load test that pushes past the knee into overload.",
+    "Evidence of what fails first and how the failure propagates.",
+    "A load-shedding or rate-limiting change that keeps core traffic alive.",
+    "A before/after comparison showing that graceful degradation beats collapse.",
+  ]}
+>
+  Push the system past its capacity and observe. Then add one mechanism — rate limiting, queue backpressure or load shedding — that preserves the most important traffic. Prove that the system now fails partially and predictably instead of collapsing entirely.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "A throughput number without workload, data volume and latency targets is meaningless.",
+    "Measure p95 and p99; averages hide the painful tail.",
+    "The database is usually the first shared bottleneck; check connections and locks before adding workers.",
+    "Include writes and contention in the workload or the benchmark lies.",
+    "Change one variable at a time and rerun the identical workload.",
+    "Verify correctness under load, not just latency.",
+    "Capacity estimates must state their assumptions.",
+  ]}
+/>

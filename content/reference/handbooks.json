@@ -1,0 +1,30 @@
+[
+  {
+    "id": "php",
+    "slug": "php",
+    "title": "PHP Engineering Handbook",
+    "description": "The runtime, type system, object semantics and failure model behind every Laravel application.",
+    "order": 1
+  },
+  {
+    "id": "laravel",
+    "slug": "laravel",
+    "title": "Laravel Internals Handbook",
+    "description": "What the framework actually does: bootstrapping, the container, Eloquent, queues and the testing harness.",
+    "order": 2
+  },
+  {
+    "id": "database",
+    "slug": "database",
+    "title": "Database Engineering Handbook",
+    "description": "Relational modelling, indexes, isolation, locking and query plans for systems where correctness matters.",
+    "order": 3
+  },
+  {
+    "id": "architecture",
+    "slug": "architecture",
+    "title": "Backend Architecture Handbook",
+    "description": "Boundaries, tenancy, idempotency, caching, observability and the discipline of shipping to production.",
+    "order": 4
+  }
+]

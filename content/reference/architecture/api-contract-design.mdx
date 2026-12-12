@@ -1,0 +1,149 @@
+import { Callout, KeyTakeaways, Step, Steps, Term, TradeoffTable } from "@/components/mdx";
+
+## An API is a product promise
+
+Every endpoint is a promise to the clients that integrate with it. The promise includes field names, types, error shapes, pagination, status codes and compatibility behaviour. Changing a promise is a breaking change even if the code still compiles.
+
+The work of API design is making those promises explicit, consistent and cheap to keep.
+
+## Consistency first
+
+Before designing individual endpoints, decide the invariants that apply to all of them:
+
+- **Envelope:** collections return `{ "data": [...], "meta": {...} }`; single resources return `{ "data": {...} }`.
+- **Errors:** every 4xx and 5xx returns `{ "error": { "code", "message", "fields?", "request_id" } }`.
+- **Pagination:** a documented parameter shape and a documented meta block.
+- **Versioning:** where the version lives and what counts as breaking.
+- **Identifiers:** stable, opaque and not enumerable where it matters.
+
+Consistency is not cosmetic. Clients write one parser, one error handler and one retry policy. Divergence multiplies their work and yours.
+
+<Callout variant="insight" title="Design the error envelope first">
+  Most API inconsistency comes from treating errors as an afterthought. Define the error shape before the happy path, and every controller has one target to hit. Clients branch on `error.code`, never on the message.
+</Callout>
+
+## Versioning
+
+Three common strategies:
+
+1. **URI versioning:** `/api/v1/products`. Explicit, easy to route, visible in logs.
+2. **Header versioning:** `Accept: application/vnd.api+json; version=1`. Cleaner URLs, harder to debug.
+3. **Additive evolution:** never break, only add. Works until a field must change type, which eventually happens.
+
+URI versioning is the pragmatic default for public APIs. Whatever you choose, define what counts as breaking:
+
+- Removing or renaming a field.
+- Changing a field's type or nullability.
+- Changing the meaning of a status code.
+- Adding a required request parameter or validation rule.
+- Changing pagination or default ordering.
+
+<Callout variant="warning" title="Versioning is a process, not a header">
+  A `/v1` prefix does nothing without a policy for deprecation, overlap and removal. Publish a sunset date, keep the old version working through the overlap, and send `Deprecation` and `Sunset` headers.
+</Callout>
+
+## Pagination
+
+- **Page number:** simple, supports jumping, unstable under inserts and slow at depth.
+- **Cursor:** stable and efficient at depth, no random access, needs a stable sort key.
+
+```json
+{
+  "data": [],
+  "meta": { "total": 1250, "per_page": 50, "current_page": 3 },
+  "links": { "next": "...?page[number]=4", "prev": "...?page[number]=2" }
+}
+```
+
+Cap the page size (100 is common) and reject larger requests with a 422 rather than silently clamping. Document the ordering used for cursor pagination; an unstable sort produces duplicates and gaps.
+
+## Filtering and sorting
+
+Use an explicit, documented allowlist.
+
+```
+GET /api/v1/products?filter[category]=tools&filter[status]=active&sort=-created_at&page[size]=50
+```
+
+Reject unknown filters and sorts with a 422. Silently ignoring `filter[foo]` teaches clients that typos are harmless, then a real filter is added and the client receives different data.
+
+Never build SQL from user-controlled column names. Map allowlisted names to columns.
+
+## Idempotency
+
+Write endpoints that create money, stock or orders should accept an `Idempotency-Key` and behave as described in idempotency design: same key and payload returns the original result; same key and different payload is a conflict.
+
+## Status codes
+
+Use them for what they mean, not as decoration.
+
+| Code | Meaning in a JSON API |
+| --- | --- |
+| 200 | Success with a body |
+| 201 | Resource created, with `Location` |
+| 202 | Accepted for async processing |
+| 204 | Success, no body |
+| 400 | Malformed request (missing idempotency key, bad JSON) |
+| 401 | Not authenticated |
+| 403 | Authenticated but not permitted (resource known to exist) |
+| 404 | Not found or intentionally hidden |
+| 409 | Conflict: state or idempotency |
+| 422 | Semantic validation failure |
+| 429 | Rate limited, with `Retry-After` |
+| 503 | Dependency unavailable, safe to retry |
+
+## Rate limits
+
+Publish limits and expose the state:
+
+```
+RateLimit-Limit: 600
+RateLimit-Remaining: 599
+RateLimit-Reset: 30
+Retry-After: 30
+```
+
+Return 429 with `Retry-After`. Rate limits are part of the contract; undocumented limits cause clients to discover them through failures.
+
+## Deprecation
+
+1. Announce the change with a migration path.
+2. Add `Deprecation` and `Sunset` headers to affected responses.
+3. Keep both versions working through the overlap window.
+4. Monitor usage of the old version.
+5. Remove only when usage is zero or the sunset date passes.
+
+## Steps to design an API
+
+<Steps>
+  <Step title="Write the contract first">Envelope, errors, pagination, versioning and identifiers.</Step>
+  <Step title="List the resources and operations">What clients need, not what the database has.</Step>
+  <Step title="Design the error codes">Stable, dotted, documented, mapped from exceptions.</Step>
+  <Step title="Add pagination and filtering">With allowlists and documented parameters.</Step>
+  <Step title="Decide idempotency">Which writes need keys and what replay means.</Step>
+  <Step title="Set rate limits and status semantics">Publish them.</Step>
+  <Step title="Write contract tests">Snapshot the shapes, including error paths.</Step>
+  <Step title="Plan the first breaking change">The policy is part of the design.</Step>
+</Steps>
+
+## Common traps
+
+- Returning models directly, leaking columns and relationships.
+- Errors shaped differently on every endpoint.
+- Mapping errors by message text instead of exception type.
+- Pagination that changes ordering between pages.
+- Filtering built from user-controlled column names.
+- A version prefix with no deprecation policy.
+- Contract tests that only cover the happy path.
+
+<KeyTakeaways
+  items={[
+    "An API is a promise about shapes, errors, pagination and compatibility.",
+    "Consistency lets clients write one parser and one error handler.",
+    "Define the error envelope before the happy path.",
+    "Versioning requires a deprecation, overlap and removal policy.",
+    "Paginate deliberately; cursor for depth, page numbers for admin.",
+    "Allowlist filters and sorts; reject unknown parameters.",
+    "Contract tests must cover 4xx and 5xx, not just 200.",
+  ]}
+/>

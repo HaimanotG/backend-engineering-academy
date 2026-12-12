@@ -1,0 +1,537 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  LaravelPanel,
+  NestComparison,
+  NestPanel,
+  SequenceDiagram,
+  Step,
+  Steps,
+  Term,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Every Laravel bug you will debug for the rest of your career happens inside a PHP request. Not "inside Laravel" in the abstract — inside a concrete process, executing compiled opcodes against request-scoped memory, with a lifecycle that begins when a FastCGI message arrives and ends when the response is flushed. If your mental model of that lifecycle is wrong, framework behaviour looks magical, performance problems look mysterious, and concurrency bugs look like bad luck.
+
+This lesson builds the model from the engine up. We start at the web server, follow a request through PHP-FPM and the Zend Engine, inspect what actually happens to values in memory, and finish by contrasting PHP's shared-nothing model with the long-lived Node.js process you may be used to. Along the way we will connect each mechanism to a real RetailOS decision.
+
+<Callout variant="insight" title="Why start here?">
+  Most engineers learn PHP syntax in a week and then spend years being surprised by it. The goal of this lesson is not to memorise the engine's source code. It is to make the *cost model* and the *state model* obvious, because those are what determine how you design services, jobs and tests.
+</Callout>
+
+## What this lesson will give you
+
+By the end you should be able to:
+
+- Trace a single HTTP request from Nginx to a controller and back, naming each boundary.
+- Explain what PHP compiles, what OPcache stores, and what is rebuilt on every request.
+- Predict whether two variables share data, using value semantics, copy-on-write and object handles.
+- Explain why PHP-FPM workers are not a place to keep application state.
+- Describe the behavioural changes that appear under Laravel Octane and queue workers.
+- Translate the model into Node.js and NestJS terms without pretending the two runtimes are equivalent.
+
+## The real-world problem: a stock count that drifts
+
+RetailOS has a warehouse operator screen that shows available stock. Users report that the number occasionally "jumps back" after a reservation. The endpoint looks harmless:
+
+```php title="app/Http/Controllers/StockController.php"
+public function reserve(Request $request, Product $product)
+{
+    $available = $product->stock()->sum('quantity');
+
+    if ($available < $request->integer('quantity')) {
+        return response()->json(['message' => 'Insufficient stock'], 409);
+    }
+
+    $product->reservations()->create([
+        'quantity' => $request->integer('quantity'),
+        'expires_at' => now()->addMinutes(15),
+    ]);
+
+    return response()->json(['reserved' => true]);
+}
+```
+
+Two operators click at the same time. Both requests read `available = 1`. Both pass the check. Both create a reservation. The ledger now promises two units of a product that has one. Later, the reconciliation job "fixes" the numbers, which is when the count appears to jump.
+
+Nothing in this bug is PHP-specific — it is a read-modify-write race. But the reason it survives code review is a wrong mental model: the engineer imagines the two requests as two sequential functions in one program. In reality they are two independent processes, each with its own memory, racing against a shared database. Understanding the execution model is what makes that picture automatic.
+
+<FlowDiagram
+  title="One request, many boundaries"
+  steps={[
+    { title: "Client sends HTTP request", detail: "Browser or API client opens a TCP connection." },
+    { title: "Nginx accepts and proxies", detail: "Static files are served directly; PHP locations are forwarded over FastCGI." },
+    { title: "PHP-FPM assigns a worker", detail: "An idle worker process accepts the FastCGI request or is spawned up to the pool limit." },
+    { title: "PHP compiles or loads opcodes", detail: "OPcache supplies cached opcodes for changed files only when necessary." },
+    { title: "Zend Engine executes", detail: "The framework boots, the router dispatches, the controller runs, SQL is executed." },
+    { title: "Response returns", detail: "Output is flushed, the request is torn down, the worker becomes idle again." },
+  ]}
+  caption="The worker is long-lived. The request state is not. Confusing the two is the source of most PHP operational surprises."
+/>
+
+## The web server and PHP-FPM
+
+PHP is not, by itself, a web server. Something must accept the socket, parse HTTP and decide that a request should be handled by PHP. In production that is usually Nginx (or Caddy, or a managed load balancer) in front of PHP-FPM.
+
+Nginx serves static assets and forwards dynamic requests over the FastCGI protocol. PHP-FPM is a process manager. It maintains a pool of worker processes, each of which runs a single request at a time. When a request arrives, the master assigns it to an idle worker. If none is idle and the pool has capacity, a new worker starts. If the pool is exhausted, the request queues at the socket — and eventually times out.
+
+This design has consequences you can observe directly:
+
+- **Throughput is bounded by workers.** If each request takes 200 ms and a pool has 16 workers, theoretical maximum is roughly 80 requests per second before queuing. Database latency extends request time, so slow queries reduce capacity even when CPU is idle.
+- **Memory is per worker.** A memory limit of 128 MB is a budget for one request in one process, not for the application as a whole.
+- **Crashes are contained.** A fatal error kills the worker's request, not the server. The master replaces failed workers.
+- **Workers reuse processes, not state.** After each request, the engine tears down the request's symbol tables, userland objects and request memory. Nothing application-level survives unless it lives outside the process.
+
+<Callout variant="warning" title="The pool is a queue">
+  When all workers are busy, new requests wait. A p95 latency spike is often not CPU saturation but a slow dependency causing workers to be occupied longer. Before adding hardware, look at what keeps workers busy.
+</Callout>
+
+A minimal pool configuration makes the moving parts explicit:
+
+```ini title="docker/php-fpm/pool.conf"
+[www]
+user = www-data
+group = www-data
+listen = 0.0.0.0:9000
+pm = dynamic
+pm.max_children = 20
+pm.start_servers = 4
+pm.min_spare_servers = 2
+pm.max_spare_servers = 6
+pm.max_requests = 500
+request_terminate_timeout = 30s
+```
+
+`pm.max_children` is a hard ceiling, not a suggestion: it should be derived from available memory divided by a realistic per-worker footprint. `pm.max_requests` recycles workers to bound the impact of leaks in extensions or long-lived caches. `request_terminate_timeout` is a last-resort guard; a request that reaches it has already failed operationally.
+
+## From source to opcodes
+
+PHP is compiled, not interpreted line by line in the naive sense. When a file is included, the engine lexes and parses it into an abstract syntax tree, compiles that into opcodes, and executes those opcodes on the Zend virtual machine. This happens on every request unless the compiled form is cached.
+
+OPcache is that cache. It stores compiled scripts in shared memory, keyed by absolute path and validated against file metadata (and optionally file contents) depending on configuration. When a request includes a file that has not changed, the engine can skip parsing and compilation entirely.
+
+```bash title="Useful OPcache configuration"
+opcache.enable=1
+opcache.enable_cli=0
+opcache.memory_consumption=192
+opcache.interned_strings_buffer=16
+opcache.max_accelerated_files=20000
+opcache.validate_timestamps=0   ; in production: restart workers on deploy
+opcache.jit=off                 ; enable only after measuring
+```
+
+<Callout variant="note" title="OPcache stores code, not values">
+  The cache contains compiled opcodes and interned strings. It does not contain your Eloquent models, container bindings or static properties. Those are rebuilt per request. This distinction is the entire reason Octane is a different operational model, not just a performance flag.
+</Callout>
+
+The JIT (just-in-time compiler) can compile hot opcode sequences to machine code. It is genuinely useful for CPU-bound PHP. It is not a cure for database-bound web requests, and enabling it without measurement is a common cargo-cult optimisation. For a typical Laravel CRUD application, OPcache matters enormously; JIT usually does not.
+
+<LayerDiagram
+  title="What is rebuilt and what is reused"
+  layers={[
+    { title: "Per request", detail: "Application state", items: ["Container", "Singletons", "Userland objects", "Static properties", "Request globals"] },
+    { title: "Per worker lifetime", detail: "Process memory", items: ["Loaded extensions", "Persistent connections", "OPcache shared memory"] },
+    { title: "Across workers", detail: "External state", items: ["PostgreSQL", "Redis", "Sessions", "Files"] },
+  ]}
+  caption="If data must survive a request, it must cross a process boundary. There is no in-process shared cache between PHP-FPM workers."
+/>
+
+## Values, identity and memory
+
+To reason about PHP code you need three related models: zvals, copy-on-write, and object handles.
+
+A <Term definition="The C structure representing a PHP value, with a type tag, a value union and reference-counting metadata.">zval</Term> is the engine's representation of a value. It is small and self-describing. Integers and floats live inline. Strings and arrays point to separate structures. Objects point to an object store entry. The zval also participates in reference counting, which is how PHP knows when a value can be freed.
+
+When you write `$b = $a`, the engine does not necessarily duplicate the underlying data. For arrays, it increments a reference count and lets both variables share the same array until one of them is written. That is <Term definition="Copy-on-write: sharing data until a mutation forces a private copy.">copy-on-write</Term>. It is why passing large arrays around is often cheaper than it looks, and why holding many references to an array can delay its destruction.
+
+```php title="Copy-on-write, observed through memory"
+$big = range(1, 1_000_000);
+$alias = $big;
+
+echo memory_get_usage(true), PHP_EOL; // the array is still shared
+
+$alias[] = 1_000_001;                // a write separates the arrays
+
+echo memory_get_usage(true), PHP_EOL; // memory has grown
+```
+
+Objects behave differently. A variable holding an object holds an <Term definition="A pointer-like reference to an object stored in the engine's object store.">object handle</Term>. Assignment copies the handle, so both variables refer to the same instance. Mutating through one is visible through the other. If you need independence, `clone` creates a new instance — but cloning is shallow by default. Nested objects are still shared unless you implement `__clone` and clone them deliberately.
+
+```php title="Object identity is shared"
+$original = new InventoryItem('SKU-1', 10);
+$same = $original;
+$same->quantity = 8;
+
+echo $original->quantity; // 8 — both handles point to one instance
+
+$copy = clone $original;
+$copy->quantity = 3;
+
+echo $original->quantity; // 8 — the clone is independent at the top level
+```
+
+<Callout variant="danger" title="References are not handles">
+  A PHP reference (`&`) makes two variables aliases of the same zval. It is a different mechanism from object handles, and it is almost never needed for normal application code. References make mutations implicit, complicate static analysis and produce surprising behaviour when combined with arrays and copy-on-write. Use them for deliberate in-place algorithms, not as a default performance trick.
+</Callout>
+
+The practical rule for RetailOS: model important domain values as immutable objects, return new instances instead of mutating shared state, and let the engine's copy-on-write handle arrays. Immutability is not just architectural taste — it removes a whole class of aliasing bugs that are hard to see in review.
+
+## Execution inside the request
+
+Once the front controller is entered, Laravel bootstraps the framework. That means loading Composer's autoloader, creating the application container, registering service providers, booting them, building the router, running global middleware and eventually dispatching the request to a controller. Every one of those steps allocates objects and executes code. The entire graph is discarded at the end of the request.
+
+A simplified sequence for a JSON API request looks like this:
+
+<SequenceDiagram
+  title="Request lifecycle in a Laravel API"
+  actors={["Client", "Nginx", "PHP-FPM", "Laravel", "PostgreSQL"]}
+  steps={[
+    { from: "Client", to: "Nginx", label: "POST /api/stock/reservations" },
+    { from: "Nginx", to: "PHP-FPM", label: "Forward FastCGI request" },
+    { from: "PHP-FPM", to: "Laravel", label: "Execute public/index.php", note: "Autoload, container, providers, router." },
+    { from: "Laravel", to: "Laravel", label: "Middleware and authorization", note: "Auth, tenant scope, rate limit, validation." },
+    { from: "Laravel", to: "PostgreSQL", label: "BEGIN; SELECT ... FOR UPDATE" },
+    { from: "PostgreSQL", to: "Laravel", label: "Locked row and current stock" },
+    { from: "Laravel", to: "PostgreSQL", label: "INSERT reservation; COMMIT" },
+    { from: "Laravel", to: "Client", label: "201 Created with reservation id" },
+  ]}
+  caption="Each arrow crossing a process boundary is a place where the request can fail, time out or be retried."
+/>
+
+Two details matter more than the rest. First, the container and all singletons are created fresh for each request. That is why a singleton in Laravel is "one per request", not "one per application". Second, middleware runs in a defined order; authorization and tenant scoping must happen before any data access that trusts the authenticated user.
+
+## Long-lived PHP: Octane and workers
+
+PHP-FPM gives you isolation by destroying state. Laravel Octane deliberately removes that isolation to make requests faster: it boots the application once, keeps it in memory, and serves many requests from the same worker. Swoole or RoadRunner handle the HTTP loop; Laravel provides the application sandbox.
+
+This changes the state model:
+
+- Container singletons now live for the lifetime of the worker.
+- Static properties persist between requests.
+- Any request-scoped data stored on a long-lived object can leak into the next request.
+- In-memory caches are no longer automatically correct or isolated.
+- Code that relied on "the process ends after this request" must be audited.
+
+```php title="A leak that only exists under Octane"
+final class TenantContext
+{
+    public static ?Tenant $current = null;
+}
+
+// In a request:
+TenantContext::$current = $tenant;
+
+// If a later request never sets it (health check, webhook, bug),
+// the previous tenant is still visible. Under PHP-FPM this cannot happen.
+```
+
+The fix is not to avoid static state only under Octane; it is to treat all long-lived state as a deliberate design decision. Prefer passing tenant context explicitly through request-scoped objects, reset state in middleware or `Octane::tick`, and test the application under the same runtime you deploy.
+
+Queue workers are the other long-lived context. A worker boots the framework once and processes many jobs. This is why model instances are re-fetched when a job is deserialized, why stale container state can surprise you, and why jobs must be idempotent: a worker can crash mid-job and the queue may deliver it again.
+
+<Callout variant="insight" title="The shared-nothing model is a feature">
+  PHP's default isolation makes correctness easier: no request can accidentally observe another request's memory. Octane trades some of that safety for latency. The trade is reasonable, but it must be explicit. "It worked in PHP-FPM" is not evidence that it works under Octane.
+</Callout>
+
+## PHP versus Node.js and NestJS
+
+Node.js runs a single event loop per process and keeps the process alive. Modules are evaluated once, and objects created at module scope persist for the lifetime of the process. Concurrency is cooperative: asynchronous I/O yields to the event loop, and CPU-bound work blocks everything unless moved to a worker thread or another process.
+
+NestJS adds structure on top: a long-lived application context, dependency injection with singleton providers by default, request-scoped providers when needed, and lifecycle hooks such as `onModuleInit`. A NestJS service is normally a singleton; a Laravel singleton is normally per request. That difference explains a lot of cross-framework confusion.
+
+<NestComparison title="The same request, two state models">
+  <NestPanel>
+    ```ts title="NestJS request flow"
+    // app.module.ts is evaluated once per process.
+    @Injectable()
+    export class StockService {
+      // One instance for the whole process by default.
+      constructor(private readonly db: Database) {}
+    }
+
+    @Controller('stock')
+    export class StockController {
+      constructor(private readonly stock: StockService) {}
+
+      @Post('reserve')
+      async reserve(@Body() dto: ReserveDto) {
+        await this.stock.reserve(dto);
+      }
+    }
+    ```
+    The process stays alive. Module-level state persists. Async concurrency shares one event loop.
+  </NestPanel>
+  <LaravelPanel>
+    ```php title="Laravel request flow"
+    // public/index.php runs for every request.
+    Route::post('/stock/reserve', ReserveStockController::class);
+
+    final class StockService
+    {
+        // A singleton is one instance per request.
+        public function __construct(private Connection $db) {}
+    }
+    ```
+    The process is reused, but request memory is destroyed. Concurrency is separate processes.
+  </LaravelPanel>
+</NestComparison>
+
+| Concern | PHP-FPM / Laravel | Node.js / NestJS |
+| --- | --- | --- |
+| Concurrency unit | Worker process per request | Event loop + async tasks |
+| Application state | Rebuilt per request | Persists for process lifetime |
+| Default service lifetime | Per request (container) | Singleton (Nest provider) |
+| CPU-bound work | Blocks one worker | Blocks the whole event loop |
+| I/O model | Blocking calls in a worker | Non-blocking by default |
+| Failure isolation | Process-level | Process-level, but shared event loop |
+| Typical scaling | More workers / pods | Cluster workers / pods |
+
+The lesson is not that one is better. It is that the same architectural word — "service" — has a different lifetime. In NestJS you must think about request-scoped providers when a provider captures user context. In Laravel under Octane you must think about exactly the same problem. Under PHP-FPM, the runtime gives you isolation for free, but you pay with bootstrap cost on every request.
+
+## Step-by-step: follow one request
+
+<Steps>
+  <Step title="Accept the connection">
+    Nginx reads the HTTP request, decides it is dynamic and forwards it to PHP-FPM over FastCGI. Static files never touch PHP.
+  </Step>
+  <Step title="Allocate a worker">
+    The FPM master assigns an idle worker. If the pool is saturated, the request waits. Track queue time separately from application time; they have different fixes.
+  </Step>
+  <Step title="Compile or load opcodes">
+    PHP includes `public/index.php`, then Composer's autoloader. With OPcache, unchanged files are served from shared memory; changed files are parsed and compiled.
+  </Step>
+  <Step title="Bootstrap Laravel">
+    The application container is created, providers are registered and booted, configuration is loaded, and the HTTP kernel is resolved. All of this is request-scoped memory.
+  </Step>
+  <Step title="Run middleware">
+    Global middleware and route middleware run in order: trusted proxies, CORS, request IDs, authentication, tenancy resolution, rate limiting, substitution bindings, validation.
+  </Step>
+  <Step title="Dispatch the controller">
+    The router resolves the controller from the container, injects dependencies and invokes the action. Database queries execute over a connection that may be reused at the network level but carries no application state.
+  </Step>
+  <Step title="Build the response">
+    The controller returns a resource or a response object. Middleware unwinds, headers are added, and the body is sent to Nginx, which sends it to the client.
+  </Step>
+  <Step title="Tear down">
+    The kernel terminates terminable middleware, flushes the response, and the engine destroys request memory. The worker becomes idle. Any state you wanted to keep must already be in an external store.
+  </Step>
+</Steps>
+
+<Exercise title="Measure the lifecycle yourself" difficulty="warm-up">
+  Create a minimal PHP script that prints `memory_get_usage(true)` before and after assigning a large array to a second variable, then after mutating the second variable. Explain the numbers. Add a third variable holding an object and repeat the experiment. You should be able to predict the output before running it.
+</Exercise>
+
+## Production-shaped code: a reservation that respects the model
+
+The bug at the start of this lesson is fixed by combining the execution model with database semantics. Each request is a separate process; the database is the only shared truth; therefore the check and the write must be atomic.
+
+```php title="app/Actions/ReserveStock.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Actions;
+
+use App\Exceptions\InsufficientStock;
+use App\Models\Product;
+use App\Models\Reservation;
+use Illuminate\Support\Facades\DB;
+
+final readonly class ReserveStock
+{
+    public function __construct(private Clock $clock) {}
+
+    public function handle(Product $product, int $quantity, string $idempotencyKey): Reservation
+    {
+        return DB::transaction(function () use ($product, $quantity, $idempotencyKey) {
+            $existing = Reservation::query()
+                ->where('idempotency_key', $idempotencyKey)
+                ->first();
+
+            if ($existing !== null) {
+                return $existing;
+            }
+
+            $locked = Product::query()
+                ->whereKey($product->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $available = $locked->available_quantity;
+
+            if ($quantity < 1 || $available < $quantity) {
+                throw new InsufficientStock($locked->sku, $quantity, $available);
+            }
+
+            $reservation = $locked->reservations()->create([
+                'quantity' => $quantity,
+                'idempotency_key' => $idempotencyKey,
+                'expires_at' => $this->clock->now()->addMinutes(15),
+            ]);
+
+            $locked->decrement('available_quantity', $quantity);
+
+            return $reservation;
+        }, attempts: 3);
+    }
+}
+```
+
+Three details are doing the real work. `lockForUpdate()` serialises concurrent reservations for the same product row. The idempotency key makes a retried request return the original reservation instead of reserving twice. The transaction attempts setting retries on deadlock, which is a normal outcome under contention. The controller becomes thin:
+
+```php title="app/Http/Controllers/Api/ReservationController.php"
+public function store(ReserveStockRequest $request, ReserveStock $reserve): JsonResponse
+{
+    $reservation = $reserve->handle(
+        product: Product::findOrFail($request->integer('product_id')),
+        quantity: $request->integer('quantity'),
+        idempotencyKey: $request->header('Idempotency-Key'),
+    );
+
+    return ReservationResource::make($reservation)
+        ->response()
+        ->setStatusCode(201);
+}
+```
+
+This is what "respecting the execution model" means in practice: you stop treating the process as a place to coordinate and start using the database's transactional guarantees explicitly.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "PHP-FPM with a fresh request", strengths: "Strong isolation, simple mental model, mature tooling", costs: "Framework bootstrap per request, no in-process cache", useWhen: "Default for most Laravel applications" },
+    { approach: "Laravel Octane", strengths: "Lower latency, higher throughput, persistent workers", costs: "State leaks, package incompatibility, harder debugging", useWhen: "Measured bootstrap cost dominates and the team can audit state" },
+    { approach: "Queue workers for side effects", strengths: "Retries, isolation from request latency, backpressure", costs: "Eventual consistency, idempotency requirements, operational surface", useWhen: "Work is slow, retryable or not required for the response" },
+    { approach: "Database transactions for coordination", strengths: "Atomicity, familiar semantics, strong invariants", costs: "Lock contention, deadlocks, shorter transactions needed", useWhen: "Multiple writes must be consistent" },
+  ]}
+  caption="Choose the runtime and coordination model explicitly. Most production incidents come from mixing models accidentally."
+/>
+
+## Common mistakes
+
+- **Treating PHP-FPM workers as an application cache.** Static properties reset after every request. If you need shared state, use Redis or the database.
+- **Assuming `$b = $a` deep-copies.** Arrays are copy-on-write; objects are shared handles. Mutating one can surprise the other.
+- **Using references to "improve performance".** Measure first. References create aliasing, which is a correctness cost that rarely pays for itself.
+- **Expecting OPcache to cache your data.** It caches compiled code. It does not preserve objects or query results.
+- **Enabling Octane without auditing state.** A singleton that captures the current tenant is a cross-tenant data leak waiting to happen.
+- **Reading a value, checking it, then writing it outside a transaction.** The execution model guarantees two requests can interleave. Use locks or atomic updates.
+- **Assuming a queue job runs exactly once.** Workers crash. Queues retry. Design for at-least-once delivery.
+
+<Callout variant="warning" title="The most expensive misconception">
+  "PHP is single-threaded, so this code cannot race." A single PHP request is single-threaded. Your application is not one request. It is many workers, web processes and queue consumers sharing a database. Concurrency is a property of the system, not the language.
+</Callout>
+
+## Testing the model
+
+You cannot unit-test PHP-FPM, but you can test the behaviours that the model produces. Three test categories matter here:
+
+1. **Value semantics tests.** Assert that your value objects are immutable and that operations return new instances.
+2. **Concurrency tests.** Run reservation attempts in parallel processes against a real database and assert the invariant holds.
+3. **Runtime tests.** If you deploy Octane, run a smoke test that makes requests with different tenants and asserts no leakage.
+
+```php title="tests/Feature/ReservationConcurrencyTest.php"
+it('never oversells the last unit', function () {
+    $product = Product::factory()->create(['available_quantity' => 1]);
+
+    $responses = runConcurrently(10, fn () => $this->postJson('/api/reservations', [
+        'product_id' => $product->id,
+        'quantity' => 1,
+    ], ['Idempotency-Key' => Str::uuid()->toString()]));
+
+    $created = collect($responses)->where('status', 201)->count();
+    $conflicts = collect($responses)->where('status', 409)->count();
+
+    expect($created)->toBe(1)
+        ->and($conflicts)->toBe(9)
+        ->and($product->fresh()->available_quantity)->toBe(0);
+});
+```
+
+<Hint title="Making the concurrency test meaningful">
+  Remove `lockForUpdate()` temporarily and run the test. If it still passes, the test is not creating real contention, or the assertion is too weak. A concurrency test that passes without the lock is documentation, not protection.
+</Hint>
+
+## Challenge
+
+<Challenge
+  title="Explain a production incident from first principles"
+  deliverables={[
+    "A one-page incident narrative: timeline, request path, failure, root cause.",
+    "A diagram of the process and memory boundaries involved.",
+    "The minimal code change that prevents recurrence.",
+    "One test that would have failed before the fix.",
+  ]}
+>
+  Take the stock-drift bug from this lesson and write the incident report you would present to your team. Be precise about what each request saw, when the lock would have serialised them, and why a retry is safe. Then implement the fix in a scratch project and demonstrate that ten concurrent requests produce exactly one reservation.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="A Laravel singleton is resolved during request A. What happens to that instance in request B under PHP-FPM?"
+  options={[
+    "It is reused, because singletons live for the process lifetime.",
+    "It is destroyed with the request and a new instance is created for request B.",
+    "It is stored in OPcache and reused.",
+    "It is shared through the database connection pool.",
+  ]}
+  answer={1}
+  explanation="Under PHP-FPM the container is request-scoped. A singleton means one instance per request, not one per process. Under Octane, the container survives, which is exactly why long-lived state must be audited."
+/>
+
+<KnowledgeCheck
+  question="Two variables point to the same array. You mutate one. What happens to memory and to the other variable?"
+  options={[
+    "Both variables change because arrays are references.",
+    "The array is copied on write; the other variable keeps the original value.",
+    "The engine throws an error because arrays are immutable.",
+    "The array is serialized and reloaded.",
+  ]}
+  answer={1}
+  explanation="PHP arrays use copy-on-write. The mutation forces a separation, so the other variable is unaffected. Objects are different: assignment copies the handle, so both variables see the same instance."
+/>
+
+<KnowledgeCheck
+  question="Why does a queue job that receives a serialized Eloquent model sometimes fail after the row is deleted?"
+  options={[
+    "Queues cannot serialize objects.",
+    "The worker re-fetches the model when it deserializes the job, and it may no longer exist.",
+    "The database connection is closed while the job waits.",
+    "Laravel forbids models in jobs.",
+  ]}
+  answer={1}
+  explanation="Laravel serializes the model identifier and re-queries it on execution. If the row is gone, deserialization fails. Passing an ID and handling not-found explicitly makes the boundary visible and keeps the job idempotent."
+/>
+
+## Summary
+
+PHP's execution model is a set of boundaries. Nginx hands a request to a worker; the worker compiles or loads opcodes; the engine executes; the request's memory is destroyed. OPcache persists code, not state. Arrays are values with copy-on-write. Objects are handles to shared instances. Laravel rebuilds its container per request under PHP-FPM, and deliberately keeps it alive under Octane and in queue workers.
+
+Once you see those boundaries, the framework stops being magic and starts being a set of trade-offs. The stock-drift bug is no longer mysterious: it is two processes racing on shared state, and the fix is a transaction with an explicit lock and an idempotency key. That pattern will repeat in every stage of RetailOS.
+
+<KeyTakeaways
+  items={[
+    "PHP-FPM reuses processes but not request state; OPcache persists compiled opcodes only.",
+    "Arrays are value types with copy-on-write; objects are handles to shared instances.",
+    "The Laravel container is request-scoped by default, which is why singletons are safe under PHP-FPM.",
+    "Octane and queue workers are long-lived; every piece of retained state must be intentional.",
+    "Concurrency is a property of the system, not the language. Coordinate through the database, not process memory.",
+    "A production fix combines domain semantics, transactional locking and idempotency.",
+  ]}
+/>
+
+## Further reading
+
+- PHP Manual: [OPcache](https://www.php.net/manual/en/book.opcache.php) and [PHP-FPM configuration](https://www.php.net/manual/en/install.fpm.configuration.php)
+- PHP Manual: [References explained](https://www.php.net/manual/en/language.references.php) — read it once, then avoid them
+- PHP RFCs: the [Zend Engine](https://github.com/php/php-src/tree/master/Zend) source is surprisingly readable
+- Laravel: [Octane documentation](https://laravel.com/docs/octane) and [Queues](https://laravel.com/docs/queues)
+- Book: *PHP Internals Book* — especially the chapters on zvals and memory management
+- Talk: "PHP's memory model" by Derick Rethans (search for the recorded conference talk)

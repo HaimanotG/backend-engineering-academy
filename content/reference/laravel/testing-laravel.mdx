@@ -1,0 +1,146 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## What to test
+
+A useful test suite answers three questions:
+
+1. Does the system do what the business requires?
+2. Does it fail correctly when things go wrong?
+3. Will it stay correct as the code changes?
+
+Laravel's testing tools make HTTP and database tests cheap. The temptation is to test everything through HTTP, which produces slow suites and vague failures. The better shape is a pyramid: fast unit tests for domain logic, feature tests for boundaries, and a small number of end-to-end tests for critical flows.
+
+## Feature versus unit
+
+- **Unit:** a value object, a pure function, a domain aggregate. No framework, no database, milliseconds.
+- **Feature:** an HTTP endpoint or a job, with the framework and a test database. Asserts the contract and the persisted state.
+- **End-to-end:** a real browser or a full stack flow. Few, slow, high confidence.
+
+## Database isolation
+
+Laravel's `RefreshDatabase` migrates once and wraps each test in a transaction. It is fast and reliable for most suites.
+
+```php
+uses(RefreshDatabase::class);
+```
+
+For tests that cannot run inside a transaction (DDL, concurrent connections), use a dedicated database and truncate between tests. Document why; do not mix strategies casually.
+
+## Factories
+
+Factories generate valid models with sensible defaults. Override only what the test cares about.
+
+```php
+$product = Product::factory()
+    ->for($tenant)
+    ->create(['available_quantity' => 1]);
+```
+
+Avoid factories that require every field to be specified; they turn test setup into noise. Use states for common variations.
+
+```php
+Product::factory()->outOfStock()->create();
+```
+
+## HTTP assertions
+
+```php
+it('rejects a reservation larger than available stock', function () {
+    $product = Product::factory()->create(['available_quantity' => 1]);
+
+    $this->postJson('/api/v1/reservations', [
+        'product_id' => $product->id,
+        'quantity' => 2,
+    ])->assertStatus(409)
+        ->assertJsonPath('error.code', 'inventory.insufficient_stock');
+
+    expect($product->fresh()->available_quantity)->toBe(1);
+});
+```
+
+Assert the status, the contract shape and the persisted state. A test that only checks for a 200 does not test the outcome.
+
+<Callout variant="insight" title="Assert the absence too">
+  Contract tests should assert that internals are not leaked: no stack trace, no SQL, no other tenant's data. Leakage is usually a missing assertion, not a deliberate decision.
+</Callout>
+
+## Time and randomness
+
+Freeze time for anything that depends on it.
+
+```php
+$this->travelTo(now()->setTime(9, 0));
+$this->travel(15)->minutes();
+```
+
+Inject a `Clock` interface for domain code. A test that sleeps is slow and flaky; a test that freezes time is deterministic.
+
+## Queues, events and mail
+
+Fake the boundary, assert the dispatch, and test the handler separately.
+
+```php
+Queue::fake();
+Mail::fake();
+Event::fake([StockAdjusted::class]);
+
+$this->postJson(...)->assertCreated();
+
+Queue::assertPushed(SendReceiptNotification::class);
+Event::assertDispatched(StockAdjusted::class);
+```
+
+Do not fake a job and then assert its side effect; the job never ran. Test the job's `handle()` directly with a real payload.
+
+## Testing failures
+
+The failure paths are where production incidents live. Test:
+
+- Validation failures return the documented error envelope.
+- Authorization failures return 403 or 404 consistently.
+- Infrastructure failures return 503 and do not leak internals.
+- A transaction rolls back on failure.
+- A duplicate idempotency key returns the original result.
+- A concurrent request cannot violate an invariant.
+
+## Query budgets
+
+Performance is a contract too. Assert query counts in feature tests.
+
+```php
+DB::listen(fn () => $queries++);
+
+$this->getJson('/api/v1/products?page[size]=50');
+
+expect($queries)->toBeLessThanOrEqual(6);
+```
+
+## Steps to fix a flaky test
+
+<Steps>
+  <Step title="Reproduce in isolation">Run the single test repeatedly with `--filter`.</Step>
+  <Step title="Check shared state">Static properties, cached config and database rows from other tests.</Step>
+  <Step title="Check time">Unfrozen clocks and timezone assumptions.</Step>
+  <Step title="Check ordering">Tests that depend on execution order are a suite design problem.</Step>
+  <Step title="Check concurrency">Parallel tests sharing a database need separate schemas or databases.</Step>
+</Steps>
+
+## Common traps
+
+- Testing implementation details instead of behaviour.
+- A suite that only covers the happy path.
+- Factories with random data that occasionally violate an invariant.
+- Faking a job and asserting its effect.
+- Sleeping instead of freezing time.
+- One giant end-to-end test that fails with no clue where.
+
+<KeyTakeaways
+  items={[
+    "Use a pyramid: unit for domain, feature for boundaries, few end-to-end.",
+    "`RefreshDatabase` is fast and sufficient for most suites.",
+    "Factories should provide valid defaults; override only what matters.",
+    "Assert status, contract shape and persisted state.",
+    "Freeze time and inject clocks; never sleep in tests.",
+    "Test failure paths, idempotency and query budgets.",
+  ]}
+/>

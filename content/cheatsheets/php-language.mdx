@@ -1,0 +1,209 @@
+import { Callout, KeyTakeaways } from "@/components/mdx";
+
+## Types and strictness
+
+```php
+<?php
+declare(strict_types=1); // per call-site, not per declaration
+```
+
+```php
+int $a              // scalar
+?string $b = null   // nullable
+int|string $c       // union
+Countable&Iterator $d // intersection
+mixed $e            // no information — parse immediately
+never $f            // throws or exits
+```
+
+| Type | Runtime check | Notes |
+| --- | --- | --- |
+| `int`, `float`, `string`, `bool` | Yes, at call/return | Coerced unless `strict_types=1` |
+| `array` | Yes, shape not checked | Use PHPDoc shapes |
+| `object`, `callable` | Yes | Prefer interfaces |
+| `self`, `static` | Yes | `static` is late-bound |
+| `null`, `true`, `false` | Yes | Literal types |
+
+## Enums
+
+```php
+enum Status: string
+{
+    case Draft = 'draft';
+    case Submitted = 'submitted';
+
+    public function isFinal(): bool
+    {
+        return match ($this) {
+            self::Draft, self::Submitted => false,
+        };
+    }
+}
+
+Status::from('draft');     // throws ValueError
+Status::tryFrom('nope');   // null
+Status::cases();           // array of cases
+```
+
+## match, not switch
+
+```php
+$label = match (true) {
+    $total > 1000 => 'large',
+    $total > 100  => 'medium',
+    default       => 'small',
+};
+```
+
+`match` is strict (`===`), exhaustive (throws on no match), and an expression. Omit `default` when mapping a closed set so a new case fails loudly.
+
+## Readonly and promotion
+
+```php
+final readonly class Money
+{
+    public function __construct(
+        public int $minorUnits,
+        public string $currency,
+    ) {}
+}
+```
+
+Readonly is shallow. A readonly property holding an array can still have its array mutated.
+
+## Nullsafe and null coalescing
+
+```php
+$city = $customer?->address?->city();   // null-safe call chain
+$name = $input['name'] ?? 'anonymous';  // only undefined/null
+$name = $input['name'] ?: 'anonymous';  // also falsy (0, '', false)
+```
+
+## Arrays
+
+```php
+array_map($fn, $xs);
+array_filter($xs, $fn);          // preserves keys
+array_values(array_filter(...)); // reindex
+array_column($rows, 'sku', 'id'); // key => value
+array_reduce($xs, $fn, 0);
+array_is_list($xs);
+in_array($x, $xs, true);         // always strict
+array_key_exists('k', $arr);     // true even if value is null
+isset($arr['k']);                // false if value is null
+usort($xs, fn ($a, $b) => $a->rank <=> $b->rank);
+```
+
+## Strings
+
+```php
+str_contains($haystack, $needle);
+str_starts_with($h, $n);
+str_ends_with($h, $n);
+sprintf('%s has %d items', $name, $count);
+implode(', ', $parts);
+preg_match('/^[A-Z0-9-]{4,32}$/', $sku);
+```
+
+## Closures and callables
+
+```php
+$double = fn (int $n): int => $n * 2;    // arrow: captures by value
+$byRef = function (int &$n) { $n++; };   // classic: captures via use()
+$upper = strtoupper(...);                // first-class callable
+array_map($double, [1, 2, 3]);
+```
+
+## Generators
+
+```php
+function rows(string $path): Generator
+{
+    $h = fopen($path, 'rb');
+    try {
+        while (($line = fgets($h)) !== false) {
+            yield json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        }
+    } finally {
+        fclose($h);
+    }
+}
+```
+
+Generators keep memory flat. Use them for imports, exports and pagination over large datasets.
+
+## Exceptions
+
+```php
+try {
+    $order->submit();
+} catch (InsufficientStock $e) {
+    return response()->json(['code' => $e->errorCode()], 409);
+} catch (PDOException $e) {
+    report($e);
+    throw new ServiceUnavailable('Database unavailable', previous: $e);
+} finally {
+    $this->release();
+}
+```
+
+- Catch the narrowest type that you can handle.
+- Preserve `previous` when translating.
+- `catch (Throwable)` belongs only at the outermost boundary.
+- Never map errors by message text.
+
+## Values versus handles
+
+```php
+$a = ['x' => 1];
+$b = $a;          // copy-on-write: shared until write
+$b['x'] = 2;      // separates here; $a unchanged
+
+$o1 = new stdClass();
+$o2 = $o1;        // same handle; both see changes
+$o3 = clone $o1;  // shallow copy
+```
+
+<Callout variant="insight" title="Three rules that prevent most object bugs">
+  Arrays are values (copy-on-write), objects are handles (shared), and references alias a variable. If you remember only these, most "why did my data change" surprises disappear.
+</Callout>
+
+## JSON
+
+```php
+json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+```
+
+Always pass `JSON_THROW_ON_ERROR`. The default returns `false` on failure and hides the reason.
+
+## Dates
+
+```php
+$now = new DateTimeImmutable();
+$now->modify('+15 minutes');
+$now->format('Y-m-d H:i:s');
+$now->diff($other)->days;
+```
+
+Prefer `DateTimeImmutable`. Mutable `DateTime` shared through handles is a classic aliasing bug.
+
+## Common traps
+
+- One non-strict file reintroduces coercion at its call sites.
+- `in_array` without `true` matches `"0"` and `0`.
+- `array_filter` preserves keys; reindex with `array_values`.
+- `empty()` treats `0` and `"0"` as empty; prefer explicit comparisons.
+- `==` is not domain equality for value objects.
+- Floats cannot represent decimal money exactly; use integer minor units.
+
+<KeyTakeaways
+  items={[
+    "`declare(strict_types=1)` applies to the caller's file.",
+    "`match` is strict, exhaustive and an expression.",
+    "Readonly is shallow; nested values remain mutable.",
+    "Arrays are copy-on-write values; objects are shared handles.",
+    "Generators keep memory flat for large datasets.",
+    "Always use `JSON_THROW_ON_ERROR`.",
+  ]}
+/>

@@ -1,0 +1,109 @@
+{
+  "code": "Module 14",
+  "number": 14,
+  "stageSlug": "advanced-architecture",
+  "slug": "caching-integrations",
+  "title": "Caching and External Integrations",
+  "summary": "Cache invalidation, Redis data structures, resilient HTTP clients, webhooks and backpressure.",
+  "description": "Every external dependency is a partial failure waiting to happen. This module covers cache strategy, Redis primitives, outbound HTTP resilience, webhook verification and delivery, and rate limiting that protects both sides of an integration.",
+  "level": "advanced",
+  "estimatedHours": 9,
+  "status": "outline",
+  "prerequisites": [
+    "Module 13 — Queues and Background Processing"
+  ],
+  "requiredAssessmentId": "stage-3-assessment",
+  "objectives": [
+    "Choose cache-aside, write-through or versioned invalidation per data class.",
+    "Use Redis data structures beyond simple key-value caching.",
+    "Make outbound HTTP calls resilient with timeouts, retries and circuit breakers.",
+    "Verify and deduplicate webhook deliveries."
+  ],
+  "topics": [
+    "Cache strategies",
+    "Cache invalidation",
+    "Redis data structures",
+    "Locks and rate limiters",
+    "HTTP client resilience",
+    "Webhook signatures",
+    "Idempotent webhook handling",
+    "Rate limiting"
+  ],
+  "lessons": [
+    {
+      "id": "m14-l01",
+      "slug": "cache-strategies",
+      "title": "Caching Strategies and Invalidation",
+      "summary": "Cache deliberately, and know exactly what makes an entry stale.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Compare cache-aside, read-through and write-through.",
+        "Use versioned keys and short TTLs for hot data.",
+        "Avoid thundering herds and stale authorization data."
+      ]
+    },
+    {
+      "id": "m14-l02",
+      "slug": "redis",
+      "title": "Redis as a Backend Primitive",
+      "summary": "Use Redis for more than get and put without turning it into a database.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Choose strings, hashes, sets, sorted sets and streams appropriately.",
+        "Use atomic operations and Lua where needed.",
+        "Plan persistence and eviction behavior."
+      ]
+    },
+    {
+      "id": "m14-l03",
+      "slug": "http-clients",
+      "title": "Outbound HTTP Clients",
+      "summary": "Treat the network as unreliable by default.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Set connect and response timeouts per integration.",
+        "Retry only idempotent operations with jitter.",
+        "Add observability and circuit breaking."
+      ]
+    },
+    {
+      "id": "m14-l04",
+      "slug": "webhooks",
+      "title": "Webhooks, Signatures and Delivery Semantics",
+      "summary": "Receive and send events across trust boundaries.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Verify HMAC signatures and reject replays.",
+        "Deduplicate by provider event id.",
+        "Retry outbound webhooks with a delivery log."
+      ]
+    },
+    {
+      "id": "m14-l05",
+      "slug": "rate-limiting",
+      "title": "Rate Limiting and Backpressure",
+      "summary": "Protect services without creating retry storms.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Choose algorithms and key scopes.",
+        "Return correct retry headers.",
+        "Apply backpressure before saturation."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-3-assessment",
+  "milestoneIds": [
+    "procurement-integrations"
+  ]
+}

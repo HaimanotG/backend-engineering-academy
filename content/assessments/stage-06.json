@@ -1,0 +1,24 @@
+{
+  "id": "stage-6-assessment",
+  "slug": "stage-6-capstone-review",
+  "title": "Stage 6 — Capstone Engineering Review",
+  "stageSlug": "final-project",
+  "summary": "Defend the RetailOS system as a production engineer, end to end.",
+  "description": "The final assessment is a structured review rather than a quiz: architecture defence, a production-readiness audit, an incident walkthrough and a live design exercise. It will be published with the capstone rubric so you can prepare against the same criteria used to evaluate the work.",
+  "status": "planned",
+  "durationMinutes": 120,
+  "passScore": 75,
+  "questions": [],
+  "blueprint": [
+    "Architecture defence: boundaries, transactions and failure domains",
+    "Data model review and invariant enforcement",
+    "Security and tenancy audit",
+    "Performance evidence and capacity assumptions",
+    "Deployment, migration and rollback plan",
+    "Observability and on-call readiness",
+    "Incident walkthrough with a real failure scenario",
+    "Live design exercise under new constraints",
+    "ADR quality and decision traceability",
+    "Written and verbal communication of trade-offs"
+  ]
+}

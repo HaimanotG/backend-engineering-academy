@@ -1,0 +1,103 @@
+import { Callout, KeyTakeaways, LayerDiagram, Step, Steps, Term } from "@/components/mdx";
+
+## The default that gets ignored
+
+Most products do not need microservices. They need a single deployable with clear internal boundaries, one transactional database and one operational surface. That is a <Term definition="A single deployable application whose internal modules have explicit boundaries and minimal coupling.">modular monolith</Term>, and for a small team it is usually the highest-leverage architectural choice available.
+
+Microservices solve organisational scaling and independent deployment. They introduce network partitions, distributed transactions, versioned contracts and a much larger operational burden. Adopting them before the organisation needs them is a common and expensive mistake.
+
+## Boundaries before deployment
+
+The value of a monolith is not that it is one process. It is that the modules inside it are organised so their boundaries are explicit. A single process with shared tables and circular calls is a ball of mud; a single process with modules that talk through interfaces is a system that can be split later.
+
+<LayerDiagram
+  title="A modular monolith"
+  layers={[
+    { name: "Delivery", description: "HTTP controllers, console commands, queue jobs", items: ["Catalog API", "Procurement API", "Admin console", "Workers"] },
+    { name: "Application", description: "Use cases that orchestrate domain work", items: ["ReserveStock", "SubmitOrder", "ReceiveGoods"] },
+    { name: "Domain", description: "Entities, value objects, policies, invariants", items: ["Product", "PurchaseOrder", "StockLedger"] },
+    { name: "Infrastructure", description: "Adapters to the outside world", items: ["Eloquent", "Redis", "Supplier gateway", "Mail"] },
+  ]}
+/>
+
+The arrow of dependency points inward. Delivery knows about application; application knows about domain; infrastructure implements interfaces the domain declares. Nothing in the domain imports a controller or a framework facade.
+
+## What "module" means
+
+A module is a vertical slice: catalog, inventory, procurement, identity, reporting. Each module owns:
+
+- Its data (tables, migrations) and its invariants.
+- Its public application services (the use cases other modules may call).
+- Its routes, jobs and policies.
+- Its tests.
+
+A module should not reach into another module's tables. If procurement needs a product, it calls the catalog's public service or listens to a catalog event. This is the rule that keeps the monolith splittable.
+
+## Enforcing boundaries
+
+Architecture documents do not enforce anything. Tests and tooling do.
+
+- **Static analysis:** dependency rules (for example, no imports from `Procurement\*` into `Catalog\*` except the public namespace) checked in CI.
+- **Separate namespaces:** `App\Modules\Catalog`, `App\Modules\Inventory`, with public and internal sub-namespaces.
+- **Database ownership:** only the owning module's repository writes its tables.
+- **Contract tests:** cross-module calls are tested against an interface, so the implementation can be replaced.
+
+<Callout variant="insight" title="Make the boundary cheap to cross correctly">
+  If calling another module through its public service is harder than querying its table directly, engineers will query the table. Provide a clear, tested API and make the direct path obviously wrong.
+</Callout>
+
+## Transactions inside one process
+
+One of the monolith's biggest advantages is that a business operation can be atomic in one database transaction. Reserving stock, creating a reservation and updating an order status happen together or not at all. In a service split, the same operation becomes a saga with compensations.
+
+Use that advantage deliberately. Keep cross-module writes inside one transaction only when the invariant genuinely spans modules; otherwise use domain events and accept eventual consistency where the business tolerates it.
+
+## When to extract a service
+
+Extract when there is evidence, not fashion:
+
+- A module has a genuinely different scaling profile (CPU-heavy rendering, high-volume ingestion).
+- It needs an independent release cadence for a different team.
+- It must be isolated for compliance or reliability reasons.
+- The boundary is stable and already enforced by an interface.
+- The operational cost is understood and staffed.
+
+If none of these hold, the monolith is cheaper and safer.
+
+## The failure modes
+
+- **Shared database access across modules.** The boundary is fiction; extraction is now a data migration.
+- **Circular dependencies.** Catalog calls procurement, which calls catalog. Nothing can be extracted first.
+- **A `Common` or `Shared` module that becomes a dumping ground.** It accumulates everything and couples everything.
+- **No enforcement.** Boundaries decay within a quarter without tests.
+- **Premature extraction.** A service is split before the boundary is understood, and both sides churn.
+
+## Steps to introduce modules
+
+<Steps>
+  <Step title="Map the domains">Write down the bounded contexts and the data each one owns.</Step>
+  <Step title="Define public interfaces">For each module, name the use cases other modules may call and the events it emits.</Step>
+  <Step title="Move code behind namespaces">Create module namespaces and move controllers, services and models.</Step>
+  <Step title="Add dependency tests">Fail the build when an internal namespace is imported across a boundary.</Step>
+  <Step title="Assign table ownership">Each table has exactly one owning module, documented in the schema.</Step>
+  <Step title="Convert direct queries to service calls">Replace cross-module table reads with public application services.</Step>
+  <Step title="Extract only with evidence">Revisit extraction when a real scaling or team boundary appears.</Step>
+</Steps>
+
+## Common traps
+
+- Calling it modular while every model is global.
+- A shared `Models` directory that all modules import.
+- Distributed transactions emulated in one process with compensating jobs nobody tests.
+- Events used as a way to avoid designing an interface.
+- Extracting a service before the boundary has survived a refactor inside the monolith.
+
+<KeyTakeaways
+  items={[
+    "A modular monolith is one deployable with explicit internal boundaries.",
+    "Boundaries are enforced by tests, namespaces and table ownership, not documents.",
+    "One process gives you atomic transactions; use that deliberately.",
+    "Extract a service when evidence demands it, not because it is fashionable.",
+    "The shared module is where boundaries go to die.",
+  ]}
+/>

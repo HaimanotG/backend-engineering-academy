@@ -1,0 +1,130 @@
+import { Callout, KeyTakeaways, Term, TradeoffTable } from "@/components/mdx";
+
+## Failure is a contract
+
+An exception is not just a control-flow jump. It is a statement to three audiences: the caller (what can I do?), the operator (what broke and where?) and the next engineer (is this expected?). A hierarchy that serves all three is an API; one that collapses everything into `RuntimeException` is a shrug.
+
+## Throwable, Error, Exception
+
+PHP's root is `Throwable`. It splits into `Error` for engine/programmer failures (`TypeError`, `DivisionByZeroError`) and `Exception` for ordinary throwable conditions. `catch (Throwable $e)` catches both and belongs only at the outermost boundary.
+
+```php
+try {
+    $total = $order->total();
+} catch (InsufficientStock $e) {
+    return response()->json(['code' => $e->errorCode()], 409);
+} catch (PDOException $e) {
+    report($e);
+    throw new ServiceUnavailable('Database unavailable', previous: $e);
+}
+```
+
+## Four categories
+
+| Category | Meaning | HTTP | Retry |
+| --- | --- | --- | --- |
+| Domain | Understood request violates a rule | 409/422 | No |
+| Not found / forbidden | Absent or unauthorized resource | 404/403 | No |
+| Infrastructure | Dependency failed | 503 | Sometimes |
+| Programmer error | Bug | 500 | No |
+
+Most systems need exactly these four. Resist inventing a fifth for a single case.
+
+## Stable codes and context
+
+A domain exception should expose a stable machine-readable code and a safe context payload.
+
+```php
+abstract class DomainException extends RuntimeException
+{
+    abstract public function errorCode(): string;
+
+    /** @return array<string, scalar|null> */
+    public function context(): array
+    {
+        return [];
+    }
+}
+
+final class InsufficientStock extends DomainException
+{
+    public function __construct(private Sku $sku, private Quantity $requested) {}
+
+    public function errorCode(): string
+    {
+        return 'inventory.insufficient_stock';
+    }
+
+    public function context(): array
+    {
+        return ['sku' => $this->sku->value, 'requested' => $this->requested->value];
+    }
+}
+```
+
+Once a client branches on a code, renaming it is a breaking change. Treat codes like endpoint paths.
+
+## Retryability as a property
+
+Infrastructure exceptions should say whether retrying could succeed. That one bit prevents two opposite failures: retrying forever and giving up on a transient blip.
+
+```php
+abstract class InfrastructureException extends RuntimeException
+{
+    public function __construct(
+        string $message,
+        public readonly bool $retryable,
+        ?Throwable $previous = null,
+    ) {
+        parent::__construct($message, 0, $previous);
+    }
+}
+```
+
+Timeouts, 429 and 5xx are usually retryable. A 400 from a supplier is permanent. Classify at the gateway, not by parsing messages at the caller.
+
+## Transactions and failure
+
+If an exception escapes a `DB::transaction()` closure, the transaction rolls back. Do not catch a domain exception inside the transaction and continue unless you intend the partial change to commit.
+
+```php
+return DB::transaction(function () use ($order) {
+    $order->submit($clock);           // throws → rollback
+    $this->ledger->reserve($order);   // throws → rollback
+    return $order;
+});
+```
+
+Audit or failure records that must survive a rollback belong in a separate transaction or a queued job. Writing them inside the rolled-back transaction destroys the evidence.
+
+## Queues
+
+A queued job that throws is retried according to its configuration. Throw a retryable infrastructure exception when a retry could help. Mark a permanent domain failure as failed (`$this->fail($e)`) so it does not consume the retry budget.
+
+<Callout variant="warning" title="Do not map by message text">
+  `str_contains($e->getMessage(), 'stock')` breaks the moment a message is translated or reworded. Map on type. The message is prose; the class is the contract.
+</Callout>
+
+## Logging context
+
+A log line with only a message is a riddle. Record tenant, actor, resource, correlation ID and the attempted operation. Log the exception with `previous` so the causal chain survives.
+
+## Common mistakes
+
+- Everything becomes a 500.
+- Returning exception messages and traces to clients.
+- Catching `Throwable` mid-service and swallowing programmer errors.
+- Losing the previous exception when translating.
+- Retrying permanent failures.
+- Using exceptions for expected control flow in hot loops.
+
+<KeyTakeaways
+  items={[
+    "Four categories cover almost every failure: domain, not-found/forbidden, infrastructure, programmer.",
+    "Domain exceptions carry stable codes and safe context.",
+    "Retryability is an explicit property, not a guess from a message.",
+    "Let transactions see failures so rollback is correct.",
+    "Record evidence outside a transaction that rolls back.",
+    "Map types to responses at one boundary.",
+  ]}
+/>

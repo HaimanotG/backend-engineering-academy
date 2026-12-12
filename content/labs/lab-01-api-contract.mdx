@@ -1,0 +1,196 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+The catalog API shipped quickly and works. It is also the API every other team integrates with: the warehouse app, the supplier portal and the internal admin. Right now every endpoint returns a slightly different shape. Errors are sometimes `{ "message": "..." }`, sometimes a Laravel validation object, sometimes an empty 500. Pagination is inconsistent, and one endpoint returns a bare array while another returns a wrapped object.
+
+This lab is about turning a working API into a contract. A contract is a promise: stable field names, predictable errors, consistent pagination, and a versioning policy. The work is unglamorous and it is what separates a backend engineer from someone who writes controllers.
+
+## What you will change
+
+You will harden the product and category endpoints of RetailOS:
+
+- `GET /api/v1/products`
+- `GET /api/v1/products/{id}`
+- `POST /api/v1/products`
+- `PATCH /api/v1/products/{id}`
+- `GET /api/v1/categories`
+
+The current routes live under `/api` with no version segment. You will introduce `/api/v1` and keep the old routes working for one release via a redirect or a compatibility alias, then document the removal.
+
+## Requirements
+
+1. **One response envelope for success.** Collections return `{ "data": [...], "meta": { ... } }`. Single resources return `{ "data": { ... } }`. Choose this shape and apply it everywhere.
+2. **One error envelope.** Every 4xx and 5xx returns `{ "error": { "code", "message", "fields?", "request_id" } }`. Validation errors use `fields` as a map of field name to a list of messages.
+3. **Stable error codes.** Use dotted codes such as `catalog.product_not_found`, `catalog.sku_taken`, `validation.failed`. Codes are part of the contract and must not be derived from messages.
+4. **Consistent pagination.** Support `page[size]` (max 100) and `page[number]` or a cursor. Include `meta.total`, `meta.per_page`, `meta.current_page` and `links.next` / `links.prev` where applicable.
+5. **Filtering and sorting.** `filter[category]`, `filter[status]`, `sort=name` / `sort=-created_at`. Reject unknown filters and sorts with a 422 rather than silently ignoring them.
+6. **No N+1 queries.** List endpoints eager-load the relationships they serialize. A 50-product page must not issue more than a documented query budget.
+7. **Versioning note.** Write a short `docs/api-versioning.md` explaining the compatibility promise and how a breaking change will be introduced.
+
+<Callout variant="insight" title="Design the error envelope first">
+  Most API inconsistency comes from treating errors as an afterthought. Define the error shape before the happy path, and every controller will have a single target to hit. Clients branch on `error.code`, never on the message.
+</Callout>
+
+## Constraints
+
+- Do not change the database schema in this lab.
+- Do not break the existing mobile client during the exercise; use a version segment and a compatibility layer.
+- Every response change needs a feature test that asserts the exact JSON shape.
+- Keep controllers thin: validation in form requests, transformation in API resources, query composition in a dedicated query object or scope.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Inventory the current responses">
+    Call every endpoint and save the JSON. Diff the shapes. You cannot unify what you have not measured.
+  </Step>
+  <Step title="Write the contract down">
+    Create `docs/api-contract.md` with the envelope, error codes, pagination parameters and versioning policy. This is the artefact reviewers argue about before code exists.
+  </Step>
+  <Step title="Introduce the version segment">
+    Register the routes under `/api/v1`, keep `/api` as a deprecated alias, and add a `Deprecation` and `Sunset` header to the alias responses.
+  </Step>
+  <Step title="Build one resource transformer">
+    Create a `ProductResource` and `CategoryResource`. Serialize only documented fields; never return a model directly.
+  </Step>
+  <Step title="Centralise the error mapping">
+    Map validation, not-found, conflict and authorization exceptions to the error envelope. Assert that no stack trace or SQL leaks.
+  </Step>
+  <Step title="Add pagination and filtering">
+    Implement a reusable pagination helper and explicit allowlists for filters and sorts. Unknown values return a 422 with the offending parameter.
+  </Step>
+  <Step title="Measure queries">
+    Add a test that listens to queries and asserts a budget for a 50-product list. Fix N+1 with eager loading before moving on.
+  </Step>
+  <Step title="Write the compatibility tests">
+    Snapshot the JSON shape for each endpoint and assert keys exist with the right types. Snapshot tests catch accidental contract changes.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- Every endpoint returns the documented success envelope.
+- Every error path returns the documented error envelope with a stable code and a request ID.
+- A request for an unknown product returns 404 with `catalog.product_not_found`, not a generic 500.
+- Pagination, filtering and sorting behave as documented; invalid parameters return 422.
+- A 50-product list stays within the documented query budget.
+- The old unversioned routes still work and advertise deprecation.
+- `docs/api-contract.md` and `docs/api-versioning.md` exist and are accurate.
+
+## Testing
+
+```php title="tests/Feature/Api/ProductContractTest.php"
+it('returns the documented collection envelope', function () {
+    Product::factory()->count(3)->create();
+
+    $this->getJson('/api/v1/products')
+        ->assertOk()
+        ->assertJsonStructure([
+            'data' => [['id', 'sku', 'name', 'category' => ['id', 'name']]],
+            'meta' => ['total', 'per_page', 'current_page'],
+            'links' => ['next', 'prev'],
+        ]);
+});
+
+it('returns a stable error code for a missing product', function () {
+    $this->getJson('/api/v1/products/does-not-exist')
+        ->assertNotFound()
+        ->assertJsonPath('error.code', 'catalog.product_not_found')
+        ->assertJsonMissingPath('error.trace');
+});
+
+it('rejects an unknown filter', function () {
+    $this->getJson('/api/v1/products?filter[unknown]=1')
+        ->assertStatus(422)
+        ->assertJsonPath('error.code', 'validation.failed')
+        ->assertJsonPath('error.fields.filter.0', 'Unknown filter: unknown.');
+});
+```
+
+```php title="A query budget test"
+it('lists fifty products within the query budget', function () {
+    Product::factory()->count(50)->withCategory()->create();
+
+    $queries = 0;
+    DB::listen(function () use (&$queries) {
+        $queries++;
+    });
+
+    $this->getJson('/api/v1/products?page[size]=50')->assertOk();
+
+    expect($queries)->toBeLessThanOrEqual(6);
+});
+```
+
+<Hint title="If the query budget test is flaky">
+  Count only queries executed during the request, not those from test setup. Register the listener after the factory calls. If the count still varies, you probably have a lazy-loaded relationship inside a resource.
+</Hint>
+
+## Progressive hints
+
+<Hint title="Hint 1 — Where should the envelope live?">
+  Use API resources for data and a small response factory for the envelope. Do not build the envelope by hand in every controller; that is how the shapes drifted in the first place.
+</Hint>
+
+<Hint title="Hint 2 — How do I keep the old routes working?">
+  Register the same controller actions under both prefixes, or add a middleware that rewrites the path and adds deprecation headers. Document the sunset date. Do not maintain two implementations.
+</Hint>
+
+<Hint title="Hint 3 — How strict should filter validation be?">
+  Strict. Silently ignoring `filter[foo]` teaches clients that typos are harmless, and then a real filter is added and the client gets different data. Return a 422 listing the unknown keys.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Wrapped envelope", strengths: "Room for meta and links; consistent across endpoints", costs: "Slightly more verbose; clients unwrap one level", useWhen: "Collections and APIs that will evolve" },
+    { approach: "Bare arrays", strengths: "Smallest payload", costs: "No place for pagination metadata without headers", useWhen: "Internal, stable, non-paginated lists" },
+    { approach: "Page-number pagination", strengths: "Simple, familiar, supports jumping", costs: "Unstable under inserts; offset cost on large tables", useWhen: "Admin UIs and small datasets" },
+    { approach: "Cursor pagination", strengths: "Stable and efficient at depth", costs: "No random access; needs a stable sort key", useWhen: "Feeds and large collections" },
+  ]}
+/>
+
+## Common mistakes
+
+- Returning Eloquent models directly, which leaks columns and relationships.
+- Mapping errors by message text instead of exception type.
+- Adding `filter` support without an allowlist, then building a query from user-controlled column names.
+- Changing a field name and calling it a bug fix. For clients, it is a breaking change.
+- Testing only the happy path. Contract tests should cover 404, 422, 403 and 500.
+
+## Submission
+
+When the acceptance criteria pass locally, save the PR URL in the submission tracker. In your reflection, answer: which part of the contract was hardest to make consistent, and what would you change about the original design if you could start again?
+
+<Challenge
+  title="Extend the contract without breaking it"
+  deliverables={[
+    "A new `GET /api/v1/products/{id}/stock` endpoint using the same envelope.",
+    "A documented pagination strategy for stock movements.",
+    "Contract tests for the new endpoint, including 404 and 403.",
+    "A note on whether the endpoint belongs under products or inventory, and why.",
+  ]}
+>
+  Add a stock endpoint to the catalog API. Decide whether it is a catalog concern or an inventory concern, and defend the boundary. Keep the error envelope and pagination identical to the rest of the API.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "An API contract is a promise about shapes, errors and compatibility, not a set of routes.",
+    "Define the error envelope before the happy path.",
+    "Stable codes let clients branch without parsing messages.",
+    "Pagination, filtering and sorting need explicit allowlists and documented parameters.",
+    "Query budgets turn performance from an opinion into a test.",
+    "Versioning is how you keep a promise while changing the implementation.",
+  ]}
+/>

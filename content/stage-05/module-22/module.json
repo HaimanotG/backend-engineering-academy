@@ -1,0 +1,110 @@
+{
+  "code": "Module 22",
+  "number": 22,
+  "stageSlug": "distributed-systems",
+  "slug": "observability",
+  "title": "Observability and Production Operations",
+  "summary": "Logs, metrics, traces, health checks and the alerting discipline required to operate RetailOS.",
+  "description": "You cannot operate what you cannot see. This module instruments RetailOS with structured logs, meaningful metrics and distributed traces, defines health and readiness, and builds alerts that page for symptoms rather than noise.",
+  "level": "advanced",
+  "estimatedHours": 8,
+  "status": "outline",
+  "prerequisites": [
+    "Module 13 — Queues and Background Processing",
+    "Module 18 — Deployment and DevOps"
+  ],
+  "requiredAssessmentId": "stage-4-assessment",
+  "objectives": [
+    "Emit structured logs with correlation and tenant context.",
+    "Define metrics that reflect user-visible reliability.",
+    "Trace requests across HTTP, database and queues.",
+    "Build health checks and alerting that support graceful degradation."
+  ],
+  "topics": [
+    "Structured logging",
+    "Log levels and context",
+    "Metrics and SLIs",
+    "OpenTelemetry",
+    "Distributed tracing",
+    "Health and readiness",
+    "Alert design",
+    "Graceful degradation"
+  ],
+  "lessons": [
+    {
+      "id": "m22-l01",
+      "slug": "logging",
+      "title": "Structured Logging",
+      "summary": "Make logs queryable, correlated and safe to retain.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Log events with stable fields.",
+        "Correlate requests, jobs and tenant context.",
+        "Redact secrets and personal data."
+      ]
+    },
+    {
+      "id": "m22-l02",
+      "slug": "metrics",
+      "title": "Metrics That Matter",
+      "summary": "Instrument the signals that predict user pain.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Define SLIs and error budgets.",
+        "Choose counters, gauges and histograms.",
+        "Avoid high-cardinality explosions."
+      ]
+    },
+    {
+      "id": "m22-l03",
+      "slug": "tracing",
+      "title": "Distributed Tracing",
+      "summary": "Follow one request across every boundary.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Propagate trace context through queues.",
+        "Instrument database and HTTP spans.",
+        "Use traces to find latency contributors."
+      ]
+    },
+    {
+      "id": "m22-l04",
+      "slug": "health-checks",
+      "title": "Health Checks and Readiness",
+      "summary": "Separate liveness, readiness and dependency checks.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Implement cheap liveness and meaningful readiness.",
+        "Avoid cascading health-check failures.",
+        "Integrate checks with load balancers and deployment."
+      ]
+    },
+    {
+      "id": "m22-l05",
+      "slug": "alerting",
+      "title": "Alerting and Graceful Degradation",
+      "summary": "Page humans only for actionable symptoms.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Write symptom-based alerts with runbooks.",
+        "Use error budgets to tune thresholds.",
+        "Design degraded modes for dependencies."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-5-assessment",
+  "milestoneIds": [
+    "observability"
+  ]
+}

@@ -1,0 +1,113 @@
+{
+  "code": "Module 13",
+  "number": 13,
+  "stageSlug": "advanced-architecture",
+  "slug": "queues",
+  "title": "Queues and Background Processing",
+  "summary": "Design, operate and debug background work: payloads, retries, timeouts, failures and Horizon.",
+  "description": "Queues move work out of the request but add a new failure surface. This module covers job design, worker lifecycle, retry and backoff strategy, failed-job handling, Horizon operations and scheduled work.",
+  "level": "advanced",
+  "estimatedHours": 9,
+  "status": "outline",
+  "prerequisites": [
+    "Module 12 — Events and Event-Driven Design"
+  ],
+  "requiredAssessmentId": "stage-3-assessment",
+  "objectives": [
+    "Design small, serializable, idempotent jobs.",
+    "Choose retry, timeout and backoff policies by failure class.",
+    "Operate workers and monitor queue health with Horizon.",
+    "Handle poison messages and failed-job recovery."
+  ],
+  "topics": [
+    "Queue drivers",
+    "Job serialization",
+    "Worker lifecycle",
+    "Retries and backoff",
+    "Timeouts",
+    "Failed jobs",
+    "Horizon",
+    "Scheduling",
+    "Poison messages"
+  ],
+  "lessons": [
+    {
+      "id": "m13-l01",
+      "slug": "queue-fundamentals",
+      "title": "Queue Fundamentals",
+      "summary": "Understand the delivery model before choosing a driver.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Compare Redis, database and SQS delivery semantics.",
+        "Explain visibility timeouts and reservation.",
+        "Choose queues by workload shape."
+      ]
+    },
+    {
+      "id": "m13-l02",
+      "slug": "jobs-workers",
+      "title": "Jobs, Workers and Payload Design",
+      "summary": "Keep payloads small, serializable and safe to retry.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Serialize identifiers instead of Eloquent models.",
+        "Make jobs idempotent and observable.",
+        "Configure worker concurrency and memory limits."
+      ]
+    },
+    {
+      "id": "m13-l03",
+      "slug": "retries-failures",
+      "title": "Retries, Timeouts and Failed Jobs",
+      "summary": "Classify failures and respond with the right policy.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Distinguish transient, terminal and poison failures.",
+        "Set retry windows and backoff multipliers.",
+        "Build a failed-job triage loop."
+      ]
+    },
+    {
+      "id": "m13-l04",
+      "slug": "horizon",
+      "title": "Operating Horizon",
+      "summary": "Run workers as a supervised production service.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Configure supervisors, queues and balancing.",
+        "Read Horizon metrics and wait times.",
+        "Deploy Horizon without dropping jobs."
+      ]
+    },
+    {
+      "id": "m13-l05",
+      "slug": "scheduling",
+      "title": "Scheduling and Periodic Work",
+      "summary": "Run recurring work without overlapping or stampeding.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use withoutOverlapping and onOneServer correctly.",
+        "Handle time zones and long-running schedules.",
+        "Monitor missed and late schedules."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-5"
+  ],
+  "assessmentId": "stage-3-assessment",
+  "milestoneIds": [
+    "notifications",
+    "goods-receiving"
+  ]
+}

@@ -1,0 +1,113 @@
+{
+  "code": "Module 17",
+  "number": 17,
+  "stageSlug": "testing-production",
+  "slug": "performance",
+  "title": "Performance Engineering",
+  "summary": "Measure first: query optimization, profiling, caching and load testing with evidence.",
+  "description": "Performance work without measurement is superstition. This module builds a measurement workflow using query logs, EXPLAIN ANALYZE, profilers and load tests, then applies optimization techniques in order of actual impact.",
+  "level": "advanced",
+  "estimatedHours": 9,
+  "status": "outline",
+  "prerequisites": [
+    "Module 06 — Eloquent ORM and Query Builder",
+    "Module 14 — Caching and External Integrations"
+  ],
+  "requiredAssessmentId": "stage-3-assessment",
+  "objectives": [
+    "Define performance budgets tied to user experience.",
+    "Find the dominant cost with query logs, plans and profilers.",
+    "Apply caching and query changes only where evidence supports them.",
+    "Run reproducible load tests and interpret percentile latency."
+  ],
+  "topics": [
+    "Performance budgets",
+    "Query logs",
+    "EXPLAIN ANALYZE",
+    "N+1 elimination",
+    "Profiling",
+    "Caching",
+    "Load testing",
+    "Percentiles and saturation"
+  ],
+  "lessons": [
+    {
+      "id": "m17-l01",
+      "slug": "performance-mindset",
+      "title": "Performance as an Engineering Discipline",
+      "summary": "Turn vague slowness into a measurable hypothesis.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Set latency and throughput budgets.",
+        "Measure client, server and database time separately.",
+        "Prioritize by user-visible impact."
+      ]
+    },
+    {
+      "id": "m17-l02",
+      "slug": "query-optimization",
+      "title": "Query Optimization in Practice",
+      "summary": "Fix the query that dominates before tuning anything else.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use query logs to find hot statements.",
+        "Optimize with indexes, rewrites and pagination.",
+        "Verify improvements with plans and timings."
+      ]
+    },
+    {
+      "id": "m17-l03",
+      "slug": "profiling",
+      "title": "Profiling Requests and Jobs",
+      "summary": "Find where time actually goes inside PHP.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use profilers and timing instrumentation.",
+        "Separate CPU, I/O and serialization costs.",
+        "Profile background jobs and external calls."
+      ]
+    },
+    {
+      "id": "m17-l04",
+      "slug": "caching-scale",
+      "title": "Caching and Read Scaling",
+      "summary": "Add cache layers without corrupting correctness.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Identify cacheable reads and invalidation triggers.",
+        "Prevent stampedes and hot keys.",
+        "Measure cache hit ratios."
+      ]
+    },
+    {
+      "id": "m17-l05",
+      "slug": "load-testing",
+      "title": "Load Testing and Capacity",
+      "summary": "Understand where the system breaks before users do.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Design realistic load profiles.",
+        "Read p95 and p99 latency alongside error rate.",
+        "Estimate capacity and identify saturation points."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-10",
+    "lab-7"
+  ],
+  "assessmentId": "stage-4-assessment",
+  "milestoneIds": [
+    "reporting"
+  ]
+}

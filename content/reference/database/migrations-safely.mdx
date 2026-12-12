@@ -1,0 +1,139 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## The constraint
+
+A migration that takes an exclusive lock on a busy table stops traffic. On a small table it is invisible; on a table with millions of rows and constant writes it is an outage. The goal is to change the schema without blocking reads or writes for longer than a few milliseconds.
+
+The technique is <Term definition="A migration pattern that adds new structures first, migrates data and code, then removes the old structures in a later deploy.">expand and contract</Term>: every change is split into a backward-compatible expansion, a data and code migration, and a later contraction.
+
+## What actually locks
+
+PostgreSQL's `ALTER TABLE` behaviour depends on the operation:
+
+| Operation | Lock | Blocks writes | Notes |
+| --- | --- | --- | --- |
+| Add nullable column (no default) | ACCESS EXCLUSIVE, brief | Briefly | Metadata only in modern PG |
+| Add column with volatile default | ACCESS EXCLUSIVE | For the rewrite | Rewrites the table |
+| Add column with constant default | ACCESS EXCLUSIVE, brief | Briefly | PG 11+ stores the default in metadata |
+| Drop column | ACCESS EXCLUSIVE, brief | Briefly | Does not reclaim space |
+| Change column type | ACCESS EXCLUSIVE | For the rewrite | Often requires a new column |
+| Add constraint (validated) | SHARE ROW EXCLUSIVE | Blocks writes during validation | Use NOT VALID first |
+| Create index (plain) | SHARE | Blocks writes | Use CONCURRENTLY |
+| Create index concurrently | SHARE UPDATE EXCLUSIVE | Does not block writes | Takes longer; can fail |
+| Add foreign key | SHARE ROW EXCLUSIVE | During validation | Use NOT VALID then VALIDATE |
+
+<Callout variant="danger" title="The lock queue is the real outage">
+  An `ALTER TABLE` waiting for ACCESS EXCLUSIVE blocks every query behind it, including reads. Even a "brief" lock can cause an outage if it queues behind a long transaction. Set `lock_timeout` so the migration fails fast instead of freezing the table.
+</Callout>
+
+## Expand and contract
+
+A column rename is really four deploys:
+
+1. **Expand:** add the new column, nullable, with no default rewrite.
+2. **Dual-write:** application writes both columns; reads use the old one.
+3. **Backfill:** copy data in batches, then switch reads to the new column.
+4. **Contract:** stop writing the old column and drop it in a later release.
+
+```sql
+-- Deploy 1: expand
+ALTER TABLE products ADD COLUMN sku_normalised text;
+
+-- Deploy 2–3: backfill in batches, then enforce
+ALTER TABLE products
+    ADD CONSTRAINT products_sku_normalised_not_null
+    CHECK (sku_normalised IS NOT NULL) NOT VALID;
+
+ALTER TABLE products VALIDATE CONSTRAINT products_sku_normalised_not_null;
+
+-- Deploy 4: contract
+ALTER TABLE products DROP COLUMN sku;
+```
+
+Each step is compatible with the previous and next version of the application. No deploy sees a schema it cannot handle.
+
+## Indexes without blocking
+
+```sql
+CREATE INDEX CONCURRENTLY products_sku_idx ON products (organisation_id, sku);
+```
+
+`CONCURRENTLY` avoids blocking writes but cannot run inside a transaction and can leave an invalid index if it fails. Check `pg_index.indisvalid` and drop-and-retry if invalid. Laravel's `$table->index()` does not use it by default; use a raw statement or a package that supports concurrent indexes.
+
+## Backfills
+
+A single `UPDATE` over millions of rows holds locks, bloats the table and can exhaust disk. Backfill in bounded batches with a pause.
+
+```sql
+UPDATE products
+SET sku_normalised = lower(sku)
+WHERE id IN (
+    SELECT id FROM products
+    WHERE sku_normalised IS NULL
+    ORDER BY id
+    LIMIT 1000
+);
+```
+
+Run it repeatedly from a job until no rows remain. Each batch is a short transaction. Track progress with a counter or a high-water mark so a restart does not rescan.
+
+## Constraints safely
+
+Adding a validated `CHECK` or `FOREIGN KEY` scans the table under a lock. Add it `NOT VALID` (which only checks new rows) and validate separately.
+
+```sql
+ALTER TABLE stock_movements
+    ADD CONSTRAINT stock_movements_quantity_nonzero
+    CHECK (quantity <> 0) NOT VALID;
+
+ALTER TABLE stock_movements VALIDATE CONSTRAINT stock_movements_quantity_nonzero;
+```
+
+`VALIDATE CONSTRAINT` takes a weaker lock and does not block writes.
+
+## Laravel specifics
+
+- Use `Schema::table` with explicit operations; avoid `->change()` on large tables unless you know the rewrite cost.
+- Set `lock_timeout` in the migration connection before DDL.
+- Separate DDL and long backfills into different migrations so a failure does not roll back both.
+- Make migrations reversible, but do not assume rollback is safe after data has changed.
+- Test migrations against a production-sized copy, not an empty schema.
+
+<Callout variant="insight" title="A migration is a deploy, not a script">
+  Treat schema changes as part of the release plan: what runs before the new code, what runs after, and what happens if the deploy is rolled back halfway. The database outlives the process that changed it.
+</Callout>
+
+## Steps for a zero-downtime change
+
+<Steps>
+  <Step title="Identify the lock">Look up the operation's lock level and whether it rewrites the table.</Step>
+  <Step title="Split into expand and contract">Never remove or rename in the same deploy that adds the replacement.</Step>
+  <Step title="Set lock_timeout">Fail fast rather than queue behind a long transaction.</Step>
+  <Step title="Create indexes concurrently">Outside a transaction, and verify they are valid.</Step>
+  <Step title="Backfill in batches">Bounded transactions with progress tracking.</Step>
+  <Step title="Validate constraints separately">`NOT VALID`, then `VALIDATE CONSTRAINT`.</Step>
+  <Step title="Rehearse on a copy">Measure the lock duration on realistic data.</Step>
+  <Step title="Plan the rollback">Know which deploy can be reversed and which cannot.</Step>
+</Steps>
+
+## Common traps
+
+- Renaming a column in one deploy, breaking the previous app version.
+- Adding a volatile default, causing a full table rewrite.
+- Running `CREATE INDEX` without `CONCURRENTLY` on a live table.
+- A backfill in one transaction that holds locks and bloats the table.
+- A validated constraint added directly, scanning under a strong lock.
+- No `lock_timeout`, so a migration queues behind a long report and freezes the table.
+- Assuming rollback is safe after the backfill wrote data the old column does not have.
+
+<KeyTakeaways
+  items={[
+    "Every ALTER TABLE takes some lock; know which one and for how long.",
+    "The queue behind an exclusive lock is often worse than the lock itself.",
+    "Expand and contract keeps every deploy compatible with its neighbours.",
+    "Create indexes concurrently and verify they are valid.",
+    "Backfill in bounded batches with a progress marker.",
+    "Add constraints NOT VALID, then validate under a weaker lock.",
+    "Rehearse on production-sized data; an empty schema proves nothing.",
+  ]}
+/>

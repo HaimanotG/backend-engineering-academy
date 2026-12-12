@@ -1,0 +1,81 @@
+import { Callout, KeyTakeaways, Term, TradeoffTable } from "@/components/mdx";
+
+## From a warm worker to a request
+
+PHP-FPM is a process manager. Nginx (or another web server) accepts the HTTP connection and forwards dynamic requests over FastCGI. The FPM master assigns each request to an idle worker, spawning new workers up to `pm.max_children` when necessary. Each worker handles one request at a time.
+
+This design determines throughput, failure isolation and memory behaviour.
+
+```ini title="A production-minded pool"
+[www]
+pm = dynamic
+pm.max_children = 20
+pm.start_servers = 4
+pm.min_spare_servers = 2
+pm.max_spare_servers = 6
+pm.max_requests = 500
+request_terminate_timeout = 30s
+```
+
+`pm.max_children` is a hard ceiling derived from available memory divided by a realistic per-worker footprint. `pm.max_requests` recycles workers to bound leaks in extensions or long-lived caches. `request_terminate_timeout` is a last-resort guard, not a latency target.
+
+## The pool is a queue
+
+When all workers are busy, new requests wait at the socket. A latency spike is often not CPU saturation but a slow dependency keeping workers occupied. Before adding CPU, ask what the workers are waiting on.
+
+<Callout variant="insight" title="Queue time is not application time">
+  Track time-to-first-byte separately from request processing. If queue time dominates, the pool is too small or requests are too slow. These have different fixes.
+</Callout>
+
+## OPcache
+
+OPcache stores compiled opcodes in shared memory. It eliminates parsing and compilation on every request. In production, disable timestamp validation and reload workers on deploy.
+
+```ini
+opcache.enable=1
+opcache.memory_consumption=192
+opcache.max_accelerated_files=20000
+opcache.validate_timestamps=0
+```
+
+OPcache persists code, not application objects. It does not make the container or models shared between requests.
+
+## The JIT
+
+The JIT compiles hot opcode sequences to machine code. It helps CPU-bound code and does little for database-bound web requests. Enable it only after profiling shows CPU-bound hot paths.
+
+## Sessions and uploads
+
+Sessions are not stored in worker memory in any production setup; they live in files, Redis or the database. Uploads are handled by PHP's upload machinery before your code runs; configure `upload_max_filesize`, `post_max_size` and a temporary directory with enough space. A full temp directory produces confusing failures.
+
+## Health checks
+
+A health endpoint should check what the process needs to serve traffic: database connectivity, cache connectivity, and any critical dependency. It should not run expensive queries or mutate state. Distinguish liveness (restart me) from readiness (send me traffic).
+
+## Sizing
+
+1. Measure peak memory per worker under realistic load.
+2. Reserve memory for the OS, the database client and other processes.
+3. Divide the remainder by the per-worker footprint to get `max_children`.
+4. Measure queue time at the resulting concurrency.
+5. Scale out before increasing per-worker memory; a huge limit hides a leak.
+
+## Common traps
+
+- Setting `max_children` from CPU cores alone, ignoring memory.
+- Leaving `validate_timestamps=1` in production and paying stat calls per request.
+- Assuming OPcache shares application state.
+- Enabling JIT without a profile.
+- Ignoring queue time and blaming the application.
+- A health check that runs a heavy query under load.
+
+<KeyTakeaways
+  items={[
+    "PHP-FPM reuses processes but resets request state.",
+    "Throughput is bounded by workers and the time each request holds one.",
+    "OPcache caches compiled code, not data.",
+    "JIT is a CPU-bound optimisation; measure before enabling.",
+    "Size the pool from memory per worker, then verify queue time.",
+    "Separate liveness from readiness and keep health checks cheap.",
+  ]}
+/>

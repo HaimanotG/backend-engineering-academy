@@ -1,0 +1,498 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LaravelPanel,
+  NestComparison,
+  NestPanel,
+  Step,
+  Steps,
+  Term,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Error handling is where a codebase reveals whether it was designed or accumulated. In a healthy system, an exception is a typed statement about what went wrong, who should care and whether retrying could help. In an unhealthy one, every failure becomes a string, a `500`, or a swallowed `catch` block that hides the evidence.
+
+This lesson builds an exception model for RetailOS that serves three audiences at once: the caller (who needs an accurate HTTP response), the operator (who needs context in logs) and the next engineer (who needs to know what is safe to retry).
+
+## What this lesson will give you
+
+- A precise mental model of `Throwable`, `Error`, `Exception` and PHP's engine-level failures.
+- A domain exception hierarchy with stable codes, safe context and retryability.
+- The ability to classify infrastructure failures correctly instead of collapsing them into 500s.
+- A Laravel integration that maps categories to responses, logs and queue behaviour.
+- The discipline to catch only what you can handle.
+
+## The real-world problem: everything is a 500
+
+RetailOS's first exception handler looked like this:
+
+```php title="The handler that erased meaning"
+public function render($request, Throwable $e)
+{
+    Log::error($e->getMessage());
+
+    return response()->json(['error' => 'Something went wrong'], 500);
+}
+```
+
+It produced three predictable failures:
+
+1. A customer who requested twelve units when three were available received a 500 instead of a 409. The mobile client showed "server error" and disabled retry, even though the correct action was to reduce the quantity.
+2. A supplier whose API returned a 503 was logged identically to a programmer mistake. On-call could not tell whether to retry, page the supplier or roll back a deploy.
+3. The log line contained only a message. No tenant, no SKU, no order ID, no correlation ID. Debugging meant reproducing the request from scratch.
+
+The fix is not a better string. It is a taxonomy.
+
+<FlowDiagram
+  title="Exceptions should travel with meaning"
+  steps={[
+    { title: "Failure occurs", detail: "A rule is violated, a dependency fails, or the code has a bug." },
+    { title: "Typed exception is thrown", detail: "The type names the category and carries safe context." },
+    { title: "Application boundary catches", detail: "Only the layer that can decide handles it; everything else propagates." },
+    { title: "HTTP or job boundary maps", detail: "The boundary chooses a status code, retry policy and log level." },
+    { title: "Operator and caller see different views", detail: "The client gets a stable code; the operator gets context and a trace." },
+  ]}
+  caption="Each boundary translates meaning; it does not invent it. The exception type is the contract."
+/>
+
+## Throwable, Error and Exception
+
+PHP's root is `Throwable`, an interface implemented by `Error` and `Exception`. The split is not cosmetic.
+
+- `Exception` is the base for ordinary, throwable conditions. Most application and domain exceptions extend it.
+- `Error` represents engine-level or programmer failures: `TypeError`, `DivisionByZeroError`, `ArgumentCountError`, `Error` itself.
+- Both can be caught by `catch (Throwable $e)`, which is what a top-level handler does.
+
+<Term definition="The root interface of PHP's throwable hierarchy, implemented by Error and Exception.">Throwable</Term> is also the only type allowed after `catch`. You cannot catch a random class.
+
+```php title="What each type means"
+try {
+    $total = $order->total();            // may throw a domain exception
+} catch (InsufficientStock $e) {          // expected, actionable
+    return response()->json(['code' => $e->errorCode()], 409);
+} catch (PDOException $e) {              // infrastructure, may be retryable
+    report($e);
+    throw new ServiceUnavailable('Database temporarily unavailable', previous: $e);
+} catch (Throwable $e) {                 // unknown: log with context, do not pretend
+    report($e);
+    throw $e;
+}
+```
+
+The ordering matters. Catch the specific types you can handle, then a deliberately broad final catch at the outermost boundary. A `catch (Throwable $e)` in the middle of a service is almost always a bug: it converts every failure, including programmer errors, into whatever the catch block decided.
+
+<Callout variant="danger" title="Never swallow silently">
+  `catch (Throwable $e) {}` is not error handling; it is evidence destruction. If you truly must ignore a failure, log it at an appropriate level with context and a comment explaining why. Silent catches are how data corruption becomes unexplainable.
+</Callout>
+
+## Designing the hierarchy
+
+A useful hierarchy has four top-level categories. Each answers a different operational question.
+
+| Category | Represents | HTTP mapping | Retryable? |
+| --- | --- | --- | --- |
+| Domain rule violation | The request is understood but violates a business rule | 409 or 422 | No |
+| Not found / unauthorized | The resource is absent or the actor lacks access | 404 / 403 | No |
+| Infrastructure failure | A dependency is unavailable or timed out | 503 | Sometimes |
+| Programmer error | A bug: invalid type, impossible state | 500 | No |
+
+```php title="app/Exceptions/DomainException.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Exceptions;
+
+use RuntimeException;
+
+abstract class DomainException extends RuntimeException
+{
+    abstract public function errorCode(): string;
+
+    /** @return array<string, scalar|null> */
+    public function context(): array
+    {
+        return [];
+    }
+}
+```
+
+Every domain exception exposes two things beyond a message: a stable machine-readable code and a context payload safe for logs and clients. The message is for humans; the code is for programs.
+
+```php title="app/Exceptions/InsufficientStock.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Exceptions;
+
+use App\Domain\Inventory\Quantity;
+use App\Domain\Inventory\Sku;
+
+final class InsufficientStock extends DomainException
+{
+    public function __construct(
+        public readonly Sku $sku,
+        public readonly Quantity $requested,
+        public readonly Quantity $available,
+    ) {
+        parent::__construct(
+            "Requested {$requested->value} of {$sku->value}, only {$available->value} available."
+        );
+    }
+
+    public function errorCode(): string
+    {
+        return 'inventory.insufficient_stock';
+    }
+
+    public function context(): array
+    {
+        return [
+            'sku' => $this->sku->value,
+            'requested' => $this->requested->value,
+            'available' => $this->available->value,
+        ];
+    }
+}
+```
+
+<Callout variant="insight" title="Stable codes are an API">
+  Once a client branches on `inventory.insufficient_stock`, renaming it is a breaking change. Treat error codes like endpoint paths: version them, document them, and never derive them from the message.
+</Callout>
+
+## Retryability is a property, not a guess
+
+An infrastructure exception should say whether retrying could succeed. That single bit prevents two opposite failures: retrying a permanent error forever, and giving up on a transient blip.
+
+```php title="app/Exceptions/InfrastructureException.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Exceptions;
+
+use RuntimeException;
+
+abstract class InfrastructureException extends RuntimeException
+{
+    public function __construct(
+        string $message,
+        public readonly bool $retryable,
+        ?Throwable $previous = null,
+    ) {
+        parent::__construct($message, 0, $previous);
+    }
+
+    abstract public function errorCode(): string;
+}
+
+final class SupplierUnavailable extends InfrastructureException
+{
+    public function errorCode(): string
+    {
+        return 'supplier.unavailable';
+    }
+}
+
+final class SupplierRejectedRequest extends InfrastructureException
+{
+    public function errorCode(): string
+    {
+        return 'supplier.rejected';
+    }
+}
+```
+
+The gateway maps transport outcomes: a timeout or 503 is retryable; a 400 from the supplier is not. The queue worker can then decide to retry or fail permanently without parsing strings.
+
+```php title="Classifying a supplier response"
+return match (true) {
+    $status >= 500, $status === 429 => new SupplierUnavailable('Supplier is unavailable', retryable: true),
+    $status >= 400 => new SupplierRejectedRequest('Supplier rejected the order', retryable: false),
+    default => throw new LogicException("Unexpected supplier status {$status}"),
+};
+```
+
+## Laravel integration
+
+Laravel's exception handler gives you one place to translate categories into HTTP responses. The goal is a single envelope, a stable shape, and no leakage of internals.
+
+```php title="app/Exceptions/Handler.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Exceptions;
+
+use Illuminate\Foundation\Exceptions\Handler as BaseHandler;
+use Illuminate\Http\JsonResponse;
+use Throwable;
+
+final class Handler extends BaseHandler
+{
+    public function render($request, Throwable $e)
+    {
+        if (! $request->expectsJson()) {
+            return parent::render($request, $e);
+        }
+
+        [$status, $code, $message, $context] = match (true) {
+            $e instanceof InsufficientStock => [409, $e->errorCode(), $e->getMessage(), $e->context()],
+            $e instanceof EmptyPurchaseOrder => [422, $e->errorCode(), $e->getMessage(), $e->context()],
+            $e instanceof ModelNotFoundException => [404, 'resource.not_found', 'Resource not found.', []],
+            $e instanceof AuthorizationException => [403, 'auth.forbidden', 'You may not perform this action.', []],
+            $e instanceof InfrastructureException => [503, $e->errorCode(), 'A dependency is unavailable.', []],
+            $e instanceof DomainException => [422, $e->errorCode(), $e->getMessage(), $e->context()],
+            default => null,
+        };
+
+        if ($status === null) {
+            return parent::render($request, $e);
+        }
+
+        return response()->json([
+            'error' => [
+                'code' => $code,
+                'message' => $message,
+                'context' => $context,
+                'request_id' => $request->header('X-Request-Id'),
+            ],
+        ], $status);
+    }
+}
+```
+
+Notice what the handler does not do: it does not expose stack traces, database messages or supplier payloads. Those belong in logs, keyed by the request ID.
+
+<Callout variant="warning" title="Do not map by message text">
+  `if (str_contains($e->getMessage(), 'stock'))` is a bug waiting for a translation change. Map by type. The type is the contract; the message is prose.
+</Callout>
+
+## Logging with context
+
+An exception without context is a riddle. Every log entry for a failure should answer: which tenant, which actor, which resource, which correlation ID, and what was attempted.
+
+```php title="Structured logging at the boundary"
+report(new InventoryFailure(
+    tenantId: $tenant->id,
+    actorId: $user->id,
+    sku: $sku->value,
+    requested: $quantity->value,
+    correlationId: $requestId,
+    previous: $e,
+));
+```
+
+Laravel's `report()` passes the exception to the handler's `report` method. Add the context there or in a dedicated reporter, not by concatenating strings at every throw site.
+
+<NestComparison title="Exception filters in two frameworks">
+  <NestPanel>
+    ```ts
+    @Catch(InsufficientStock)
+    export class StockExceptionFilter implements ExceptionFilter {
+      catch(exception: InsufficientStock, host: ArgumentsHost) {
+        host.switchToHttp().getResponse()
+          .status(409)
+          .json({ code: 'inventory.insufficient_stock' });
+      }
+    }
+    ```
+    Filters are registered globally or per controller and map exception classes to responses.
+  </NestPanel>
+  <LaravelPanel>
+    ```php
+    // Handler::render matches on exception type.
+    return match (true) {
+        $e instanceof InsufficientStock => response()->json([
+            'error' => ['code' => $e->errorCode()],
+        ], 409),
+        default => parent::render($request, $e),
+    };
+    ```
+    One central handler; the `match` is the routing table from type to response.
+  </LaravelPanel>
+</NestComparison>
+
+## Failure inside transactions
+
+A subtle rule: throwing inside a database transaction rolls it back, but code that catches the exception inside the transaction can leave a partially applied change if the transaction is not marked for rollback. Laravel's `DB::transaction()` rolls back on any exception that escapes the closure. Do not catch domain exceptions inside the transaction unless you intend to continue.
+
+```php title="Let the transaction see the failure"
+return DB::transaction(function () use ($order) {
+    $order->submit($clock);          // may throw
+    $this->ledger->reserve($order);  // may throw
+
+    // If either throws, the whole transaction rolls back.
+    return $order;
+});
+```
+
+If you need to record the failure itself, do it after the rollback, in a separate transaction or a queued job. Writing an audit row inside the rolled-back transaction is a common mistake: the evidence disappears with the change.
+
+<Callout variant="insight" title="Exceptions and queues">
+  A queued job that throws is retried according to its configuration. Throwing a retryable infrastructure exception is correct; throwing a domain exception that will never succeed should call `$this->fail($e)` or be marked non-retryable. Retrying a permanent validation failure wastes capacity and delays the dead-letter signal.
+</Callout>
+
+## Step-by-step: classify a new failure
+
+<Steps>
+  <Step title="Ask who can act">
+    If the caller can fix the request, it is a domain or validation failure. If the operator must act, it is infrastructure. If only a developer can fix it, it is a bug.
+  </Step>
+  <Step title="Choose the category">
+    Domain, not-found/unauthorized, infrastructure or programmer error. Do not invent a fifth category for one case.
+  </Step>
+  <Step title="Name the type">
+    A class name should read like the failure: `InsufficientStock`, `SupplierUnavailable`, `DuplicatePurchaseOrder`. Avoid `Exception` suffixes on domain types; the namespace already says it.
+  </Step>
+  <Step title="Add a stable code and safe context">
+    The code is permanent. The context must be safe to log and, where appropriate, to return to the client. Never include secrets or full payloads.
+  </Step>
+  <Step title="Decide retryability">
+    For infrastructure failures, state whether the operation is safe to retry. If retrying needs an idempotency key, say so in the type or its documentation.
+  </Step>
+  <Step title="Map at the boundary">
+    Add the type to the HTTP handler or job policy. Do not scatter status codes through controllers.
+  </Step>
+  <Step title="Test the contract">
+    Assert the status, the code and the absence of leaked internals. A test that only checks for a 500 does not test the contract.
+  </Step>
+</Steps>
+
+<Exercise title="Audit the catches" difficulty="applied">
+  Search a codebase for every `catch` block. Classify each as: translates and rethrows, handles and recovers, logs and continues, or swallows. For every swallow, write down what evidence is lost and what the caller now believes. Most teams find at least one place where a failure is silently converted into an empty array.
+</Exercise>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "One generic exception", strengths: "Minimal code", costs: "No caller can react; every failure is a 500; operators lose signal", useWhen: "Never in a production API" },
+    { approach: "Rich domain hierarchy", strengths: "Precise responses, stable codes, testable contracts", costs: "More classes; discipline to keep categories small", useWhen: "Any system with clients that branch on outcomes" },
+    { approach: "Result objects instead of exceptions", strengths: "Explicit in the type signature; no control-flow surprises", costs: "Verbose in PHP; easy to ignore the error branch", useWhen: "Expected, non-exceptional outcomes in pure domain code" },
+    { approach: "Catch-all at the boundary", strengths: "Guarantees a response; central logging", costs: "Can mask bugs if it invents a message; must not leak internals", useWhen: "Always, as the outermost layer only" },
+  ]}
+/>
+
+## Common mistakes
+
+- **Mapping everything to 500.** A client cannot recover, and operators cannot distinguish a bug from a business rule.
+- **Returning exception messages to clients.** Messages are for humans and may contain internals. Return stable codes plus a safe message.
+- **Logging only `getMessage()`.** Without tenant, resource and correlation IDs, the log is not actionable.
+- **Catching `Throwable` in the middle of a service.** It hides programmer errors and makes failures look handled.
+- **Swallowing exceptions in loops.** A batch import that ignores per-row failures must record them and report a summary.
+- **Using exceptions for control flow in hot paths.** Throwing is not free, and a loop that throws for every invalid row is both slow and noisy.
+- **Forgetting the previous exception.** `throw new X(...)` without `previous: $e` destroys the causal chain.
+- **Retrying permanent failures.** A 400 from a supplier will not become a 200. Classify before retrying.
+
+## Testing failure contracts
+
+```php title="tests/Feature/ReservationFailureTest.php"
+it('returns a conflict when stock is insufficient', function () {
+    $product = Product::factory()->create(['available_quantity' => 1]);
+
+    $this->postJson('/api/reservations', [
+        'product_id' => $product->id,
+        'quantity' => 5,
+    ])->assertStatus(409)
+        ->assertJsonPath('error.code', 'inventory.insufficient_stock')
+        ->assertJsonMissingPath('error.trace');
+});
+
+it('does not leak the database error on infrastructure failure', function () {
+    Supplier::fake()->failWith(status: 503);
+
+    $this->postJson('/api/purchase-orders/1/submit')
+        ->assertStatus(503)
+        ->assertJsonPath('error.code', 'supplier.unavailable')
+        ->assertJsonMissingPath('error.context.payload');
+});
+```
+
+<Hint title="Test the negative space">
+  Assert what is absent as well as what is present: no stack trace, no SQL, no supplier payload, no internal IDs the client should not see. Leakage is usually a missing assertion, not a deliberate decision.
+</Hint>
+
+## Challenge
+
+<Challenge
+  title="Design the failure model for goods receiving"
+  deliverables={[
+    "An exception hierarchy covering invalid receipt quantity, over-receipt, unknown order line and supplier timeout.",
+    "A stable error code for each, with safe context.",
+    "A retryability decision for each infrastructure case.",
+    "HTTP mapping tests asserting status, code and non-leakage.",
+    "A short note on which failures must be recorded outside the transaction.",
+  ]}
+>
+  Goods receiving touches procurement, inventory and external suppliers. Design the failures before writing the happy path. For each exception, state who can act on it, what the client should do, and whether a retry is safe. Then implement the handler mapping and prove it with tests.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="Which exception should a service throw when a caller requests more stock than is available?"
+  options={[
+    "A generic `RuntimeException` mapped to 500.",
+    "A domain exception such as `InsufficientStock`, mapped to 409 with a stable code.",
+    "A `PDOException`, because the database is involved.",
+    "A `TypeError`, because the quantity is wrong.",
+  ]}
+  answer={1}
+  explanation="The request is understood and violates a business rule, so it is a domain failure. A 500 hides the actionable outcome from the client, and the type gives the handler and tests a precise contract."
+/>
+
+<KnowledgeCheck
+  question="Why is `catch (Throwable $e) {}` dangerous inside a service method?"
+  options={[
+    "It is a syntax error in PHP 8.",
+    "It catches programmer errors as well as expected failures, and silently discards the evidence.",
+    "It only catches `Exception`, not `Error`.",
+    "It prevents the transaction from committing.",
+  ]}
+  answer={1}
+  explanation="`Throwable` includes engine errors such as `TypeError`. Swallowing them turns bugs into silent wrong behaviour. Broad catches belong only at the outermost boundary, where they log and translate."
+/>
+
+<KnowledgeCheck
+  question="A supplier returns HTTP 400. Should the gateway classify it as retryable?"
+  options={[
+    "Yes, because any failure may be transient.",
+    "No, a 400 indicates a request the supplier rejected; retrying the same request will fail again.",
+    "Only if the request used a GET.",
+    "Only if the response body is empty.",
+  ]}
+  answer={1}
+  explanation="Retryability depends on whether the same request could succeed later. A 400 is a permanent rejection. Timeouts, 429 and 5xx are typically retryable, ideally with backoff and an idempotency key."
+/>
+
+## Summary
+
+An exception hierarchy is a communication contract. Domain failures tell the caller what to fix; infrastructure failures tell the operator what is broken and whether to retry; programmer errors tell the team there is a bug. Stable codes make the contract machine-readable, and context makes failures diagnosable without reproduction.
+
+Laravel gives you one boundary to translate types into responses and one place to log with context. Use it. Catch only what you can handle, let transactions see failures, and never let a broad catch erase the evidence that would have explained the incident.
+
+<KeyTakeaways
+  items={[
+    "`Throwable` splits into `Error` for programmer/engine faults and `Exception` for ordinary failures.",
+    "Use four categories: domain, not-found/unauthorized, infrastructure, programmer error.",
+    "Every domain exception carries a stable code and safe context.",
+    "Retryability is an explicit property of infrastructure failures, not a guess.",
+    "Map types to HTTP statuses at one boundary; never map by message text.",
+    "Catch only what you can handle; broad catches belong at the outermost layer.",
+    "Record failures outside the transaction that rolled back.",
+  ]}
+/>
+
+## Further reading
+
+- PHP Manual: [Exceptions](https://www.php.net/manual/en/language.exceptions.php), [Errors](https://www.php.net/manual/en/language.errors.php)
+- Laravel: [Error handling](https://laravel.com/docs/errors), [Queues and failed jobs](https://laravel.com/docs/queues#dealing-with-failed-jobs)
+- Article: "Exceptional Exception Handling" — search for the current PHP community discussion on exception design
+- Book: *Release It!* by Michael Nygard — failure modes, timeouts and circuit breakers

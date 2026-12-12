@@ -1,0 +1,656 @@
+{
+  "name": "RetailOS",
+  "tagline": "Multi-tenant inventory and procurement platform",
+  "overview": "RetailOS is the project you build across the entire academy. It is a multi-tenant inventory and procurement platform for retail operators: product catalog, stock ledgers, purchase orders, goods receiving, supplier integrations, reporting and audit. The domain is intentionally unglamorous. Inventory is where correctness matters: quantities are money, reservations are concurrency, and a duplicated purchase order is a real business loss.\n\nYou start with a plain PHP domain to learn the language, then introduce Laravel and a database, then add authentication, tenancy, background work, integrations and observability. Every stage adds one production concern. By the final capstone you will have a system you can explain end to end — not a tutorial CRUD app, but a defensible backend with explicit invariants, tests, ADRs and operational runbooks.",
+  "stack": [
+    {
+      "name": "PHP",
+      "version": "8.4+",
+      "purpose": "Runtime and language. Strict types, readonly classes, enums, property hooks."
+    },
+    {
+      "name": "Laravel",
+      "version": "12",
+      "purpose": "HTTP kernel, container, Eloquent, queues, validation, testing."
+    },
+    {
+      "name": "PostgreSQL",
+      "version": "17",
+      "purpose": "Primary datastore. Transactions, row locks, partial indexes, JSONB."
+    },
+    {
+      "name": "Redis",
+      "version": "7",
+      "purpose": "Cache, rate limiting, locks and queue backend in production."
+    },
+    {
+      "name": "Laravel Horizon",
+      "version": "5",
+      "purpose": "Queue supervision, retries and failed-job visibility."
+    },
+    {
+      "name": "Pest",
+      "version": "4",
+      "purpose": "Feature and unit testing with a readable, expressive API."
+    },
+    {
+      "name": "PHPStan",
+      "version": "2",
+      "purpose": "Static analysis at level 8 with Larastan extensions."
+    },
+    {
+      "name": "Docker Compose",
+      "version": "2",
+      "purpose": "Reproducible local environment for app, database, Redis and mail."
+    },
+    {
+      "name": "GitHub Actions",
+      "version": "—",
+      "purpose": "CI pipeline: static analysis, tests, migrations and image build."
+    }
+  ],
+  "architecture": {
+    "style": "Modular monolith",
+    "summary": "One deployable Laravel application with explicit module boundaries: Catalog, Inventory, Procurement, Identity, Reporting and Platform. Modules communicate through application services and domain events, never by reaching into each other's Eloquent models. The monolith is deliberate: transactions are local, refactoring is cheap and the operational surface stays small until scale proves otherwise.",
+    "layers": [
+      {
+        "name": "Interface",
+        "description": "HTTP controllers, form requests, API resources, console commands and queued jobs.",
+        "components": [
+          "Controllers",
+          "Requests",
+          "Resources",
+          "Commands",
+          "Jobs"
+        ]
+      },
+      {
+        "name": "Application",
+        "description": "Use-case orchestration. Transaction boundaries, authorization checks and event dispatch.",
+        "components": [
+          "Actions",
+          "Services",
+          "DTOs",
+          "Policies",
+          "Listeners"
+        ]
+      },
+      {
+        "name": "Domain",
+        "description": "Entities, value objects, invariants and repository contracts. Framework-free where practical.",
+        "components": [
+          "Models",
+          "Value objects",
+          "Enums",
+          "Exceptions",
+          "Contracts"
+        ]
+      },
+      {
+        "name": "Infrastructure",
+        "description": "Eloquent repositories, external supplier clients, mail, storage and cache adapters.",
+        "components": [
+          "Repositories",
+          "Clients",
+          "Adapters",
+          "Migrations",
+          "Seeders"
+        ]
+      }
+    ]
+  },
+  "milestones": [
+    {
+      "id": "project-bootstrap",
+      "order": 1,
+      "title": "Bootstrap the RetailOS repository",
+      "summary": "Create the repository, tooling and framework-free PHP domain skeleton.",
+      "description": "Establish the project before adding framework features: a clean repository, a documented local environment, strict static analysis and a test runner. The first domain code is plain PHP so the language is learned without framework magic.",
+      "stageSlug": "foundations",
+      "moduleSlugs": [
+        "modern-php",
+        "composer-ecosystem"
+      ],
+      "acceptanceCriteria": [
+        "A fresh clone can run the test suite with a single documented command.",
+        "PHPStan runs at level 8 with zero ignored errors in domain code.",
+        "The inventory domain has Pest tests covering Money, Quantity, SKU and stock invariants."
+      ],
+      "deliverables": [
+        "README with setup steps",
+        "composer.json with pinned tooling",
+        "tests/ domain suite"
+      ]
+    },
+    {
+      "id": "catalog-schema",
+      "order": 2,
+      "title": "Design the product catalog schema",
+      "summary": "Model products, variants, categories and supplier references with real constraints.",
+      "description": "Translate the catalog into a relational schema: stable identifiers, natural keys, soft deletion policy, category trees and supplier SKUs. Constraints belong in the database, not only in validation.",
+      "stageSlug": "database-api",
+      "moduleSlugs": [
+        "relational-database"
+      ],
+      "acceptanceCriteria": [
+        "Every table has a primary key, documented ownership and a deletion policy.",
+        "Unique constraints prevent duplicate SKUs within a tenant.",
+        "Migrations run forward and backward cleanly on an empty database."
+      ],
+      "deliverables": [
+        "Migration set",
+        "ER diagram",
+        "Schema documentation"
+      ]
+    },
+    {
+      "id": "inventory-schema",
+      "order": 3,
+      "title": "Build the stock ledger schema",
+      "summary": "Model stock as an append-only ledger with derived balances and reservations.",
+      "description": "Stock is not a single mutable number. Model movements as immutable facts, balances as a derived read model, and reservations with explicit expiry. This is the schema that every later concurrency decision depends on.",
+      "stageSlug": "database-api",
+      "moduleSlugs": [
+        "relational-database",
+        "transactions-concurrency"
+      ],
+      "acceptanceCriteria": [
+        "Stock movements are append-only and include a reason and source reference.",
+        "Balances are reproducible from movements with a single documented query.",
+        "Reservation expiry is represented explicitly, not inferred from deleted rows."
+      ],
+      "deliverables": [
+        "Ledger migrations",
+        "Balance query/view",
+        "Invariant tests"
+      ]
+    },
+    {
+      "id": "auth-orgs",
+      "order": 4,
+      "title": "Authentication and organisation tenancy",
+      "summary": "Add authenticated users, organisations and tenant scoping.",
+      "description": "Introduce identity and tenancy with a deliberate boundary: every tenant-owned record carries an organisation identifier, and every query is scoped by it. Authentication answers who; tenancy answers where.",
+      "stageSlug": "advanced-architecture",
+      "moduleSlugs": [
+        "authentication",
+        "multi-tenancy"
+      ],
+      "acceptanceCriteria": [
+        "Unauthenticated requests to protected routes return 401 consistently.",
+        "A user can belong to more than one organisation with distinct roles.",
+        "Cross-tenant reads are impossible through the application layer and covered by tests."
+      ],
+      "deliverables": [
+        "Auth endpoints",
+        "Organisation membership schema",
+        "Tenant scope tests"
+      ]
+    },
+    {
+      "id": "roles-permissions",
+      "order": 5,
+      "title": "Implement roles and permissions",
+      "summary": "Enforce authorisation at the policy boundary, not in controllers.",
+      "description": "Define roles for owner, admin, buyer, warehouse operator and viewer. Encode permissions as capabilities, map them to policies, and test the permission matrix as data rather than as scattered conditionals.",
+      "stageSlug": "advanced-architecture",
+      "moduleSlugs": [
+        "authorization"
+      ],
+      "acceptanceCriteria": [
+        "Policies gate every state-changing endpoint.",
+        "A parameterised test covers each role against each protected action.",
+        "Permission failures return 403 with a stable error code."
+      ],
+      "deliverables": [
+        "Roles/permissions migration",
+        "Policies",
+        "Matrix test suite"
+      ]
+    },
+    {
+      "id": "catalog-api",
+      "order": 6,
+      "title": "Ship the catalog API",
+      "summary": "Build paginated, filterable product and category endpoints.",
+      "description": "Implement the first real API surface: list, show, create and update products with validation, consistent error envelopes, pagination and eager-loaded relationships. No N+1 queries.",
+      "stageSlug": "database-api",
+      "moduleSlugs": [
+        "eloquent",
+        "rest-api-design"
+      ],
+      "acceptanceCriteria": [
+        "List endpoints support filtering, sorting and cursor or page pagination.",
+        "Query count is asserted in tests; no endpoint exceeds its budget.",
+        "API errors follow one documented envelope with stable codes."
+      ],
+      "deliverables": [
+        "Controllers and requests",
+        "API resources",
+        "Feature tests",
+        "OpenAPI notes"
+      ]
+    },
+    {
+      "id": "procurement-api",
+      "order": 7,
+      "title": "Build the purchase order API",
+      "summary": "Create, submit and receive purchase orders with domain invariants.",
+      "description": "Purchase orders move through draft, submitted, partially received, received and cancelled. Transitions are explicit domain operations, not arbitrary status updates from a controller.",
+      "stageSlug": "database-api",
+      "moduleSlugs": [
+        "eloquent",
+        "rest-api-design",
+        "transactions-concurrency"
+      ],
+      "acceptanceCriteria": [
+        "Only legal state transitions are possible; illegal ones throw domain exceptions.",
+        "Order totals are computed from line items in one place.",
+        "Submitting an order and reserving stock happen in one transaction."
+      ],
+      "deliverables": [
+        "Purchase order endpoints",
+        "State transition tests",
+        "Domain exceptions"
+      ]
+    },
+    {
+      "id": "stock-reservations",
+      "order": 8,
+      "title": "Make stock reservations concurrency-safe",
+      "summary": "Prevent overselling under concurrent requests using explicit locking.",
+      "description": "Reserve stock with row-level locks or optimistic versioning, prove the behaviour with parallel tests, and document the isolation level and retry policy. This milestone is about correctness under contention.",
+      "stageSlug": "advanced-architecture",
+      "moduleSlugs": [
+        "transactions-concurrency",
+        "queues"
+      ],
+      "acceptanceCriteria": [
+        "Two concurrent reservations for the last unit cannot both succeed.",
+        "Deadlocks are retried with bounded backoff and observable metrics.",
+        "A load test demonstrates the invariant under at least 20 concurrent workers."
+      ],
+      "deliverables": [
+        "Reservation service",
+        "Concurrency tests",
+        "Runbook note on lock ordering"
+      ]
+    },
+    {
+      "id": "audit-log",
+      "order": 9,
+      "title": "Add an audit log",
+      "summary": "Record who changed what, when and from where.",
+      "description": "Append-only audit records for sensitive actions: stock adjustments, order transitions, permission changes and supplier configuration. Audit writing must not be silently skipped on failure.",
+      "stageSlug": "advanced-architecture",
+      "moduleSlugs": [
+        "events",
+        "observability"
+      ],
+      "acceptanceCriteria": [
+        "Sensitive mutations produce an audit record with actor, tenant and correlation ID.",
+        "Audit records cannot be updated or deleted through the application.",
+        "Audit writes are covered by tests including failure behaviour."
+      ],
+      "deliverables": [
+        "Audit table and writer",
+        "Event listeners",
+        "Retention policy"
+      ]
+    },
+    {
+      "id": "notifications",
+      "order": 10,
+      "title": "Notify operators asynchronously",
+      "summary": "Send email and in-app notifications through queued jobs.",
+      "description": "Move notification work off the request path. Use queued jobs with retries, idempotency keys and a dead-letter path. Notifications are a product feature and an operational signal.",
+      "stageSlug": "advanced-architecture",
+      "moduleSlugs": [
+        "queues",
+        "events"
+      ],
+      "acceptanceCriteria": [
+        "No HTTP request sends mail synchronously.",
+        "Failed notifications retry with backoff and surface in Horizon.",
+        "Duplicate events do not produce duplicate notifications."
+      ],
+      "deliverables": [
+        "Notification classes",
+        "Queued listeners",
+        "Retry/failure tests"
+      ]
+    },
+    {
+      "id": "goods-receiving",
+      "order": 11,
+      "title": "Implement goods receiving",
+      "summary": "Receive stock against purchase order lines with partial deliveries.",
+      "description": "Receiving is where procurement meets the ledger. Support partial receipts, over-receipt policy, discrepancy reasons and a single transaction that updates order state and posts stock movements.",
+      "stageSlug": "database-api",
+      "moduleSlugs": [
+        "transactions-concurrency",
+        "eloquent"
+      ],
+      "acceptanceCriteria": [
+        "Partial and over-receipts follow the documented policy.",
+        "A receipt updates order lines, order status and stock in one transaction.",
+        "Discrepancies require a reason and appear in reporting."
+      ],
+      "deliverables": [
+        "Receiving endpoint",
+        "Receipt schema",
+        "Discrepancy report query"
+      ]
+    },
+    {
+      "id": "procurement-integrations",
+      "order": 12,
+      "title": "Integrate with supplier systems",
+      "summary": "Pull supplier catalogues and push purchase orders over unreliable networks.",
+      "description": "Build an anti-corruption layer around supplier APIs. Handle timeouts, partial failures, rate limits and schema drift. Persist raw payloads for replay and reconciliation.",
+      "stageSlug": "distributed-systems",
+      "moduleSlugs": [
+        "caching-integrations",
+        "distributed-reliability"
+      ],
+      "acceptanceCriteria": [
+        "Supplier responses are validated before entering the domain.",
+        "Transient failures retry; permanent failures are quarantined with context.",
+        "Raw payloads are stored for audit and replay."
+      ],
+      "deliverables": [
+        "Supplier client",
+        "DTO mapping layer",
+        "Replay command"
+      ]
+    },
+    {
+      "id": "modular-monolith",
+      "order": 13,
+      "title": "Enforce module boundaries",
+      "summary": "Turn the modular monolith from a diagram into an enforced structure.",
+      "description": "Organise code by module, define public contracts and add an architectural test that fails when one module reaches into another's internals.",
+      "stageSlug": "advanced-architecture",
+      "moduleSlugs": [
+        "domain-architecture"
+      ],
+      "acceptanceCriteria": [
+        "Each module exposes a small public surface; internals are not imported across modules.",
+        "Architecture tests fail on boundary violations.",
+        "Cross-module workflows use application services or domain events."
+      ],
+      "deliverables": [
+        "Module directory structure",
+        "Contract interfaces",
+        "Architecture test"
+      ]
+    },
+    {
+      "id": "quality-gates",
+      "order": 14,
+      "title": "Install quality gates in CI",
+      "summary": "Make the pipeline the definition of done.",
+      "description": "Add static analysis, formatting, unit and feature tests, migration checks and a coverage floor to CI. A pull request that fails a gate cannot merge.",
+      "stageSlug": "testing-production",
+      "moduleSlugs": [
+        "testing",
+        "deployment"
+      ],
+      "acceptanceCriteria": [
+        "CI runs on every pull request and blocks merge on failure.",
+        "PHPStan level 8, Pint, Pest and migration checks are all required.",
+        "The suite finishes within a documented time budget."
+      ],
+      "deliverables": [
+        "GitHub Actions workflow",
+        "Makefile targets",
+        "Branch protection notes"
+      ]
+    },
+    {
+      "id": "security-hardening",
+      "order": 15,
+      "title": "Harden the application surface",
+      "summary": "Address the OWASP risks that actually apply to RetailOS.",
+      "description": "Review authentication, authorization, mass assignment, injection, SSRF, file uploads, rate limiting and secret handling. Record accepted risks explicitly.",
+      "stageSlug": "testing-production",
+      "moduleSlugs": [
+        "security",
+        "authorization"
+      ],
+      "acceptanceCriteria": [
+        "Every state-changing route is authorized and rate limited where appropriate.",
+        "Mass assignment is restricted by explicit validated DTOs.",
+        "Secrets are never committed; configuration fails fast when missing."
+      ],
+      "deliverables": [
+        "Security checklist",
+        "Threat model",
+        "Hardening commits"
+      ]
+    },
+    {
+      "id": "reporting",
+      "order": 16,
+      "title": "Build operational reporting",
+      "summary": "Deliver stock valuation, reorder suggestions and procurement spend.",
+      "description": "Reporting queries are read models. Design indexes for them, avoid loading whole tables into PHP, and make the cost of each report explicit.",
+      "stageSlug": "database-api",
+      "moduleSlugs": [
+        "performance",
+        "relational-database"
+      ],
+      "acceptanceCriteria": [
+        "Reports use aggregate SQL, not PHP-side aggregation.",
+        "Every report has an EXPLAIN plan reviewed for sequential scans.",
+        "Large reports are exportable without exhausting memory."
+      ],
+      "deliverables": [
+        "Report queries",
+        "Indexes",
+        "Export endpoint"
+      ]
+    },
+    {
+      "id": "deployment",
+      "order": 17,
+      "title": "Deploy to a production-like environment",
+      "summary": "Containerise the app and document a repeatable deployment.",
+      "description": "Build an immutable image, run migrations safely, configure workers and health checks, and write a rollback procedure. Deployment is a product feature.",
+      "stageSlug": "testing-production",
+      "moduleSlugs": [
+        "deployment"
+      ],
+      "acceptanceCriteria": [
+        "A tagged commit deploys without manual file edits.",
+        "Migrations are backward compatible for one release window.",
+        "Health, readiness and worker checks are monitored."
+      ],
+      "deliverables": [
+        "Dockerfile",
+        "Compose/production config",
+        "Deployment runbook"
+      ]
+    },
+    {
+      "id": "multi-tenant-hardening",
+      "order": 18,
+      "title": "Harden multi-tenant isolation",
+      "summary": "Prove that tenants cannot see or affect each other's data.",
+      "description": "Review every query path, add database-level protections where possible, and build a regression suite that attempts cross-tenant access for each resource.",
+      "stageSlug": "testing-production",
+      "moduleSlugs": [
+        "multi-tenancy",
+        "security"
+      ],
+      "acceptanceCriteria": [
+        "Every tenant-owned table has an organisation constraint or policy.",
+        "Cross-tenant access tests cover reads, writes and deletes.",
+        "Background jobs restore tenant context explicitly."
+      ],
+      "deliverables": [
+        "Tenant isolation test suite",
+        "Scope audit",
+        "Job context helper"
+      ]
+    },
+    {
+      "id": "idempotent-procurement",
+      "order": 19,
+      "title": "Make procurement idempotent",
+      "summary": "Survive retries and duplicate supplier callbacks without double-ordering.",
+      "description": "Introduce idempotency keys for order submission and supplier webhooks, deduplicate events, and store processed message IDs with a retention window.",
+      "stageSlug": "distributed-systems",
+      "moduleSlugs": [
+        "distributed-reliability",
+        "queues"
+      ],
+      "acceptanceCriteria": [
+        "Replaying the same submission returns the original result.",
+        "Duplicate webhooks are ignored and recorded.",
+        "Idempotency records have a documented retention policy."
+      ],
+      "deliverables": [
+        "Idempotency middleware",
+        "Processed-message store",
+        "Replay tests"
+      ]
+    },
+    {
+      "id": "analytics-scale",
+      "order": 20,
+      "title": "Scale reporting and analytics",
+      "summary": "Move heavy reads off the transactional path.",
+      "description": "Introduce read replicas, materialised views or a warehouse boundary for analytics. Keep the transactional database fast under reporting load.",
+      "stageSlug": "distributed-systems",
+      "moduleSlugs": [
+        "performance",
+        "caching-integrations"
+      ],
+      "acceptanceCriteria": [
+        "Analytical queries do not run against the primary during peak traffic.",
+        "Refresh strategy and staleness budget are documented.",
+        "Benchmarks show the transactional p95 is unaffected."
+      ],
+      "deliverables": [
+        "Read model",
+        "Refresh job",
+        "Benchmark results"
+      ]
+    },
+    {
+      "id": "observability",
+      "order": 21,
+      "title": "Instrument the system",
+      "summary": "Logs, metrics and traces that answer real operational questions.",
+      "description": "Add structured logs with correlation IDs, request and queue metrics, and traces across the request boundary. Define the alerts you would actually page on.",
+      "stageSlug": "testing-production",
+      "moduleSlugs": [
+        "observability"
+      ],
+      "acceptanceCriteria": [
+        "Every request and job carries a correlation ID into logs.",
+        "Dashboards cover latency, error rate, queue depth and failed jobs.",
+        "At least three alerts have documented thresholds and runbooks."
+      ],
+      "deliverables": [
+        "Structured logging config",
+        "Metrics/dashboard definitions",
+        "Alert runbooks"
+      ]
+    },
+    {
+      "id": "production-hardening",
+      "order": 22,
+      "title": "Run a production readiness review",
+      "summary": "Audit the system against a real launch checklist.",
+      "description": "Review backups and restore drills, failure modes, rate limits, data retention, on-call ownership and rollback. Fix the gaps you find rather than documenting them away.",
+      "stageSlug": "final-project",
+      "moduleSlugs": [
+        "production-hardening",
+        "observability",
+        "security"
+      ],
+      "acceptanceCriteria": [
+        "A restore from backup has been performed and timed.",
+        "Known single points of failure are listed with mitigation or accepted risk.",
+        "The on-call runbook covers the top five failure scenarios."
+      ],
+      "deliverables": [
+        "Readiness review",
+        "Restore drill notes",
+        "On-call runbook"
+      ]
+    },
+    {
+      "id": "capstone",
+      "order": 23,
+      "title": "Ship the RetailOS capstone",
+      "summary": "Deliver the complete platform with documentation and a demo.",
+      "description": "Finish the product: a working deployment, seeded demo data, end-to-end procurement and inventory flows, documentation, ADRs and a recorded walkthrough explaining the architecture and its trade-offs.",
+      "stageSlug": "final-project",
+      "moduleSlugs": [
+        "final-assessment",
+        "production-hardening"
+      ],
+      "acceptanceCriteria": [
+        "A new user can complete a procurement-to-receipt flow in the deployed system.",
+        "The repository contains an architecture overview, ADR log and runbook.",
+        "You can defend every major technical decision in a 30-minute review."
+      ],
+      "deliverables": [
+        "Deployed application",
+        "Demo dataset",
+        "Architecture documentation",
+        "Recorded walkthrough"
+      ]
+    }
+  ],
+  "adrTemplates": [
+    {
+      "id": "adr-001",
+      "title": "Data isolation strategy for multi-tenancy",
+      "question": "Do we use a shared schema with tenant columns, schema-per-tenant, or database-per-tenant?",
+      "contextHint": "Consider number of tenants, isolation requirements, operational cost, migration complexity and noisy-neighbour risk.",
+      "decisionHint": "State the strategy, the enforcement mechanism and what is explicitly out of scope.",
+      "consequencesHint": "What becomes easier? What becomes harder? What failure mode do we accept?",
+      "alternativesHint": "List the rejected options and the reason each was insufficient."
+    },
+    {
+      "id": "adr-002",
+      "title": "Stock reservation concurrency model",
+      "question": "How do we prevent overselling when multiple requests reserve the same stock?",
+      "contextHint": "Expected concurrency, transaction length, deadlock risk, retry budget and user-visible behaviour.",
+      "decisionHint": "Choose row locks, optimistic versioning or a queue-serialised approach, with the exact isolation level.",
+      "consequencesHint": "Throughput impact, retry behaviour, monitoring needs and failure modes.",
+      "alternativesHint": "Compare the alternatives you tested, including measured results if available."
+    },
+    {
+      "id": "adr-003",
+      "title": "Module boundaries in the monolith",
+      "question": "Where are the seams between Catalog, Inventory, Procurement and Identity?",
+      "contextHint": "Team structure, change frequency, transaction needs and the cost of a future extraction.",
+      "decisionHint": "Define each module's public contract and what other modules may not import.",
+      "consequencesHint": "Enforcement mechanism, duplication accepted, and how boundaries will be tested.",
+      "alternativesHint": "Why not microservices now? Why not one flat app namespace?"
+    },
+    {
+      "id": "adr-004",
+      "title": "Idempotency and retry strategy",
+      "question": "How do we make purchase order submission and supplier webhooks safe to retry?",
+      "contextHint": "Client retry behaviour, at-least-once delivery, duplicate cost and storage retention.",
+      "decisionHint": "Specify the idempotency key, storage, response replay and conflict behaviour.",
+      "consequencesHint": "Storage growth, cleanup policy, clock skew and edge cases.",
+      "alternativesHint": "Why not rely on database unique constraints alone?"
+    },
+    {
+      "id": "adr-005",
+      "title": "Reporting and read scaling",
+      "question": "Where do heavy reports run, and how fresh must their data be?",
+      "contextHint": "Report frequency, data volume, acceptable staleness and impact on transactional p95.",
+      "decisionHint": "Choose replicas, materialised views or a warehouse boundary, with a refresh schedule.",
+      "consequencesHint": "Staleness budget, operational complexity, cost and failure handling.",
+      "alternativesHint": "Why not run reports directly against the primary with indexes?"
+    }
+  ]
+}

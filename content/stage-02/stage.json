@@ -1,0 +1,22 @@
+{
+  "number": 2,
+  "slug": "database-api",
+  "title": "Database and API Engineering",
+  "shortTitle": "Data & API",
+  "tagline": "Design schemas, queries and HTTP contracts that survive real traffic and real change.",
+  "description": "The database is where backend correctness is won or lost. This stage covers PostgreSQL modelling, integrity, indexing and query plans, then builds professional API layers with Eloquent, Sanctum, policies, resources and versioning.",
+  "outcomes": [
+    "Model normalized PostgreSQL schemas with constraints that make invalid states unrepresentable.",
+    "Read query plans and design indexes for the access paths RetailOS actually uses.",
+    "Implement token authentication and tenancy-aware authorization.",
+    "Design stable REST contracts with pagination, filtering and explicit error semantics."
+  ],
+  "estimatedWeeks": 4,
+  "moduleSlugs": [
+    "relational-database",
+    "eloquent",
+    "authentication",
+    "authorization",
+    "rest-api-design"
+  ]
+}

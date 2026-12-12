@@ -1,0 +1,189 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+RetailOS serves several retail operators from one deployment. A support engineer at one operator reported seeing a supplier that belonged to another. The cause was a report endpoint that joined the supplier table without a tenant condition. The data was paginated, so the leak was small, but it was a leak.
+
+This lab builds the regression suite that would have caught it, and then hardens the paths that the suite exposes: HTTP, nested resources, exports, search and background jobs.
+
+## The isolation contract
+
+For every tenant-owned resource, the following must hold:
+
+- A user of tenant A cannot read, update or delete a resource of tenant B, through any route or job.
+- A user cannot create a resource in another tenant by supplying an organisation ID.
+- A nested resource cannot be reached by combining a valid parent ID from tenant A with a child ID from tenant B.
+- A list, search or export cannot be widened by a parameter to include another tenant.
+- A queued job without tenant context fails rather than reading the first matching row.
+
+Write these as tests before fixing anything. The suite is the definition of done.
+
+## Requirements
+
+1. A shared test helper creates two tenants, users in each, and one resource per tenant for every model.
+2. A parameterised suite attempts every cross-tenant operation: read, list, update, delete, nested, export, search.
+3. Every attempt must fail without leaking existence or data. Prefer 404 for tenant-owned resources.
+4. Fixes use policies, scopes and explicit service-level tenant context, not per-controller conditionals.
+5. Background jobs receive a tenant ID and restore context; a missing context throws.
+6. A database-level backstop is added where practical, such as a composite foreign key or RLS on the highest-risk tables.
+7. The suite runs in CI and is fast enough not to be skipped.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Enumerate tenant-owned models">
+    Product, category, supplier, purchase order, receipt, stock movement, reservation, role assignment, audit record. Write the list down; the suite is only as complete as the list.
+  </Step>
+  <Step title="Build the fixtures">
+    Create a helper that returns two isolated tenants with users and resources. Keep it small and explicit so a new model is easy to add.
+  </Step>
+  <Step title="Write the attack suite">
+    For each model and each operation, attempt cross-tenant access. Assert the status, the absence of data and the unchanged state. Do not stop at reads.
+  </Step>
+  <Step title="Fix reads and lists">
+    Add the tenant scope to queries and the policy to the endpoint. Ensure eager-loaded relationships are also constrained; a scoped parent can still eager-load an unscoped child.
+  </Step>
+  <Step title="Fix writes and deletes">
+    Authorize against the loaded resource, not just the route. Use form requests for validation and policies for permission. Reject organisation fields from input.
+  </Step>
+  <Step title="Fix nested resources">
+    Resolve the child through the parent relationship, not by global ID. `$order->lines()->findOrFail($lineId)` is scoped by the parent; `OrderLine::findOrFail($lineId)` is not.
+  </Step>
+  <Step title="Fix jobs and exports">
+    Pass tenant context explicitly, restore it in the job, and fail closed. Scope export queries by the same tenant context. Test the job with the wrong tenant and assert it cannot read.
+  </Step>
+  <Step title="Add the database backstop">
+    Add a composite foreign key or RLS to the inventory tables. Verify with a raw query that a cross-tenant reference is rejected.
+  </Step>
+  <Step title="Keep it in CI">
+    Make the suite part of the required checks. If it is slow, parallelise it; do not tag it "manual" and forget it.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- The suite covers every tenant-owned model and every operation, including nested and background paths.
+- Every cross-tenant attempt fails and leaves state unchanged.
+- A missing tenant context in a job throws; it never falls back to a global query.
+- An export cannot be widened by a parameter.
+- The database rejects a cross-tenant foreign key reference.
+- The suite runs in CI on every pull request.
+
+## Testing
+
+```php title="tests/Feature/Tenancy/TenantIsolationSuiteTest.php"
+it('blocks cross-tenant access for every model and operation', function (
+    string $model,
+    string $operation,
+    string $method,
+    string $path,
+) {
+    [$tenantA, $userA] = tenantWithUser();
+    [$tenantB] = tenantWithUser();
+    $resource = resourceFor($model, $tenantB);
+
+    $response = $this->actingAs($userA)->json($method, str_replace('{id}', $resource->id, $path));
+
+    expect($response->status())->toBeIn([403, 404])
+        ->and($resource->fresh())->not->toBeNull();
+})->with(tenantAttackMatrix());
+```
+
+```php title="A job that fails closed"
+it('refuses to run without tenant context', function () {
+    $receipt = Receipt::factory()->create();
+
+    $job = new SyncSupplierReceipt($receipt->id, tenantId: null);
+
+    expect(fn () => $job->handle(app(SupplierGateway::class)))
+        ->toThrow(MissingTenantContext::class);
+});
+```
+
+```php title="Nested resource scoping"
+it('cannot reach a line through another tenant order', function () {
+    [$tenantA, $userA] = tenantWithUser();
+    [$tenantB] = tenantWithUser();
+
+    $orderA = PurchaseOrder::factory()->for($tenantA)->create();
+    $lineB = OrderLine::factory()->for(PurchaseOrder::factory()->for($tenantB))->create();
+
+    $this->actingAs($userA)
+        ->getJson("/api/v1/purchase-orders/{$orderA->id}/lines/{$lineB->id}")
+        ->assertNotFound();
+});
+```
+
+<Callout variant="insight" title="Test the negative space">
+  A passing cross-tenant test must assert that no data was returned and no state changed. A 200 with an empty body is still a leak if it confirms the resource exists or if the resource was mutated. Assert the response body and the database.
+</Callout>
+
+## Progressive hints
+
+<Hint title="Hint 1 — The matrix is the deliverable">
+  Do not hand-write one test per route. Generate a matrix of model, operation, method and path, and iterate. Adding a model becomes one row, not twenty tests.
+</Hint>
+
+<Hint title="Hint 2 — Eager loading can leak">
+  A scoped parent query can eager-load a child by ID without a tenant condition. Scope the relationship or add a global scope to the child model. Test the serialized payload, not just the parent query.
+</Hint>
+
+<Hint title="Hint 3 — RLS session context">
+  If you use row-level security, set the tenant with `SET LOCAL app.tenant_id = ...` inside the transaction. A connection pool can otherwise leak the previous tenant's setting to the next request.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Application scopes + policies", strengths: "Flexible, testable, good errors", costs: "One missed scope is a breach", useWhen: "Every tenant-owned query, always" },
+    { approach: "Global scopes", strengths: "Applies automatically; hard to forget", costs: "Can surprise; needs an explicit bypass for admin", useWhen: "Models that are always tenant-owned" },
+    { approach: "Row-level security", strengths: "Database-enforced; survives application bugs", costs: "Session management; debugging complexity", useWhen: "High-risk tables and strict isolation" },
+    { approach: "Schema per tenant", strengths: "Strong logical isolation; per-tenant restore", costs: "Migration fan-out; connection management", useWhen: "Few large tenants with strict requirements" },
+  ]}
+/>
+
+## Common mistakes
+
+- Testing only reads and assuming writes are safe.
+- Scoping the parent but not the eager-loaded child.
+- Accepting an organisation ID from the request body.
+- Jobs that query globally when context is missing.
+- Exports that build SQL from user input or ignore the tenant scope.
+- A suite that runs only manually and is never part of CI.
+- Assuming 403 is always better than 404; for tenant data, 404 avoids confirming existence.
+
+## Submission
+
+Save the PR link with the attack matrix and the results. In the reflection, identify the path that was hardest to secure and why. If you accepted residual risk, state it explicitly.
+
+<Challenge
+  title="Prove isolation under concurrency"
+  deliverables={[
+    "A test that interleaves two tenants' requests against shared resources.",
+    "A test that runs two jobs for different tenants concurrently and asserts no context bleed.",
+    "A note on how connection pooling interacts with session-level tenant context.",
+    "A fix for any bleed you find.",
+  ]}
+>
+  Isolation bugs often appear only under concurrency, when a shared connection or a cached context leaks between requests. Run two tenants' work concurrently, including jobs, and prove that context never crosses. If it does, document the mechanism and fix it.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Tenant isolation must be proven for reads, writes, deletes, nested resources, exports and jobs.",
+    "A matrix-driven suite scales better than hand-written per-route tests.",
+    "Scope the relationship, not just the parent query.",
+    "Jobs must restore tenant context and fail closed without it.",
+    "Database constraints and RLS are backstops, not replacements for policies.",
+    "Run the suite in CI; isolation that is tested manually is isolation that will regress.",
+  ]}
+/>

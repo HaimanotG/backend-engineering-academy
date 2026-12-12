@@ -1,0 +1,96 @@
+{
+  "code": "Module 08",
+  "number": 8,
+  "stageSlug": "database-api",
+  "slug": "authorization",
+  "title": "Authorization and Access Control",
+  "summary": "Policies, gates and capability models that answer what an authenticated actor may do — across tenants.",
+  "description": "Authorization is a domain concern, not a middleware afterthought. This module covers Laravel's gate and policy system, role and permission modelling, tenant-aware checks, and the test matrix required to trust an access-control layer.",
+  "level": "intermediate",
+  "estimatedHours": 8,
+  "status": "outline",
+  "prerequisites": [
+    "Module 07 — Authentication and Identity"
+  ],
+  "requiredAssessmentId": "stage-2-assessment",
+  "objectives": [
+    "Model authorization decisions with policies, gates and abilities.",
+    "Choose between roles, permissions and attribute-based rules.",
+    "Enforce tenant boundaries in every authorization path.",
+    "Build a regression suite for access-control decisions."
+  ],
+  "topics": [
+    "Gates and policies",
+    "Ability naming",
+    "Roles versus permissions",
+    "Team and tenant scoping",
+    "Policy auto-discovery",
+    "Resource-level checks",
+    "Authorization testing"
+  ],
+  "lessons": [
+    {
+      "id": "m08-l01",
+      "slug": "gates-policies",
+      "title": "Gates and Policies",
+      "summary": "Use the right authorization primitive for global versus model-specific decisions.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Write gates for cross-cutting checks and policies for models.",
+        "Use before() hooks and deniesWithResponse deliberately.",
+        "Avoid authorization logic hidden in controllers or views."
+      ]
+    },
+    {
+      "id": "m08-l02",
+      "slug": "roles-permissions",
+      "title": "Roles, Permissions and Capability Models",
+      "summary": "Design a permission model that survives product growth.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Compare static roles, granular permissions and hybrid models.",
+        "Model organization-scoped assignments.",
+        "Avoid role explosion and implicit superuser behavior."
+      ]
+    },
+    {
+      "id": "m08-l03",
+      "slug": "tenant-authorization",
+      "title": "Tenant-Aware Authorization",
+      "summary": "Ensure a valid user in the wrong tenant is still unauthorized.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Combine tenant membership with resource ownership.",
+        "Prevent policy checks that ignore tenant context.",
+        "Handle platform administrators without bypassing audit trails."
+      ]
+    },
+    {
+      "id": "m08-l04",
+      "slug": "authorization-testing",
+      "title": "Testing Authorization Boundaries",
+      "summary": "Prove that every denied path stays denied as the product evolves.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Build a role-by-endpoint test matrix.",
+        "Test cross-tenant access explicitly.",
+        "Use policy unit tests for complex rules."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-3"
+  ],
+  "assessmentId": "stage-2-assessment",
+  "milestoneIds": [
+    "roles-permissions"
+  ]
+}

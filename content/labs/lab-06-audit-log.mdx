@@ -1,0 +1,176 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+RetailOS has an audit requirement: for every stock adjustment, order transition and permission change, the system must record who did it, when, from where and why. The first implementation wrote audit rows in the same `try` block as the business change, and wrapped everything in a transaction. It looked correct. Then a failed notification rolled back the transaction after the audit row had been written, and the audit trail claimed a change had happened that never did.
+
+This lab separates facts from side effects and builds an append-only audit log that survives failures and cannot be edited.
+
+## Domain events versus audit records
+
+<Callout variant="note" title="Two different things">
+  A domain event says "this happened" and is used to trigger other behaviour. An audit record is evidence that it happened and must be immutable, queryable and retained. They often share a source, but they have different lifecycles and different failure semantics. Do not use the event bus as the audit store.
+</Callout>
+
+## Requirements
+
+1. Sensitive operations record an audit entry: stock adjustment, purchase order transition, role change, supplier configuration change, tenant settings change.
+2. The audit entry includes actor, tenant, action, resource type and ID, before/after values where safe, correlation ID and timestamp.
+3. Audit writes are part of the same transaction as the state change, so evidence cannot diverge from reality.
+4. Audit rows are append-only: no update or delete path through the application. Enforce with database permissions where possible.
+5. Side effects (notifications, integrations) are dispatched after commit and are not part of the audit transaction.
+6. A failed side effect does not roll back the business change or the audit record.
+7. Audit records are queryable by resource, actor, tenant and time range, with an index that supports those queries.
+8. A retention policy exists and is documented.
+
+## Step-by-step
+
+<Steps>
+  <Step title="List the auditable actions">
+    Be specific. "Updated order" is not an action. "Submitted purchase order", "adjusted stock with reason", "changed role from buyer to admin" are. The specificity is what makes the audit useful later.
+  </Step>
+  <Step title="Define the record shape">
+    Choose columns deliberately: `id`, `tenant_id`, `actor_id`, `action`, `resource_type`, `resource_id`, `before`, `after`, `reason`, `correlation_id`, `ip`, `created_at`. Use JSONB for before/after with a documented schema.
+  </Step>
+  <Step title="Write inside the transaction">
+    The audit insert must commit or roll back with the state change. If the business change succeeds and the audit insert fails, the whole operation should fail. Evidence is not optional.
+  </Step>
+  <Step title="Publish events after commit">
+    Domain events that trigger notifications or integrations are dispatched after commit. If one fails, retry it; do not roll back the change that already happened.
+  </Step>
+  <Step title="Make it append-only">
+    Revoke `UPDATE` and `DELETE` on the audit table from the application role. Provide an archival job that moves old rows to cold storage, with its own audit trail.
+  </Step>
+  <Step title="Index for the questions">
+    Common queries: by resource, by actor, by tenant and time range, by correlation ID. Add composite indexes that match those access patterns, not one index per column.
+  </Step>
+  <Step title="Expose it carefully">
+    An audit viewer is a read model. It must itself be tenant-scoped and must not allow editing. Show before/after diffs, not raw JSON, where possible.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- A stock adjustment creates exactly one audit row in the same transaction.
+- If the audit insert fails, the adjustment fails; no state change without evidence.
+- A failed notification does not roll back the adjustment or the audit row.
+- The application cannot update or delete an audit row.
+- Audit queries by resource and by correlation ID use an index.
+- The retention policy is documented and tested.
+- The audit viewer is tenant-scoped and read-only.
+
+## Testing
+
+```php title="tests/Feature/AuditLogTest.php"
+it('records an audit entry with the state change', function () {
+    $user = actingAsBuyer();
+    $product = Product::factory()->for($user->organisation)->create(['available_quantity' => 10]);
+
+    $this->postJson("/api/v1/products/{$product->id}/adjustments", [
+        'delta' => -3,
+        'reason' => 'damaged in transit',
+    ])->assertCreated();
+
+    $this->assertDatabaseHas('audit_log', [
+        'tenant_id' => $user->organisation_id,
+        'actor_id' => $user->id,
+        'action' => 'stock.adjusted',
+        'resource_id' => $product->id,
+    ]);
+});
+
+it('rolls back the change when the audit write fails', function () {
+    AuditLog::creating(fn () => throw new RuntimeException('audit unavailable'));
+
+    $product = Product::factory()->create(['available_quantity' => 10]);
+
+    expect(fn () => app(AdjustStock::class)->handle($product, -3, 'damaged'))
+        ->toThrow(RuntimeException::class);
+
+    expect($product->fresh()->available_quantity)->toBe(10)
+        ->and(AuditLog::query()->count())->toBe(0);
+});
+```
+
+```php title="A side effect does not roll back evidence"
+it('keeps the audit row when the notification fails', function () {
+    Notification::shouldFail();
+
+    $this->postJson("/api/v1/purchase-orders/{$order->id}/submit")->assertAccepted();
+
+    expect(AuditLog::query()->where('action', 'purchase_order.submitted')->exists())->toBeTrue();
+});
+```
+
+<Callout variant="danger" title="Never write audit rows in a separate transaction">
+  If the audit write commits independently, a later rollback leaves a record of a change that did not happen. If it fails independently, a real change has no evidence. Both outcomes are worse than failing the operation.
+</Callout>
+
+## Progressive hints
+
+<Hint title="Hint 1 — What goes in before/after?">
+  Only fields that matter for the action, and never secrets or full payloads. A role change needs the old and new role; a stock adjustment needs the delta and resulting balance. Redact personal data according to your retention policy.
+</Hint>
+
+<Hint title="Hint 2 — How do I make a table append-only?">
+  Revoke update and delete privileges from the application role. Optionally add a trigger that raises on update or delete. Application-level discipline is not enough for an audit requirement.
+</Hint>
+
+<Hint title="Hint 3 — Events versus audit writes">
+  Write the audit row synchronously in the transaction. Publish the event after commit for listeners. If you must publish an event from within the transaction, use an outbox so it is not lost on rollback.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Audit in the same transaction", strengths: "Evidence and state cannot diverge", costs: "Audit failures block the operation; write amplification", useWhen: "Any action with an audit requirement" },
+    { approach: "Audit asynchronously", strengths: "No latency impact on writes", costs: "Can lose evidence; ordering issues; eventual gaps", useWhen: "Low-risk analytics events, never compliance audit" },
+    { approach: "Event sourcing", strengths: "Complete history; replayable", costs: "Major architectural change; projections and migrations", useWhen: "The domain genuinely needs full history as the source of truth" },
+    { approach: "Database triggers", strengths: "Cannot be bypassed by application code", costs: "Hidden logic; harder to test; limited context", useWhen: "A backstop for critical tables" },
+  ]}
+/>
+
+## Common mistakes
+
+- Auditing after commit, so a failed audit leaves no evidence.
+- Auditing before commit, then rolling back the state change and keeping the audit row.
+- Storing the whole model as JSON and calling it context. It is noise, not evidence.
+- Allowing the application role to update or delete audit rows.
+- Forgetting the tenant and correlation ID, making the record unqueryable in an incident.
+- Treating a domain event as an audit record. Events are transient; audit records are durable.
+
+## Submission
+
+Save the PR link and include the audit table schema and an example query you would run during an incident. In the reflection, explain the difference between an event that failed and a change that failed, and how your design keeps them distinct.
+
+<Challenge
+  title="Build a tamper-evident audit chain"
+  deliverables={[
+    "A hash chain over audit rows, where each row includes the previous row's hash.",
+    "A verification command that detects a modified or missing row.",
+    "A documented key management and backup strategy for the chain.",
+    "A note on the performance cost and why it is acceptable for this table.",
+  ]}
+>
+  For a stricter audit requirement, make the log tamper-evident. Each row stores a hash of its content and the previous row's hash. Provide a verification command and explain what an attacker would need to do to rewrite history undetected.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Domain events trigger behaviour; audit records provide evidence. They are not the same.",
+    "Audit writes belong in the same transaction as the state change.",
+    "Side effects are dispatched after commit and must not roll back evidence.",
+    "Append-only means the application role cannot update or delete.",
+    "Index for the questions operators actually ask: resource, actor, tenant, correlation.",
+    "Retention is part of the design; an audit log that grows forever is an operational problem.",
+  ]}
+/>

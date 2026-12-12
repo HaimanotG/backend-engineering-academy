@@ -1,0 +1,118 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Model the domain, not the screens
+
+A schema is a set of promises about what data can exist. Screens change; invariants persist. The goal is a model where invalid states are hard to represent and the important rules are enforced by the database as well as the application.
+
+## Keys
+
+Every table needs a primary key. Two common choices:
+
+- **Surrogate keys** (auto-increment or UUID) are stable and independent of business data.
+- **Natural keys** (SKU, email) are meaningful but can change and are often wider.
+
+A practical default is a surrogate primary key plus a unique constraint on the natural key. That gives stable references and still prevents duplicates.
+
+```sql
+CREATE TABLE products (
+    id uuid PRIMARY KEY,
+    organisation_id uuid NOT NULL REFERENCES organisations(id),
+    sku text NOT NULL,
+    name text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (organisation_id, sku)
+);
+```
+
+The composite unique constraint is doing real work: SKUs are unique within a tenant, not globally.
+
+## Constraints are not optional
+
+Application validation is a UX feature. The database is the last line of defence. If a row is invalid, the schema should reject it.
+
+- `NOT NULL` for required attributes.
+- `CHECK` for ranges and invariants (`quantity >= 0`).
+- `FOREIGN KEY` for referential integrity, with an explicit delete policy.
+- `UNIQUE` for natural keys and idempotency keys.
+
+<Callout variant="warning" title="Cascades need a policy">
+  `ON DELETE CASCADE` is convenient and dangerous. Deleting a tenant should not silently delete an audit trail. Decide per relationship: restrict, cascade, or soft-delete with a reason.
+</Callout>
+
+## Normalisation
+
+Normalisation removes duplication and update anomalies. Most transactional schemas should be in third normal form, with deliberate exceptions.
+
+- Store a product's category once, reference it.
+- Do not store a supplier's name on every order line unless you need the historical value.
+- If you do store historical values, document that it is a snapshot, not a live reference.
+
+## Deliberate denormalisation
+
+Denormalisation is a performance or historical decision, not a shortcut. When you duplicate data:
+
+- Write down which copy is authoritative.
+- Define how the copies stay consistent.
+- Add a repair job or reconciliation query.
+- Test the invariant that the copies should agree.
+
+## A stock ledger
+
+Stock is a good example of modelling facts rather than mutable state.
+
+```sql
+CREATE TABLE stock_movements (
+    id bigserial PRIMARY KEY,
+    organisation_id uuid NOT NULL,
+    sku text NOT NULL,
+    quantity integer NOT NULL CHECK (quantity <> 0),
+    reason text NOT NULL,
+    source_reference text,
+    recorded_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX stock_movements_sku_idx
+    ON stock_movements (organisation_id, sku, recorded_at);
+```
+
+The balance is a derived query, or a cached read model updated transactionally. Movements are append-only, so history is auditable.
+
+## Soft deletes
+
+Soft deletes preserve history but complicate every query. If you use them:
+
+- Add a partial index that excludes deleted rows for common queries.
+- Make the default scope explicit in the repository.
+- Decide how uniqueness interacts with deleted rows (a unique index on `(tenant_id, sku) WHERE deleted_at IS NULL`).
+- Do not soft-delete audit or ledger data; append a compensating record instead.
+
+## Steps to design a table
+
+<Steps>
+  <Step title="Name the entity and its identity">What makes two rows the same? What is the stable key?</Step>
+  <Step title="List the invariants">Which values are impossible? Which combinations are illegal?</Step>
+  <Step title="Choose constraints">NOT NULL, CHECK, UNIQUE, FOREIGN KEY. Push rules into the schema where they belong.</Step>
+  <Step title="Decide deletion behaviour">Restrict, cascade, soft-delete, or append a correction.</Step>
+  <Step title="Add indexes for access patterns">Not for every column; for the filters and sorts you actually use.</Step>
+  <Step title="Write the migration and the rollback">Test both directions on an empty database.</Step>
+</Steps>
+
+## Common traps
+
+- Using floats for money.
+- No unique constraint on natural keys, then deduplicating in application code.
+- Cascading deletes on audit or financial data.
+- Storing derived totals without an invalidation strategy.
+- A nullable column that should be required, discovered only after bad data exists.
+- Indexing every column and slowing writes.
+
+<KeyTakeaways
+  items={[
+    "Surrogate primary key plus a unique natural key is a reliable default.",
+    "Constraints are the last line of defence; validation is UX.",
+    "Normalise transactional data; denormalise deliberately with a consistency plan.",
+    "Model stock as an append-only ledger with a derived balance.",
+    "Decide deletion behaviour per relationship; never cascade audit data.",
+    "Index for real access patterns, not every column.",
+  ]}
+/>

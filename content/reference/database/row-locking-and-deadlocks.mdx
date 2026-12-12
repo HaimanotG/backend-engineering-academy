@@ -1,0 +1,118 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Why locks exist
+
+Locks protect invariants under concurrency. Without them, two transactions can read the same value and both write, losing one change. With too many, throughput collapses and deadlocks appear. The skill is locking the smallest thing for the shortest time in a consistent order.
+
+## Row locks
+
+`SELECT ... FOR UPDATE` locks the selected rows until the transaction commits or rolls back.
+
+```sql
+BEGIN;
+
+SELECT available_quantity
+FROM products
+WHERE organisation_id = $1 AND id = $2
+FOR UPDATE;
+
+-- decide and write while the row is locked
+UPDATE products SET available_quantity = available_quantity - $3 WHERE id = $2;
+
+COMMIT;
+```
+
+Other transactions that try to lock the same row wait. This is pessimistic locking: correctness first, throughput second.
+
+## Lock modes
+
+- `FOR UPDATE`: exclusive row lock; blocks other `FOR UPDATE`, `FOR NO KEY UPDATE` and writes.
+- `FOR NO KEY UPDATE`: weaker; does not block foreign key checks.
+- `FOR SHARE`: shared; multiple readers, blocks writers.
+- `FOR KEY SHARE`: weakest; used by foreign key checks.
+
+Choosing the weakest mode that protects the invariant reduces contention.
+
+## SKIP LOCKED
+
+`FOR UPDATE SKIP LOCKED` lets each worker claim a different row without waiting. It is the basis of many queue implementations.
+
+```sql
+SELECT id
+FROM jobs
+WHERE status = 'pending'
+ORDER BY created_at
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+```
+
+A worker that finds no rows does not block; it simply has no work right now. This is correct for independent jobs and wrong when order matters.
+
+## Deadlocks
+
+A deadlock happens when two transactions each hold a lock the other wants. PostgreSQL detects it and aborts one transaction with a deadlock error.
+
+The standard prevention is a deterministic lock order. If every transaction locks products in ascending ID order, two transactions cannot form a cycle.
+
+```php
+$ids = collect($productIds)->sort()->values();
+
+foreach ($ids as $id) {
+    Product::query()->whereKey($id)->lockForUpdate()->first();
+}
+```
+
+<Callout variant="insight" title="Deadlocks are normal under contention">
+  A deadlock is not necessarily a bug; it is the database protecting itself. The bug is failing to retry, or retrying without idempotency. Bound the retries, add jitter, and log each retry.
+</Callout>
+
+## Lock duration
+
+The longer a transaction holds a lock, the more contention it creates. Keep transactions short:
+
+- Do not call external APIs inside a transaction.
+- Do not send mail or wait on user input.
+- Do not run reports that scan large tables.
+- Acquire locks late and release them by committing early.
+
+## Advisory locks
+
+PostgreSQL advisory locks are application-level locks identified by an integer or a pair of integers. They are useful for coordinating work that is not row-based, such as a singleton scheduled job.
+
+```sql
+SELECT pg_try_advisory_lock(42);
+-- do work
+SELECT pg_advisory_unlock(42);
+```
+
+They are cooperative: nothing enforces that other code respects them.
+
+## Steps to debug a lock problem
+
+<Steps>
+  <Step title="Find the blockers">Query `pg_locks` and `pg_stat_activity` for waiting and blocking PIDs.</Step>
+  <Step title="Read the wait event">`Lock: transactionid`, `Lock: relation` or `Lock: tuple` narrows the cause.</Step>
+  <Step title="Check transaction age">A long `xact_start` means a transaction is holding locks far too long.</Step>
+  <Step title="Check the application path">Look for an external call or a loop inside the transaction.</Step>
+  <Step title="Terminate carefully">Cancelling a backend rolls back its transaction; do it deliberately, not as a habit.</Step>
+</Steps>
+
+## Common traps
+
+- Locking a row and then calling an API while holding it.
+- Inconsistent lock order across code paths.
+- Retrying a deadlock without idempotency, duplicating the side effect.
+- Using `FOR UPDATE` on a large result set.
+- Assuming a lock is held for the statement rather than the transaction.
+- Forgetting that a failed transaction must be rolled back before retrying.
+
+<KeyTakeaways
+  items={[
+    "Lock the smallest row for the shortest time.",
+    "Choose the weakest lock mode that still protects the invariant.",
+    "`SKIP LOCKED` is for independent work, not ordered workflows.",
+    "Prevent deadlocks with a deterministic lock order; retry the rest.",
+    "Never hold a lock across a network call.",
+    "Advisory locks coordinate application work but are cooperative.",
+  ]}
+/>

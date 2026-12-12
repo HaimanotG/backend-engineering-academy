@@ -1,0 +1,99 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## The registration unit
+
+Service providers are where a Laravel application wires itself together. They bind interfaces, register event listeners, publish configuration, load routes and migrations, and perform any bootstrapping that must happen once per application lifecycle.
+
+A provider has two phases:
+
+- `register()` runs while the container is being built. It should only bind things. Do not resolve services here; other providers may not have registered yet.
+- `boot()` runs after all providers have registered. It can resolve services, register listeners and interact with the framework.
+
+```php
+final class InventoryServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->bind(StockLedger::class, EloquentStockLedger::class);
+        $this->app->scoped(TenantContext::class);
+    }
+
+    public function boot(): void
+    {
+        Event::listen(StockAdjusted::class, RecordAuditEntry::class);
+    }
+}
+```
+
+## Registering providers
+
+In modern Laravel, providers are listed in `bootstrap/providers.php`. Package providers are discovered automatically through `composer.json` extra metadata. If a binding is missing, check both places, then clear the configuration cache.
+
+## Deferred providers
+
+A deferred provider is loaded only when one of its bindings is requested. This keeps the boot path smaller. It requires the provider to declare `provides()` accurately; an incorrect list means the provider is never loaded when needed.
+
+```php
+final class ReportingServiceProvider extends ServiceProvider implements DeferrableProvider
+{
+    public function provides(): array
+    {
+        return [ReportBuilder::class];
+    }
+}
+```
+
+<Callout variant="note" title="Deferral is an optimisation">
+  Use it for expensive providers that are not needed on most requests. Do not defer a provider that registers listeners or routes, because those need to be registered during boot.
+</Callout>
+
+## Configuration
+
+Configuration lives in `config/*.php`. Read it with `config('inventory.reservation_minutes')`, not `env()`, inside application code. When configuration is cached, `env()` returns null outside config files. That is a common production-only failure.
+
+```php title="config/inventory.php"
+return [
+    'reservation_minutes' => (int) env('INVENTORY_RESERVATION_MINUTES', 15),
+    'max_quantity' => 1_000_000,
+];
+```
+
+## Routes, migrations and views
+
+Providers can load routes with a prefix, middleware group and name. They can load migrations and views from a package. Keep these declarations in one place per module so the boot path is readable.
+
+```php
+public function boot(): void
+{
+    $this->loadRoutesFrom(__DIR__.'/routes.php');
+    $this->loadMigrationsFrom(__DIR__.'/database/migrations');
+}
+```
+
+## Module providers
+
+In a modular monolith, each module should have one provider that exposes its public bindings and registers its own routes and listeners. The provider is the module's composition root; it should not reach into another module's internals.
+
+## Steps to diagnose a provider problem
+
+<Steps>
+  <Step title="Confirm it is registered">Check `bootstrap/providers.php` and package discovery.</Step>
+  <Step title="Clear caches">`php artisan config:clear` and `php artisan clear-compiled` after changes.</Step>
+  <Step title="Check the phase">Bindings belong in `register`; listeners and routes in `boot`.</Step>
+  <Step title="Check deferral">A deferred provider with an incomplete `provides()` list will not load.</Step>
+  <Step title="Check order">A provider that depends on another's binding must resolve it in `boot`, not `register`.</Step>
+</Steps>
+
+<Callout variant="warning" title="Do not do work in register()">
+  Resolving services or hitting the database in `register()` can fail because the application is not fully booted. Bind only. Defer side effects to `boot()` or to a queued job.
+</Callout>
+
+<KeyTakeaways
+  items={[
+    "`register()` binds; `boot()` runs after all providers have registered.",
+    "Providers are listed in `bootstrap/providers.php` or discovered from packages.",
+    "Deferred providers load on demand and must declare `provides()` correctly.",
+    "Read configuration through `config()`, not `env()`, outside config files.",
+    "In a modular monolith, each module has one composition-root provider.",
+  ]}
+/>

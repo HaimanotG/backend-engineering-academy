@@ -1,0 +1,98 @@
+{
+  "code": "Module 19",
+  "number": 19,
+  "stageSlug": "distributed-systems",
+  "slug": "multi-tenancy",
+  "title": "Multi-Tenancy and Data Isolation",
+  "summary": "Tenant models, context propagation and the isolation guarantees RetailOS must never violate.",
+  "description": "Multi-tenancy is an authorization problem at data scale. This module compares tenancy architectures, implements tenant context, enforces isolation in queries, jobs and reports, and builds the test suite that proves cross-tenant access is impossible.",
+  "level": "advanced",
+  "estimatedHours": 9,
+  "status": "outline",
+  "prerequisites": [
+    "Module 08 — Authorization and Access Control",
+    "Module 11 — Transactions and Concurrency"
+  ],
+  "requiredAssessmentId": "stage-4-assessment",
+  "objectives": [
+    "Choose a tenancy model based on isolation, cost and operational constraints.",
+    "Propagate tenant context through HTTP, jobs, commands and tests.",
+    "Enforce isolation with schema, query and authorization controls.",
+    "Prove isolation with adversarial tests."
+  ],
+  "topics": [
+    "Shared database tenancy",
+    "Schema-per-tenant",
+    "Database-per-tenant",
+    "Tenant context",
+    "Global scopes",
+    "Row-level security",
+    "Queue context",
+    "Cross-tenant testing"
+  ],
+  "lessons": [
+    {
+      "id": "m19-l01",
+      "slug": "tenancy-models",
+      "title": "Tenancy Models and Trade-Offs",
+      "summary": "Compare shared, schema and database isolation honestly.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Evaluate isolation, migration and cost trade-offs.",
+        "Choose a model for RetailOS's customer profile.",
+        "Plan for tenant onboarding and offboarding."
+      ]
+    },
+    {
+      "id": "m19-l02",
+      "slug": "tenant-context",
+      "title": "Tenant Context Propagation",
+      "summary": "Make tenant identity explicit from the edge to background work.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Resolve tenant from authentication and request context.",
+        "Serialize tenant ids into jobs and events.",
+        "Fail closed when context is missing."
+      ]
+    },
+    {
+      "id": "m19-l03",
+      "slug": "data-isolation",
+      "title": "Enforcing Data Isolation",
+      "summary": "Defense in depth for the query that forgot a where clause.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Apply tenant scoping at the persistence boundary.",
+        "Use database constraints and row-level security.",
+        "Audit raw queries and reporting paths."
+      ]
+    },
+    {
+      "id": "m19-l04",
+      "slug": "tenancy-testing",
+      "title": "Testing Tenant Boundaries",
+      "summary": "Treat cross-tenant access as a release blocker.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Build adversarial tenant tests.",
+        "Test jobs and scheduled commands with tenant context.",
+        "Detect missing scopes before production."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-9"
+  ],
+  "assessmentId": "stage-5-assessment",
+  "milestoneIds": [
+    "multi-tenant-hardening"
+  ]
+}

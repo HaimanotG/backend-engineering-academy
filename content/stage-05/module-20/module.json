@@ -1,0 +1,114 @@
+{
+  "code": "Module 20",
+  "number": 20,
+  "stageSlug": "distributed-systems",
+  "slug": "distributed-reliability",
+  "title": "Distributed Systems and Reliability",
+  "summary": "Idempotency, outbox, eventual consistency and workflows that survive duplication and partial failure.",
+  "description": "Once work crosses a process boundary, exactly-once delivery is a fiction. This module makes RetailOS correct under at-least-once delivery, duplicate messages, retries and multi-step workflows that can fail halfway.",
+  "level": "advanced",
+  "estimatedHours": 11,
+  "status": "outline",
+  "prerequisites": [
+    "Module 13 — Queues and Background Processing",
+    "Module 14 — Caching and External Integrations"
+  ],
+  "requiredAssessmentId": "stage-4-assessment",
+  "objectives": [
+    "Design idempotent endpoints and consumers with explicit keys.",
+    "Implement a transactional outbox without dual-write bugs.",
+    "Reason about eventual consistency and compensation.",
+    "Handle duplicates, ordering and partial workflow failure."
+  ],
+  "topics": [
+    "Idempotency keys",
+    "At-least-once delivery",
+    "Transactional outbox",
+    "Relay workers",
+    "Eventual consistency",
+    "Duplicate detection",
+    "Ordering",
+    "Sagas and compensation",
+    "Dead-letter queues"
+  ],
+  "lessons": [
+    {
+      "id": "m20-l01",
+      "slug": "idempotency",
+      "title": "Idempotency Keys and Safe Retries",
+      "summary": "Make repeated requests produce one effect.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Design idempotency key storage and scoping.",
+        "Return the original result for duplicates.",
+        "Handle concurrent duplicate requests."
+      ]
+    },
+    {
+      "id": "m20-l02",
+      "slug": "outbox",
+      "title": "The Transactional Outbox",
+      "summary": "Atomically persist state and the intent to publish.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Model an outbox table and relay process.",
+        "Publish after commit without losing events.",
+        "Clean up and monitor the outbox."
+      ]
+    },
+    {
+      "id": "m20-l03",
+      "slug": "eventual-consistency",
+      "title": "Eventual Consistency",
+      "summary": "Design user-facing behavior when projections lag.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Identify consistency boundaries and tolerances.",
+        "Expose pending states honestly.",
+        "Reconcile divergent read models."
+      ]
+    },
+    {
+      "id": "m20-l04",
+      "slug": "duplicates-ordering",
+      "title": "Duplicate Delivery and Ordering",
+      "summary": "Consumers must assume the message can arrive twice and out of order.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Deduplicate by event id or business key.",
+        "Handle out-of-order updates with versioning.",
+        "Design poison-message handling."
+      ]
+    },
+    {
+      "id": "m20-l05",
+      "slug": "workflows",
+      "title": "Distributed Workflows and Sagas",
+      "summary": "Coordinate multi-step business processes with explicit compensation.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Model orchestration versus choreography.",
+        "Define compensation for each step.",
+        "Persist workflow state and resume safely."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-4",
+    "lab-8"
+  ],
+  "assessmentId": "stage-5-assessment",
+  "milestoneIds": [
+    "idempotent-procurement"
+  ]
+}

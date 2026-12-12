@@ -1,0 +1,140 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Observability is for questions
+
+Monitoring tells you a number crossed a threshold. Observability lets you ask a new question you did not anticipate. The difference is whether your telemetry is organised around the questions on-call actually asks at 3 a.m.:
+
+- Is the system healthy right now?
+- What changed?
+- Which tenant, endpoint or job is affected?
+- Where is the time going?
+- What should I do next?
+
+Logs, metrics and traces are the three signals. <Term definition="The ability to understand a system's internal state from its external outputs.">Observability</Term> is the practice of making those signals answer those questions.
+
+## Structured logs
+
+A log line is an event, not a sentence. Use structured fields so you can filter and aggregate.
+
+```json
+{
+  "level": "error",
+  "message": "supplier submission failed",
+  "correlation_id": "01J...",
+  "tenant_id": "7f...",
+  "actor_id": "a1...",
+  "supplier": "acme",
+  "endpoint": "POST /api/v1/purchase-orders/123/submit",
+  "error_code": "supplier.timeout",
+  "duration_ms": 5021
+}
+```
+
+Rules that make logs useful:
+
+- Always include a correlation ID, propagated from the request through jobs.
+- Log at boundaries, not in every function.
+- Never log secrets, tokens or full request bodies.
+- Use stable error codes, not message text, for aggregation.
+- Keep one line per event; multi-line stack traces are hard to query.
+
+<Callout variant="warning" title="Unstructured logs are write-only">
+  If you cannot filter by tenant, endpoint and error code, you will read logs by scrolling. Structured fields turn a wall of text into a query.
+</Callout>
+
+## Metrics
+
+Metrics are cheap, aggregatable and good for alerting. Organise them around the four golden signals:
+
+- **Latency:** p50, p95, p99 per endpoint, not an average.
+- **Traffic:** requests per second, queue depth.
+- **Errors:** rate by class and endpoint.
+- **Saturation:** CPU, memory, connections, queue wait time.
+
+Use labels carefully. A label with unbounded cardinality (user ID, request ID) explodes the time series count and the bill. High-cardinality data belongs in logs or traces.
+
+```php
+Metrics::histogram('http_request_duration_ms', [
+    'endpoint' => $route,
+    'status' => $status,
+], $duration);
+```
+
+## Traces
+
+A trace connects the spans of one request: HTTP handler, database queries, cache calls, queued job dispatch. It answers "where is the time going?" in a way logs and metrics cannot.
+
+- Propagate the trace context across HTTP and queue boundaries.
+- Name spans after the operation, not the class.
+- Record attributes that help: tenant, route, query shape (not the full query with values).
+- Sample deliberately; 100% of a high-volume endpoint is expensive.
+
+## Correlation IDs
+
+A correlation ID is the thread that ties a request, its logs, its traces and its jobs together.
+
+```php
+final class AssignCorrelationId
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $id = $request->header('X-Request-Id') ?? (string) Str::uuid();
+
+        CorrelationContext::set($id);
+        app()->instance('correlation_id', $id);
+
+        $response = $next($request);
+
+        return $response->header('X-Request-Id', $id);
+    }
+}
+```
+
+Jobs must carry it in the payload and restore it. Without that, the worker's logs are orphaned from the request that dispatched them.
+
+## Alerting
+
+Alert on symptoms users feel, not on every cause.
+
+- **Good alerts:** error rate above threshold, p95 latency above target, queue age growing, failed-job spike, database connections near the limit.
+- **Bad alerts:** CPU above 60%, a single 500, disk at 70% with weeks of headroom.
+
+Every alert needs a runbook entry: what it means, how to confirm, what to do, and how to know it is resolved. An alert without a runbook is a page that wakes someone up to guess.
+
+<Callout variant="insight" title="Alert fatigue is a reliability problem">
+  A team that receives fifty alerts a day stops reading them. Fewer, better alerts with clear actions are more reliable than comprehensive coverage with no signal.
+</Callout>
+
+## Steps to instrument a service
+
+<Steps>
+  <Step title="Propagate a correlation ID">From the edge through every job and outbound call.</Step>
+  <Step title="Emit structured logs at boundaries">Requests, jobs, outbound calls, state changes.</Step>
+  <Step title="Add the golden signals">Latency percentiles, traffic, errors and saturation per endpoint.</Step>
+  <Step title="Trace critical paths">HTTP to database to queue, with context propagation.</Step>
+  <Step title="Dashboard the questions">Health, change, blast radius, time, next action.</Step>
+  <Step title="Alert on symptoms">With a runbook and a clear owner.</Step>
+  <Step title="Prune">Delete telemetry nobody queries; it costs money and attention.</Step>
+</Steps>
+
+## Common traps
+
+- Logging everything and querying nothing.
+- High-cardinality metric labels.
+- No correlation ID, so an incident cannot be reconstructed.
+- Alerts on causes instead of symptoms.
+- Traces sampled at 100% on hot endpoints.
+- Dashboards with twenty charts and no answer.
+- PII in logs, discovered during an audit.
+
+<KeyTakeaways
+  items={[
+    "Organise telemetry around the questions on-call asks, not around available data.",
+    "Structured logs with correlation IDs are queryable; sentences are not.",
+    "Metrics power alerting; watch percentiles, not averages.",
+    "Traces answer where the time went across services and queues.",
+    "Alert on user-visible symptoms, each with a runbook.",
+    "High-cardinality labels belong in logs and traces, not metrics.",
+    "Every job must carry and restore the correlation ID.",
+  ]}
+/>

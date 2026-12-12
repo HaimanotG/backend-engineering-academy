@@ -1,0 +1,444 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LaravelPanel,
+  NestComparison,
+  NestPanel,
+  Step,
+  Steps,
+  Term,
+  TradeoffTable,
+} from "@/components/mdx";
+
+Every PHP release since 7.4 has added features that change how professional code is written: arrow functions, constructor promotion, match, nullsafe, enums, readonly, first-class callables, attributes, and in 8.4 property hooks and asymmetric visibility. Used well, they remove ceremony and make intent legible. Used carelessly, they produce code that is clever, hard to statically analyse and expensive to upgrade.
+
+This lesson is a tour of the features that matter in application code, with the misuse modes named explicitly. It is not a changelog. The question for each feature is the same: does it make an invariant clearer, or does it just save keystrokes?
+
+## What this lesson will give you
+
+- A working command of `match`, named arguments, nullsafe access and first-class callables.
+- A practical understanding of attributes, property hooks and asymmetric visibility.
+- Correct expectations about fibers, including what they do not solve.
+- A judgement framework for adopting a new language feature in a production codebase.
+
+## The real-world problem: a status switch that silently drifted
+
+RetailOS had a notification service that chose a channel with a `switch`:
+
+```php title="The switch that forgot a case"
+switch ($order->status) {
+    case 'draft':
+        return null;
+    case 'submitted':
+        return new EmailNotification($supplier);
+    case 'received':
+        return new EmailNotification($supplier);
+    default:
+        return null;
+}
+```
+
+When a `partially_received` status was added, the `default` branch silently swallowed it. Notifications stopped for the most important state in the procurement flow, and no test failed because the test only covered the statuses that existed when it was written.
+
+A `match` expression would have thrown `UnhandledMatchError` on the new case, turning a silent product bug into a loud test failure. That is the real value of exhaustiveness: not brevity, but the refusal to guess.
+
+## match: strict, exhaustive, an expression
+
+`match` is not "switch with nicer syntax". It compares strictly (`===`), it is an expression that returns a value, and it throws when no arm matches.
+
+```php title="app/Domain/Procurement/NotificationPolicy.php"
+public function channelFor(PurchaseOrderStatus $status): ?NotificationChannel
+{
+    return match ($status) {
+        PurchaseOrderStatus::Draft => null,
+        PurchaseOrderStatus::Submitted,
+        PurchaseOrderStatus::PartiallyReceived => NotificationChannel::Email,
+        PurchaseOrderStatus::Received => NotificationChannel::Email,
+        PurchaseOrderStatus::Cancelled => NotificationChannel::InApp,
+    };
+}
+```
+
+Because every enum case is covered and there is no `default`, adding a case to the enum makes this method fail at runtime — and PHPStan can often catch the missing arm statically. Remove the `default` deliberately: `default` is where new cases go to be forgotten.
+
+<Callout variant="note" title="match does not fall through">
+  Each arm returns immediately. There is no `break`, and combining cases with a comma is the idiom for shared results. If you need side effects for several arms, use a block expression or call a method.
+</Callout>
+
+## Named arguments and first-class callables
+
+Named arguments make call sites readable when a function has several booleans or options. They also protect against argument reordering during refactors — but only at the call site, so use them where the meaning is otherwise ambiguous.
+
+```php
+// Before: what do true and false mean?
+$ledger->post($sku, 10, true, false);
+
+// After
+$ledger->post(sku: $sku, quantity: 10, allowNegative: true, notify: false);
+```
+
+First-class callable syntax turns a callable reference into a `Closure` without strings or arrays. It is safer because it is checked by static analysis and the IDE.
+
+```php title="First-class callables remove string references"
+$normalise = strtolower(...);          // Closure from a function
+$total = $order->total(...);            // Closure from a method
+
+$skus = array_map($normalise, $input);
+
+// Instead of the fragile:
+// $skus = array_map('strtolower', $input);
+```
+
+<Callout variant="warning" title="Do not overuse named arguments in public APIs">
+  Renaming a parameter becomes a breaking change when callers use named arguments. Treat public parameter names as part of the API contract, or reserve named arguments for internal calls.
+</Callout>
+
+## Attributes: metadata with a consumer
+
+An <Term definition="Structured metadata attached to a declaration and read at runtime through reflection.">attribute</Term> is inert until something reads it. The mistake is adding attributes decoratively and assuming they do something. The rule: every attribute in your codebase should have a consumer you can point to.
+
+```php title="app/Support/Attributes/Retryable.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Support\Attributes;
+
+use Attribute;
+
+#[Attribute(Attribute::TARGET_CLASS | Attribute::TARGET_METHOD)]
+final readonly class Retryable
+{
+    public function __construct(
+        public int $attempts = 3,
+        public int $backoffSeconds = 2,
+    ) {}
+}
+```
+
+The consumer is a base job that reads the attribute and configures retries:
+
+```php title="The code that makes the attribute real"
+abstract class RetryableJob implements ShouldQueue
+{
+    public function retryUntil(): DateTimeInterface
+    {
+        $attribute = (new ReflectionClass($this))->getAttributes(Retryable::class)[0] ?? null;
+        $config = $attribute?->newInstance() ?? new Retryable();
+
+        return now()->addSeconds($config->backoffSeconds * $config->attempts);
+    }
+}
+```
+
+Without the consumer, `#[Retryable]` is a comment that the compiler ignores. Laravel uses attributes for route definitions, model factories, middleware and validation, and the framework reads them at boot or request time.
+
+## Property hooks and asymmetric visibility
+
+PHP 8.4 introduced property hooks and asymmetric visibility. Together they let a property expose controlled access without writing a full getter/setter pair.
+
+```php title="PHP 8.4 property hooks"
+final class Product
+{
+    public string $sku {
+        set (string $value) {
+            if (preg_match('/^[A-Z0-9-]{4,32}$/', $value) !== 1) {
+                throw new InvalidArgumentException('Invalid SKU format.');
+            }
+            $this->sku = $value;
+        }
+    }
+
+    public private(set) int $availableQuantity = 0;
+}
+```
+
+`public private(set)` means external code can read the quantity but only the class can write it. The hook validates on assignment. This is genuinely useful: it removes the boilerplate of a getter while keeping the invariant at the assignment site.
+
+<Callout variant="note" title="Hooks are not a substitute for value objects">
+  Property hooks validate assignments to a scalar. They do not model a concept with several invariants, arithmetic or equality. If a value has behaviour, make it a value object; hooks are for single-property guards.
+</Callout>
+
+## Enums beyond the basics
+
+Backed enums serialize cleanly, can implement interfaces and can carry methods. Two patterns are worth institutionalising.
+
+```php title="An enum with behaviour"
+enum StockMovementReason: string
+{
+    case PurchaseReceipt = 'purchase_receipt';
+    case Sale = 'sale';
+    case Adjustment = 'adjustment';
+    case Return = 'return';
+    case ReservationRelease = 'reservation_release';
+
+    public function increasesStock(): bool
+    {
+        return match ($this) {
+            self::PurchaseReceipt, self::Return, self::ReservationRelease => true,
+            self::Sale, self::Adjustment => false,
+        };
+    }
+
+    public static function fromSupplierCode(string $code): self
+    {
+        return match ($code) {
+            'GRN' => self::PurchaseReceipt,
+            'INV' => self::Sale,
+            'ADJ' => self::Adjustment,
+            'RET' => self::Return,
+            default => throw new InvalidArgumentException("Unknown reason code {$code}"),
+        };
+    }
+}
+```
+
+The first pattern puts domain knowledge on the enum where it belongs. The second confines external vocabulary to one translation point, which is exactly where an anti-corruption layer should live.
+
+## Fibers: cooperative, not asynchronous
+
+A <Term definition="A cooperative coroutine primitive that can suspend and resume userland code.">fiber</Term> lets PHP code pause and resume. It is the primitive underneath async frameworks such as Amp and ReactPHP, and it is useful for writing libraries that look synchronous but yield to a scheduler.
+
+A fiber does **not** make blocking I/O non-blocking. If you call `sleep()` or a synchronous database driver inside a fiber, the whole process still blocks. Fibers only yield when the code explicitly suspends, and something must resume it.
+
+```php title="A fiber suspends explicitly"
+$fiber = new Fiber(function (): void {
+    echo "start\n";
+    $value = Fiber::suspend('paused');
+    echo "resumed with {$value}\n";
+});
+
+$fiber->start();       // prints "start", returns "paused"
+$fiber->resume('ok');  // prints "resumed with ok"
+```
+
+<Callout variant="danger" title="Fibers are not async/await">
+  Async/await in JavaScript or C# is backed by an event loop and non-blocking I/O. PHP's fibers are a control-flow primitive. Without a scheduler and non-blocking drivers, they add complexity without concurrency. Do not introduce them into Laravel application code to "make it async".
+</Callout>
+
+## Readonly, cloning and the `with` pattern
+
+`readonly` prevents reassignment after construction. When you need a modified copy, return a new instance. A `with...()` method is the idiomatic name.
+
+```php title="Immutable updates"
+final readonly class Reservation
+{
+    public function __construct(
+        public ReservationId $id,
+        public Sku $sku,
+        public Quantity $quantity,
+        public DateTimeImmutable $expiresAt,
+        public ReservationStatus $status,
+    ) {}
+
+    public function confirmed(): self
+    {
+        return new self(
+            id: $this->id,
+            sku: $this->sku,
+            quantity: $this->quantity,
+            expiresAt: $this->expiresAt,
+            status: ReservationStatus::Confirmed,
+        );
+    }
+
+    public function withExpiry(DateTimeImmutable $expiresAt): self
+    {
+        return new self($this->id, $this->sku, $this->quantity, $expiresAt, $this->status);
+    }
+}
+```
+
+This pattern is verbose but explicit. It is also safe: there is no moment when a half-updated object is visible to another part of the system.
+
+## PHP versus TypeScript, feature by feature
+
+<NestComparison title="Modern features side by side">
+  <NestPanel>
+    ```ts
+    // Exhaustive switch with a never check
+    type Status = 'draft' | 'submitted' | 'received';
+
+    function channel(status: Status): string | null {
+      switch (status) {
+        case 'draft': return null;
+        case 'submitted':
+        case 'received': return 'email';
+        default: {
+          const exhaustive: never = status;
+          return exhaustive;
+        }
+      }
+    }
+    ```
+    Exhaustiveness is a compile-time guarantee, enforced by the `never` assignment.
+  </NestPanel>
+  <LaravelPanel>
+    ```php
+    enum Status: string {
+        case Draft = 'draft';
+        case Submitted = 'submitted';
+        case Received = 'received';
+    }
+
+    function channel(Status $status): ?string
+    {
+        return match ($status) {
+            Status::Draft => null,
+            Status::Submitted, Status::Received => 'email',
+        };
+    }
+    ```
+    Exhaustiveness is a runtime guarantee: an unhandled case throws `UnhandledMatchError`.
+  </LaravelPanel>
+</NestComparison>
+
+The contrast is instructive. TypeScript catches the missing case before the code runs; PHP catches it the first time that case occurs. Both are better than a silent `default`. In PHP, pair `match` with PHPStan and a test that iterates over all enum cases to get closer to compile-time coverage.
+
+<Hint title="A test that enforces exhaustiveness">
+  Write a test that loops over `Status::cases()` and calls the mapping function for each. Adding a new case then fails the test immediately, with a clear message, before production sees it.
+</Hint>
+
+## Step-by-step: adopt a language feature safely
+
+<Steps>
+  <Step title="Identify the pain it removes">
+    "This switch silently ignores new cases" is a pain. "It is new" is not. Write down the concrete problem before adopting the feature.
+  </Step>
+  <Step title="Check the version floor">
+    Confirm the production runtime and the packages you depend on support it. A feature is only available if every environment that runs the code has it.
+  </Step>
+  <Step title="Check static analysis support">
+    Run PHPStan and your IDE against the new syntax. If the tools cannot reason about it, you lose more than you gain.
+  </Step>
+  <Step title="Adopt it in one area">
+    Introduce the feature in a single module and observe reviews. Cargo-culting a feature across the codebase before the team understands it creates inconsistent style.
+  </Step>
+  <Step title="Document the convention">
+    Add a short note to the engineering guide: when to use `match`, when to use an enum, when property hooks are acceptable. Conventions that live only in one person's head decay.
+  </Step>
+</Steps>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "match over switch", strengths: "Strict comparison, exhaustiveness, expression", costs: "Runtime error on unhandled case; no fallthrough", useWhen: "Mapping closed sets such as enums and statuses" },
+    { approach: "Enums everywhere", strengths: "Closed sets, readable, method-carrying", costs: "Migration cost when the set changes; serialization choices", useWhen: "Statuses, reasons, roles, fixed categories" },
+    { approach: "Attributes", strengths: "Declarative metadata, framework integration", costs: "Invisible until read; reflection cost; magic if undocumented", useWhen: "A consumer exists and the metadata is stable" },
+    { approach: "Property hooks", strengths: "Validation without getter boilerplate", costs: "Newer syntax; tooling maturity; temptation to embed domain logic", useWhen: "Single-property invariants in modern PHP" },
+    { approach: "Fibers", strengths: "Cooperative scheduling primitives", costs: "Not async; requires a scheduler and non-blocking I/O", useWhen: "Library and framework internals, not app code" },
+  ]}
+/>
+
+## Common mistakes
+
+- **Using `match` with a `default` arm that returns null.** It recreates the silent-swallow bug. Cover the cases explicitly.
+- **Assuming an attribute does something.** Every attribute needs a consumer; otherwise it is documentation in disguise.
+- **Treating fibers as concurrency.** They are cooperative suspension, not parallel execution or non-blocking I/O.
+- **Using property hooks to hide a growing domain rule.** A hook that validates five conditions should be a value object.
+- **Adopting syntax the tooling cannot analyse.** If PHPStan and your IDE degrade, the feature is not free.
+- **Overusing named arguments in public APIs.** Parameter names become a compatibility surface.
+- **Forgetting that `readonly` is shallow.** Arrays and nested objects inside a readonly class can still be mutated.
+- **Using enum `from()` on untrusted input without handling failure.** `from()` throws `ValueError`; use `tryFrom()` or validate first.
+
+## Testing modern syntax
+
+```php title="tests/Unit/NotificationPolicyTest.php"
+it('maps every status to a channel', function () {
+    $policy = new NotificationPolicy();
+
+    foreach (PurchaseOrderStatus::cases() as $status) {
+        expect(fn () => $policy->channelFor($status))->not->toThrow(Throwable::class);
+    }
+});
+
+it('throws for an unknown supplier reason code', function () {
+    expect(fn () => StockMovementReason::fromSupplierCode('NOPE'))
+        ->toThrow(InvalidArgumentException::class);
+});
+```
+
+The first test is the exhaustiveness guard. It does not assert a specific mapping — other tests do that — it asserts that adding a case cannot silently pass through the system.
+
+## Challenge
+
+<Challenge
+  title="Replace a fragile switch with an exhaustive domain mapping"
+  deliverables={[
+    "An enum for every status and reason code involved in the flow.",
+    "A match expression with no default arm.",
+    "A translation method for external supplier codes that rejects unknown values.",
+    "A test that iterates over every case and fails when a new one is added.",
+    "A one-paragraph note on why the mapping lives where it does.",
+  ]}
+>
+  Find a `switch` in your codebase that has a `default` branch returning null or throwing a generic exception. Convert the discriminator to an enum if it is not one, replace the switch with an exhaustive match, and add the iteration test. Then explain to a teammate what class of bug the change prevents.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="Why is removing the `default` arm from a `match` often safer than keeping it?"
+  options={[
+    "`default` makes `match` slower.",
+    "Without `default`, an unhandled value throws, so a new case fails loudly instead of being silently ignored.",
+    "`match` cannot compile with a `default` arm.",
+    "`default` prevents strict comparison.",
+  ]}
+  answer={1}
+  explanation="A `default` arm turns unknown values into a silent path. Removing it makes new enum cases fail immediately with `UnhandledMatchError`, which is exactly the signal you want when the domain grows."
+/>
+
+<KnowledgeCheck
+  question="What can a PHP fiber do?"
+  options={[
+    "Run code in parallel on multiple CPU cores.",
+    "Make blocking database calls non-blocking automatically.",
+    "Suspend and resume userland code cooperatively when the code explicitly yields.",
+    "Replace the need for queue workers.",
+  ]}
+  answer={2}
+  explanation="Fibers are a cooperative control-flow primitive. They suspend only where the code calls `Fiber::suspend()`, and they require a scheduler to resume. They do not provide parallelism or non-blocking I/O by themselves."
+/>
+
+<KnowledgeCheck
+  question="An attribute is added to a job class. What determines whether it has any effect?"
+  options={[
+    "PHP applies all attributes automatically.",
+    "Laravel applies attributes to all classes.",
+    "Whether some code reads the attribute via reflection and acts on it.",
+    "The attribute must extend a built-in base class.",
+  ]}
+  answer={2}
+  explanation="Attributes are inert metadata. They only matter when a consumer reads them through reflection — a framework component, a base class, or your own code. Without a consumer, an attribute is a comment."
+/>
+
+## Summary
+
+Modern PHP has enough expressive power to write domain code that reads like the business rules it implements. `match` enforces exhaustiveness, enums close sets of values, named arguments clarify call sites, attributes carry metadata to consumers, and property hooks validate single-property assignments. Readonly classes and `with` methods make immutable updates practical.
+
+The discipline is adoption with intent. Every feature should remove a named pain, be supported by the runtime and tooling, and be used consistently. Fibers are a library primitive; do not smuggle them into application code as a substitute for understanding the runtime.
+
+<KeyTakeaways
+  items={[
+    "`match` is strict and exhaustive; omit `default` to make new cases fail loudly.",
+    "Enums can carry domain behaviour and should own external code translation.",
+    "Attributes are inert until a consumer reads them via reflection.",
+    "Property hooks validate assignment; value objects model concepts with behaviour.",
+    "A readonly class is shallowly immutable; use `with` methods for deliberate copies.",
+    "Fibers are cooperative suspension, not parallelism or async I/O.",
+    "Adopt a feature only when the runtime, static analysis and team conventions support it.",
+  ]}
+/>
+
+## Further reading
+
+- PHP Manual: [match](https://www.php.net/manual/en/control-structures.match.php), [Enumerations](https://www.php.net/manual/en/language.enumerations.php), [Attributes](https://www.php.net/manual/en/language.attributes.php), [Fibers](https://www.php.net/manual/en/language.fibers.php)
+- PHP 8.4 release notes: [property hooks and asymmetric visibility](https://www.php.net/releases/8.4/en.php)
+- Article: "PHP Fibers — What They Are and What They Are Not" (search for the current RFC discussion)
+- Book: *PHP 8 Objects, Patterns, and Practice* by Matt Zandstra

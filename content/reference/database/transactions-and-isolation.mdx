@@ -1,0 +1,107 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## ACID in one paragraph
+
+A transaction groups statements so they either all commit or all roll back (atomicity), moves the database from one valid state to another (consistency), hides concurrent work according to an isolation level (isolation), and survives a crash once committed (durability). The interesting part is isolation, because it is a spectrum of trade-offs, not a yes/no.
+
+## PostgreSQL's default
+
+PostgreSQL defaults to **READ COMMITTED**. Each statement sees a snapshot of committed data as of the statement's start. Two statements in the same transaction can see different data if another transaction commits between them.
+
+This prevents dirty reads but allows:
+
+- **Non-repeatable reads:** the same row changes between two reads.
+- **Phantom reads:** a repeated query returns new rows.
+- **Lost updates:** two transactions read, then both write.
+- **Write skew:** two transactions read a consistent snapshot and write disjoint rows that together violate an invariant.
+
+<Callout variant="danger" title="READ COMMITTED does not prevent lost updates">
+  A read-modify-write sequence under READ COMMITTED is a race. The second writer overwrites the first. Use a row lock, an atomic conditional update, or a higher isolation level.
+</Callout>
+
+## Isolation levels
+
+| Level | Prevents | Allows | Cost |
+| --- | --- | --- | --- |
+| READ UNCOMMITTED | Nothing (PG treats as READ COMMITTED) | Everything | None |
+| READ COMMITTED | Dirty reads | Non-repeatable, phantom, lost update, write skew | Default |
+| REPEATABLE READ | Non-repeatable, phantom (snapshot) | Write skew, serialization anomalies | More retries |
+| SERIALIZABLE | All serialization anomalies | Nothing (may abort) | Retries on conflict |
+
+PostgreSQL's REPEATABLE READ is snapshot isolation. It does not prevent write skew; only SERIALIZABLE does.
+
+## MVCC
+
+PostgreSQL uses multi-version concurrency control. Readers see a snapshot and do not block writers; writers create new row versions. Old versions remain until vacuumed. This is why long-running transactions are expensive: they hold back cleanup and bloat the table.
+
+<Callout variant="warning" title="Keep transactions short">
+  A transaction that waits on a user, an HTTP call or a long loop holds a snapshot and locks. It increases bloat, blocks vacuum and raises deadlock risk. Do the network call outside the transaction.
+</Callout>
+
+## Explicit locking
+
+`SELECT ... FOR UPDATE` locks selected rows until the transaction ends. It is the standard fix for read-modify-write races.
+
+```sql
+BEGIN;
+
+SELECT available_quantity
+FROM products
+WHERE id = $1
+FOR UPDATE;
+
+UPDATE products
+SET available_quantity = available_quantity - $2
+WHERE id = $1;
+
+COMMIT;
+```
+
+`FOR UPDATE SKIP LOCKED` is useful for queue-like workloads: each worker claims a different row without waiting.
+
+## Atomic conditional updates
+
+When the invariant is a simple threshold, a conditional update can be cheaper than a lock.
+
+```sql
+UPDATE products
+SET available_quantity = available_quantity - $2
+WHERE id = $1 AND available_quantity >= $2;
+```
+
+If zero rows are affected, the reservation failed. This is atomic and avoids an explicit lock, but it is harder to compose across multiple rows.
+
+## Retries
+
+Serialization failures and deadlocks are expected under contention. Retry the whole transaction with exponential backoff and jitter, and make the operation idempotent. A retry that duplicates a side effect is worse than the original failure.
+
+## Steps to choose a strategy
+
+<Steps>
+  <Step title="Identify the invariant">What must remain true no matter how requests interleave?</Step>
+  <Step title="Identify the read and write set">Which rows are read to make the decision, and which are written?</Step>
+  <Step title="Prefer the simplest mechanism">Atomic conditional update, then row lock, then higher isolation.</Step>
+  <Step title="Keep the transaction short">No network calls, no user interaction, no heavy computation.</Step>
+  <Step title="Add a database backstop">A CHECK constraint ensures the invariant even if code is wrong.</Step>
+  <Step title="Test under real concurrency">Remove the protection and confirm the test fails.</Step>
+</Steps>
+
+## Common traps
+
+- Assuming READ COMMITTED prevents lost updates.
+- Holding a lock while calling an external API.
+- Retrying without idempotency.
+- Using SERIALIZABLE everywhere and treating aborts as bugs.
+- Long-running reports inside a transaction that block vacuum.
+- Checking an invariant in application code without a database constraint.
+
+<KeyTakeaways
+  items={[
+    "PostgreSQL defaults to READ COMMITTED, which allows lost updates and write skew.",
+    "REPEATABLE READ is snapshot isolation; SERIALIZABLE prevents write skew with aborts.",
+    "MVCC lets readers avoid blocking writers but makes long transactions costly.",
+    "`FOR UPDATE` serialises read-modify-write; conditional updates are atomic alternatives.",
+    "Retry serialization failures and deadlocks with backoff and idempotency.",
+    "Keep transactions short and add database constraints as a backstop.",
+  ]}
+/>

@@ -1,0 +1,110 @@
+{
+  "code": "Module 03",
+  "number": 3,
+  "stageSlug": "foundations",
+  "slug": "laravel-architecture",
+  "title": "Laravel Architecture and Internals",
+  "summary": "What actually happens between the front controller and your controller — and how to use the container deliberately.",
+  "description": "This module removes the magic. You will follow the bootstrap sequence, inspect bindings and resolution, write providers, understand facade resolution and see where configuration and environment handling fit into the request lifecycle.",
+  "level": "intermediate",
+  "estimatedHours": 8,
+  "status": "outline",
+  "prerequisites": [
+    "Module 01 — Modern PHP for Laravel Engineers",
+    "Module 02 — Composer and the PHP Ecosystem"
+  ],
+  "objectives": [
+    "Trace Laravel's bootstrap sequence from public/index.php to the HTTP kernel.",
+    "Explain container resolution, contextual binding and lifecycle scopes.",
+    "Write providers that register and boot without hidden ordering dependencies.",
+    "Use facades and configuration with full knowledge of their resolution cost."
+  ],
+  "topics": [
+    "Front controller",
+    "Bootstrap and kernels",
+    "Service container",
+    "Binding and resolution",
+    "Contextual and tagged bindings",
+    "Service providers",
+    "Facades",
+    "Configuration and environment",
+    "Octane lifecycle differences"
+  ],
+  "lessons": [
+    {
+      "id": "m03-l01",
+      "slug": "application-anatomy",
+      "title": "Laravel Application Anatomy",
+      "summary": "Map the directories, kernels, providers and bootstrap files to the responsibilities they actually own.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Identify which files participate in every request.",
+        "Distinguish framework, application and package responsibilities.",
+        "Navigate a large Laravel codebase by intent rather than directory name."
+      ]
+    },
+    {
+      "id": "m03-l02",
+      "slug": "request-lifecycle",
+      "title": "The Request Lifecycle",
+      "summary": "Follow a request through index.php, the kernel, providers, middleware, routing and response handling.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Trace the full request path with concrete breakpoints.",
+        "Explain where exceptions, middleware and terminators intervene.",
+        "Compare HTTP, console and queue entry points."
+      ]
+    },
+    {
+      "id": "m03-l03",
+      "slug": "service-container",
+      "title": "The Service Container",
+      "summary": "Dependency injection as a resolution algorithm, including the edge cases that cause production surprises.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Explain autowiring and constructor resolution.",
+        "Use interfaces, contextual bindings and tagged services correctly.",
+        "Recognise singleton state leakage under Octane and workers."
+      ]
+    },
+    {
+      "id": "m03-l04",
+      "slug": "service-providers",
+      "title": "Service Providers and Bootstrapping",
+      "summary": "Register, boot and defer without creating invisible coupling or ordering bugs.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Separate registration from boot-time side effects.",
+        "Use deferred providers to reduce per-request cost.",
+        "Debug provider ordering and configuration access."
+      ]
+    },
+    {
+      "id": "m03-l05",
+      "slug": "facades-and-config",
+      "title": "Facades, Configuration and Environment",
+      "summary": "Understand what facades resolve, what config caching changes and where environment access belongs.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Explain facade root resolution and testability trade-offs.",
+        "Structure configuration for cacheability and deploy safety.",
+        "Keep environment access out of domain code."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-1-assessment",
+  "milestoneIds": [
+    "project-bootstrap"
+  ]
+}

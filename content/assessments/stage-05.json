@@ -1,0 +1,24 @@
+{
+  "id": "stage-5-assessment",
+  "slug": "stage-5-distributed-systems",
+  "title": "Stage 5 — Multi-Tenancy, Reliability and Scale",
+  "stageSlug": "distributed-systems",
+  "summary": "Reason about isolation, failure, idempotency and scale under realistic constraints.",
+  "description": "Stage 5 is the hardest assessment: incident-style scenarios, reliability trade-offs, tenancy isolation and scaling decisions. You will be asked what you would do first, what you would measure and what you would refuse to build.",
+  "status": "planned",
+  "durationMinutes": 90,
+  "passScore": 75,
+  "questions": [],
+  "blueprint": [
+    "Tenancy models and isolation enforcement",
+    "Cross-tenant leakage scenarios and regression tests",
+    "Idempotency keys and duplicate webhook handling",
+    "Outbox pattern and reliable event publication",
+    "Timeouts, retries, circuit breakers and bulkheads",
+    "Retry storms, jitter and backpressure",
+    "PostgreSQL advanced indexing and row-level security",
+    "Read replicas, materialised views and staleness budgets",
+    "Capacity planning and load-test interpretation",
+    "Incident response and observability questions"
+  ]
+}

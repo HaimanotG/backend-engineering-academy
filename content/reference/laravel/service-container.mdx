@@ -1,0 +1,98 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## What the container does
+
+The service container is Laravel's dependency injection registry. It answers one question: given a class or an interface, how do I construct an instance? It resolves constructor dependencies recursively, applies bindings, and caches singletons when configured.
+
+Understanding the container explains why a class can be type-hinted into a controller without registration, why swapping an interface in a test works, and why a singleton can leak state under a long-lived runtime.
+
+## Zero-configuration resolution
+
+If a class has no binding, Laravel reflects on its constructor and resolves each dependency. This is why most classes need no registration.
+
+```php
+final class ReserveStock
+{
+    public function __construct(
+        private StockLedger $ledger,
+        private Clock $clock,
+    ) {}
+}
+
+// Resolved automatically, provided StockLedger has a binding.
+app(ReserveStock::class);
+```
+
+An interface with no binding throws `BindingResolutionException`. Bind it in a service provider.
+
+## Binding types
+
+| Method | Lifetime | Use |
+| --- | --- | --- |
+| `bind` | New instance each resolution | Stateless services |
+| `singleton` | One per container/request | Shared configuration or connection wrappers |
+| `scoped` | One per request/job lifecycle | Request context, tenant context |
+| `instance` | A specific object | Test doubles, pre-built values |
+
+```php
+$this->app->bind(StockLedger::class, EloquentStockLedger::class);
+$this->app->scoped(TenantContext::class);
+```
+
+<Callout variant="insight" title="Singleton under Octane">
+  A singleton under PHP-FPM lives for one request. Under Octane, it lives for the worker. Any request-scoped data captured in a singleton is a leak waiting to happen. Prefer `scoped` for request context.
+</Callout>
+
+## Contextual binding
+
+Sometimes two classes need different implementations of the same interface. Contextual binding expresses that without a global switch.
+
+```php
+$this->app->when(SupplierOrderSync::class)
+    ->needs(SupplierGateway::class)
+    ->give(fn () => new HttpSupplierGateway(timeout: 5));
+```
+
+This is useful for adapters with different configuration per consumer.
+
+## Interface binding and tests
+
+The container is a test seam. Bind a fake in a test service provider and the class under test receives it without changing production code.
+
+```php
+$this->app->instance(Clock::class, new FrozenClock($now));
+```
+
+Prefer constructor injection over `app()` calls inside methods. A class that resolves its own dependencies hides them and becomes harder to test.
+
+## Container anti-patterns
+
+- **Service locator everywhere.** Calling `app()` inside business logic hides dependencies and makes tests brittle.
+- **Binding every class.** Unnecessary registration adds noise without value.
+- **Overusing singletons.** Shared mutable state is the most common source of cross-request bugs.
+- **Resolving in constructors of long-lived objects.** Under Octane, this captures the first request's context.
+- **Using the container as a global registry.** It is a dependency resolver, not a place to stash data.
+
+## Steps to debug a resolution error
+
+<Steps>
+  <Step title="Read the exception">`Target [X] is not instantiable` usually means an interface with no binding.</Step>
+  <Step title="Check provider registration">The provider may not be listed in `bootstrap/providers.php` or the package manifest.</Step>
+  <Step title="Check config cache">After adding a provider, run `php artisan config:clear` if configuration is cached.</Step>
+  <Step title="Check the constructor">A scalar parameter with no default cannot be resolved automatically; bind it or provide a default.</Step>
+  <Step title="Check contextual bindings">A contextual binding may be overriding the global one for this consumer.</Step>
+</Steps>
+
+## When to use the container directly
+
+Framework code and service providers legitimately use `app()`. Application code should receive dependencies through the constructor. A controller method can type-hint dependencies; a job's `handle()` method can too. Prefer those over resolving inside the method body.
+
+<KeyTakeaways
+  items={[
+    "The container resolves constructor dependencies recursively with zero configuration for concrete classes.",
+    "Interfaces need an explicit binding.",
+    "`bind` creates a new instance; `singleton` shares one; `scoped` resets per lifecycle.",
+    "Under Octane, singleton lifetime changes and request state can leak.",
+    "Constructor injection is testable; service location hides dependencies.",
+  ]}
+/>

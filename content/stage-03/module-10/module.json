@@ -1,0 +1,109 @@
+{
+  "code": "Module 10",
+  "number": 10,
+  "stageSlug": "advanced-architecture",
+  "slug": "domain-architecture",
+  "title": "Application and Domain Architecture",
+  "summary": "SOLID, DDD and clean architecture applied with judgment — including when not to use them.",
+  "description": "Architecture is the art of making change cheap. This module examines layering, dependency direction, domain boundaries, actions, services and repositories in the context of a modular monolith, with explicit trade-offs instead of dogma.",
+  "level": "advanced",
+  "estimatedHours": 10,
+  "status": "outline",
+  "prerequisites": [
+    "Module 09 — Professional REST API Design"
+  ],
+  "requiredAssessmentId": "stage-2-assessment",
+  "objectives": [
+    "Apply SOLID principles without producing indirection for its own sake.",
+    "Identify aggregates, invariants and domain boundaries in RetailOS.",
+    "Choose between actions, services and repositories for a given use case.",
+    "Design a modular monolith with enforceable module boundaries."
+  ],
+  "topics": [
+    "SOLID",
+    "DDD building blocks",
+    "Aggregates and invariants",
+    "Clean and hexagonal architecture",
+    "Actions and application services",
+    "Repository trade-offs",
+    "Module boundaries",
+    "Architecture tests"
+  ],
+  "lessons": [
+    {
+      "id": "m10-l01",
+      "slug": "solid",
+      "title": "SOLID in Practical Laravel Code",
+      "summary": "Use the principles as heuristics for change, not as a folder taxonomy.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Recognise single-responsibility violations in controllers and models.",
+        "Apply dependency inversion at real seams.",
+        "Avoid speculative abstractions."
+      ]
+    },
+    {
+      "id": "m10-l02",
+      "slug": "ddd-blocks",
+      "title": "DDD Building Blocks",
+      "summary": "Entities, value objects, aggregates and domain services without ceremonial overhead.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Define aggregate boundaries around invariants.",
+        "Model value objects that encode domain rules.",
+        "Keep domain code independent of HTTP and Eloquent."
+      ]
+    },
+    {
+      "id": "m10-l03",
+      "slug": "clean-architecture",
+      "title": "Clean and Hexagonal Architecture",
+      "summary": "Control dependency direction while keeping Laravel's strengths.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Map ports and adapters onto Laravel components.",
+        "Decide where framework types are allowed.",
+        "Test domain logic without booting the framework."
+      ]
+    },
+    {
+      "id": "m10-l04",
+      "slug": "actions-services-repos",
+      "title": "Actions, Services and Repositories",
+      "summary": "Choose orchestration patterns based on lifecycle and transaction boundaries.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Compare single-purpose actions with cohesive services.",
+        "Evaluate repository abstraction costs and benefits.",
+        "Place transaction boundaries at use-case edges."
+      ]
+    },
+    {
+      "id": "m10-l05",
+      "slug": "modular-monolith",
+      "title": "Designing RetailOS as a Modular Monolith",
+      "summary": "Split by business capability, not by technical layer.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Define module boundaries for catalog, inventory and procurement.",
+        "Enforce boundaries with namespaces and dependency rules.",
+        "Plan for extraction without premature microservices."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-3-assessment",
+  "milestoneIds": [
+    "modular-monolith"
+  ]
+}

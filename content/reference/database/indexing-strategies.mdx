@@ -1,0 +1,101 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## What an index is
+
+An index is a separate data structure that lets the database find rows without scanning the table. PostgreSQL's default is a B-tree: ordered keys, good for equality, ranges and sorted reads. Every index speeds reads and slows writes, because each insert, update and delete must maintain it.
+
+The engineering question is not "should I add an index?" but "which access pattern is expensive enough to justify the write cost?"
+
+## Composite index order
+
+A composite index is ordered left to right. It can serve a query that filters on a prefix of its columns. `(tenant_id, status, created_at)` serves:
+
+- `WHERE tenant_id = ?`
+- `WHERE tenant_id = ? AND status = ?`
+- `WHERE tenant_id = ? AND status = ? ORDER BY created_at`
+
+It does not efficiently serve `WHERE status = ?` alone, because `tenant_id` is the leading column.
+
+<Callout variant="insight" title="Equality first, range last">
+  Put equality predicates first and the range or sort column last. This lets the database seek to the exact prefix and then scan the ordered range.
+</Callout>
+
+## Covering indexes
+
+An index that contains every column a query needs can answer without visiting the table. PostgreSQL supports `INCLUDE` for payload columns and index-only scans when the visibility map allows.
+
+```sql
+CREATE INDEX products_list_idx
+    ON products (organisation_id, status, created_at DESC)
+    INCLUDE (sku, name);
+```
+
+The query can read `sku` and `name` from the index. The trade-off is a larger index and more write amplification.
+
+## Partial indexes
+
+A partial index covers a subset of rows. It is smaller and cheaper when the predicate matches a small, important subset.
+
+```sql
+CREATE INDEX active_products_idx
+    ON products (organisation_id, name)
+    WHERE deleted_at IS NULL;
+```
+
+This is often the right shape for soft-deleted tables.
+
+## Expression indexes
+
+If a query filters on a function of a column, an index on the column may not be used.
+
+```sql
+CREATE INDEX lower_email_idx ON users (lower(email));
+```
+
+The query must use the same expression: `WHERE lower(email) = lower(?)`.
+
+## Selectivity
+
+An index is attractive when a predicate narrows the result to a small fraction of rows. A boolean column with two values is rarely selective; a composite index that includes it may still be useful if another column narrows the set.
+
+The planner decides based on statistics. Run `ANALYZE` after large data changes, and inspect `EXPLAIN` rather than assuming.
+
+## Write cost
+
+Each index adds work to writes and consumes memory. On a write-heavy table, ten indexes can halve throughput. Review indexes periodically:
+
+- Drop indexes with zero scans (`pg_stat_user_indexes`).
+- Merge overlapping indexes that share a prefix.
+- Prefer one composite index over several single-column ones.
+
+## Steps to choose an index
+
+<Steps>
+  <Step title="Capture the query">Use the real SQL and parameters, not a simplified version.</Step>
+  <Step title="Run EXPLAIN ANALYZE">Identify the scan type, rows examined and time.</Step>
+  <Step title="Match the predicate order">Equality columns first, range/sort last.</Step>
+  <Step title="Consider a partial index">If the query always filters a stable subset.</Step>
+  <Step title="Add INCLUDE only if it avoids heap access">Measure the size and write cost.</Step>
+  <Step title="Verify the plan changes">Re-run EXPLAIN with the same data distribution.</Step>
+  <Step title="Watch write latency">An index that fixes a read but doubles write latency is a trade, not a win.</Step>
+</Steps>
+
+## Common traps
+
+- Indexing every column "just in case".
+- A composite index in the wrong order for the actual query.
+- Expecting an index to be used when the query casts the column (`WHERE id::text = ?`).
+- Forgetting to `ANALYZE` after bulk loads.
+- Duplicate indexes with different names.
+- A partial index whose predicate does not match the query.
+
+<KeyTakeaways
+  items={[
+    "An index trades write cost for read speed; justify it with a query.",
+    "Composite order matters: equality first, range and sort last.",
+    "Covering indexes avoid heap access but are larger.",
+    "Partial and expression indexes must match the query exactly.",
+    "Selectivity and statistics determine whether the planner uses an index.",
+    "Audit unused and duplicate indexes regularly.",
+  ]}
+/>

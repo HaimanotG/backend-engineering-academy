@@ -1,0 +1,175 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+Goods receiving used to send notifications synchronously. The request took two seconds because it waited for an SMTP server, a Slack webhook and a supplier confirmation email. When the SMTP server was slow, the whole receiving endpoint timed out — and because the receipt transaction had already committed, the operator saw an error even though the stock had been received.
+
+This lab moves side effects off the request path without losing work, duplicating notifications or hiding failures. It is the queue lesson disguised as a product problem.
+
+## Requirements
+
+1. Receiving a purchase order commits the stock movement and returns immediately. Notifications and supplier updates are dispatched as jobs.
+2. Jobs are idempotent: a redelivered job does not send a second notification or post a second movement.
+3. Retries use exponential backoff with jitter and a bounded attempt count.
+4. Permanent failures go to a failed-job path with enough context to investigate; they are not retried forever.
+5. Horizon (or an equivalent dashboard) shows queue depth, wait time and failed jobs.
+6. A correlation ID travels from the HTTP request through every job and into logs.
+7. A job that depends on tenant data restores tenant context explicitly and fails closed without it.
+
+## The shape of the pipeline
+
+```text title="Receipt pipeline"
+POST /receipts
+  └─ transaction: create receipt, post stock movements, update order status
+       └─ after commit: dispatch SendReceiptNotification, SyncSupplierReceipt
+            ├─ queue: notifications (fast, retryable)
+            └─ queue: integrations (slow, external, circuit-broken)
+```
+
+<Callout variant="insight" title="Dispatch after commit">
+  If you dispatch inside the transaction and the transaction rolls back, the job still runs. Use `DB::afterCommit()` or the `afterCommit` queue option so a job is only dispatched when the state it depends on is durable.
+</Callout>
+
+## Step-by-step
+
+<Steps>
+  <Step title="Find the synchronous side effects">
+    Search the receiving path for mail, HTTP calls, file writes and Slack notifications. Anything that can fail independently is a candidate for a job.
+  </Step>
+  <Step title="Define the job payload">
+    Pass IDs, not serialized models. Include the tenant ID and a correlation ID. A payload should be small, stable and safe to log.
+  </Step>
+  <Step title="Make the job idempotent">
+    Use a unique constraint or a processed-message record keyed by the receipt ID and job type. Check it inside the job, not at dispatch time.
+  </Step>
+  <Step title="Configure retries and timeouts">
+    Set `$tries`, `$backoff`, `$timeout` and `$maxExceptions`. A timeout must be shorter than the queue's visibility timeout, or the job will be redelivered while still running.
+  </Step>
+  <Step title="Separate queues by failure domain">
+    Notifications should not wait behind a slow supplier sync. Use at least `default`, `notifications` and `integrations`, and give each a worker allocation.
+  </Step>
+  <Step title="Handle permanent failures">
+    Catch non-retryable exceptions, record context, and call `$this->fail($e)`. Do not let a 400 from a supplier consume the full retry budget.
+  </Step>
+  <Step title="Observe">
+    Emit metrics for processed, retried and failed jobs. Add the correlation ID to every log line. Build a Horizon view and a small alert for failed-job spikes.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- The receiving endpoint returns in under 300 ms locally; no mail or HTTP call happens in the request.
+- A replayed job sends one notification and posts one movement.
+- A transient failure retries with backoff and eventually succeeds.
+- A permanent failure lands in the failed-jobs table with context and is not retried indefinitely.
+- Queue depth and failed jobs are visible without tailing logs.
+- Logs for a receipt can be reconstructed from one correlation ID.
+
+## Testing
+
+```php title="tests/Feature/ReceiptPipelineTest.php"
+it('does not send mail during the request', function () {
+    Mail::fake();
+    Queue::fake();
+
+    $this->postJson('/api/v1/receipts', $payload)->assertCreated();
+
+    Mail::assertNothingSent();
+    Queue::assertPushed(SendReceiptNotification::class);
+});
+
+it('is idempotent when the job is redelivered', function () {
+    $receipt = Receipt::factory()->create();
+    $job = new SendReceiptNotification($receipt->id, $receipt->organisation_id);
+
+    $job->handle(new NotificationService());
+    $job->handle(new NotificationService());
+
+    expect(Notification::query()->where('receipt_id', $receipt->id)->count())->toBe(1);
+});
+```
+
+```php title="Testing retry behaviour"
+it('retries a transient supplier failure', function () {
+    Queue::fake();
+    Supplier::fake()->failTimes(2)->thenSucceed();
+
+    (new SyncSupplierReceipt($receipt->id, $tenant->id))->handle(app(SupplierGateway::class));
+
+    expect(Supplier::recordedRequests())->toHaveCount(3);
+});
+```
+
+<Hint title="How to test backoff without waiting">
+  Assert the job's configuration (`$tries`, `$backoff`) directly, or use a fake queue and assert the retry policy. Do not `sleep()` in tests; time-based tests are slow and flaky.
+</Hint>
+
+## Progressive hints
+
+<Hint title="Hint 1 — Why does the job run twice?">
+  Queues provide at-least-once delivery. A worker can crash after doing the work but before acknowledging it. The job will be redelivered. Idempotency is not optional; it is the contract.
+</Hint>
+
+<Hint title="Hint 2 — Where should the idempotency check live?">
+  Inside the job's transaction, keyed by a unique business identifier (receipt ID + job type). A check before the queue dispatch only protects against duplicate dispatch, not duplicate delivery.
+</Hint>
+
+<Hint title="Hint 3 — What belongs in the payload?">
+  IDs and context, never full models or secrets. Models can be deleted or changed between dispatch and execution. A payload should be a small, explicit DTO.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Synchronous side effects", strengths: "Simple, immediate feedback", costs: "Latency, cascading failure, no retry isolation", useWhen: "Truly essential work that must block the response" },
+    { approach: "Queued jobs", strengths: "Fast responses, retries, backpressure", costs: "Eventual consistency, idempotency, operational surface", useWhen: "Notifications, integrations and non-critical side effects" },
+    { approach: "One shared queue", strengths: "Minimal configuration", costs: "Head-of-line blocking; slow jobs starve fast ones", useWhen: "Very small systems with uniform job cost" },
+    { approach: "Queue per failure domain", strengths: "Isolation, targeted worker allocation", costs: "More configuration and monitoring", useWhen: "Mixed workloads with different latency and retry needs" },
+  ]}
+/>
+
+## Common mistakes
+
+- Dispatching inside a transaction that may roll back.
+- Passing an Eloquent model instead of an ID; the row may be gone at execution time.
+- No timeout, so a hung job occupies a worker forever.
+- Retrying a permanent failure until the retry budget is exhausted.
+- Sending notifications from the job without a deduplication key.
+- Logging without the correlation ID, making the request impossible to trace.
+- Forgetting that failed jobs are production data, not just an error log.
+
+## Submission
+
+Save the PR link and include the queue configuration and a screenshot or description of the Horizon dashboard. In the reflection, explain what happens when the notification queue is down for ten minutes and why no work is lost.
+
+<Challenge
+  title="Add a dead-letter review workflow"
+  deliverables={[
+    "A failed-job review command or small admin endpoint that lists failures with context.",
+    "A safe replay command that re-dispatches one job without duplicating side effects.",
+    "A metric for failed jobs by type.",
+    "A runbook entry for triaging a failed-job spike.",
+  ]}
+>
+  Failed jobs are not just noise; they are work that did not happen. Build the review and replay path, prove that replay is safe, and document how an on-call engineer decides whether to replay, fix or discard.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Move slow, failure-prone side effects off the request path.",
+    "Dispatch after commit so jobs only run for durable state.",
+    "At-least-once delivery means every job must be idempotent.",
+    "Pass IDs and context, not serialized models.",
+    "Separate queues by failure domain to avoid head-of-line blocking.",
+    "Permanent failures should fail fast with context, not consume the retry budget.",
+  ]}
+/>

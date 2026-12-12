@@ -1,0 +1,125 @@
+{
+  "code": "Module 05",
+  "number": 5,
+  "stageSlug": "database-api",
+  "slug": "relational-database",
+  "title": "Relational Database Engineering",
+  "summary": "PostgreSQL as an engineering material: modelling, integrity, indexes, migrations and query plans.",
+  "description": "This module treats the database as a designed component. You will model RetailOS entities, enforce invariants with constraints, design indexes for real access paths, evolve schemas safely and read EXPLAIN output with confidence.",
+  "level": "intermediate",
+  "estimatedHours": 12,
+  "status": "outline",
+  "prerequisites": [
+    "Module 04 — Laravel Application Fundamentals",
+    "Stage 1 assessment"
+  ],
+  "requiredAssessmentId": "stage-1-assessment",
+  "objectives": [
+    "Translate domain relationships into normalized PostgreSQL schemas.",
+    "Use primary, foreign, unique, check and exclusion constraints as correctness tools.",
+    "Design composite and partial indexes for specific query shapes.",
+    "Read query plans and connect them to index and schema decisions."
+  ],
+  "topics": [
+    "PostgreSQL data types",
+    "Normalization",
+    "Keys and constraints",
+    "Foreign key behavior",
+    "B-tree, hash, GIN and partial indexes",
+    "Index selectivity and covering indexes",
+    "Migrations",
+    "EXPLAIN and ANALYZE"
+  ],
+  "lessons": [
+    {
+      "id": "m05-l01",
+      "slug": "postgres-modeling",
+      "title": "Modeling Data in PostgreSQL",
+      "summary": "Choose types and relationships that reflect the domain rather than the moment.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Select appropriate PostgreSQL types for money, quantities and identifiers.",
+        "Model one-to-many and many-to-many relationships explicitly.",
+        "Avoid common over-normalization and under-normalization traps."
+      ]
+    },
+    {
+      "id": "m05-l02",
+      "slug": "normalization-integrity",
+      "title": "Normalization, Keys and Integrity",
+      "summary": "Make invalid states unrepresentable with the right keys and constraints.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Apply 1NF through 3NF to realistic schema proposals.",
+        "Choose natural versus surrogate keys deliberately.",
+        "Enforce invariants with check and exclusion constraints."
+      ]
+    },
+    {
+      "id": "m05-l03",
+      "slug": "indexes",
+      "title": "Indexes and Access Paths",
+      "summary": "Design indexes from queries, not from intuition.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Explain how B-tree indexes serve equality, range and ordering.",
+        "Design composite indexes with correct column order.",
+        "Use partial and covering indexes without over-indexing writes."
+      ]
+    },
+    {
+      "id": "m05-l04",
+      "slug": "migrations",
+      "title": "Migrations and Schema Evolution",
+      "summary": "Change schemas safely while the application is still serving traffic.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Write forward-only migrations with rollback awareness.",
+        "Plan multi-step migrations for zero-downtime changes.",
+        "Avoid locks and rewrites on large tables."
+      ]
+    },
+    {
+      "id": "m05-l05",
+      "slug": "query-plans",
+      "title": "Reading Query Plans",
+      "summary": "Use EXPLAIN ANALYZE to find the real bottleneck instead of guessing.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Read node types, row estimates and actual timings.",
+        "Distinguish estimate errors from genuine expensive operations.",
+        "Use plans to validate index and query changes."
+      ]
+    },
+    {
+      "id": "m05-l06",
+      "slug": "transactions-foundations",
+      "title": "Transactions and Atomicity",
+      "summary": "Group writes so partial failures cannot corrupt business state.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use transactions at the correct boundary.",
+        "Understand commit, rollback and savepoints.",
+        "Recognise transaction anti-patterns in application code."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-2-assessment",
+  "milestoneIds": [
+    "catalog-schema",
+    "inventory-schema"
+  ]
+}

@@ -1,0 +1,103 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## One request, many layers
+
+Every Laravel request follows the same path. Knowing it lets you answer three practical questions: where should this logic live, why is this middleware not running, and why is the response slow?
+
+1. The web server forwards to `public/index.php`.
+2. Composer's autoloader is registered.
+3. The application is bootstrapped: container, configuration, providers.
+4. The HTTP kernel handles the request.
+5. Global middleware runs.
+6. The router matches and resolves the route.
+7. Route middleware runs (auth, tenancy, throttling, bindings).
+8. The controller or closure is invoked.
+9. The response travels back through middleware.
+10. Terminable middleware runs; the response is sent; request memory is destroyed.
+
+<Callout variant="insight" title="Bootstrap is per request">
+  Under PHP-FPM, the container and all providers are rebuilt for every request. That is why a singleton is per request, not per process. Under Octane, the framework is booted once, which changes the state model.
+</Callout>
+
+## The kernel
+
+The HTTP kernel is the component that orchestrates bootstrapping and dispatch. It runs the global middleware stack, sends the request through the router and returns the response. Console requests use a separate kernel with a different bootstrap path.
+
+The kernel's `handle` method is deliberately small; most behaviour lives in the bootstrap classes and the router.
+
+## Routing and binding
+
+The router matches the method and URI, resolves the controller from the container, and applies route-model binding. Binding is convenient but easy to misuse:
+
+```php
+Route::get('/products/{product}', [ProductController::class, 'show']);
+```
+
+Laravel resolves `{product}` by primary key. It does **not** scope by tenant. In a multi-tenant application, either customize the binding with a tenant-aware query or resolve the model inside the controller through a scoped query.
+
+<Callout variant="danger" title="Route-model binding is not authorization">
+  A bound model says "this row exists", not "this user may see it". Always authorize the bound instance with a policy or a scoped query.
+</Callout>
+
+## Middleware ordering
+
+Middleware runs in the order listed. Order matters:
+
+- Trusted proxies should run before anything that reads the client IP.
+- CORS should run before auth for preflight requests.
+- Request ID and correlation context should run early so logs include them.
+- Authentication before tenancy resolution.
+- Tenancy resolution before authorization that depends on the tenant.
+- Throttling before expensive work.
+
+A middleware that runs too late sees a request that has already been partially processed; a middleware that runs too early may not have the data it needs.
+
+## Providers and bootstrapping
+
+Service providers are the registration unit. `register()` binds things into the container; `boot()` runs after all providers are registered and can use resolved services. Deferred providers are loaded only when one of their bindings is requested, which keeps the boot path smaller.
+
+```php
+final class InventoryServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->bind(StockLedger::class, EloquentStockLedger::class);
+    }
+
+    public function boot(): void
+    {
+        Event::listen(StockAdjusted::class, RecordAuditEntry::class);
+    }
+}
+```
+
+Configuration should be read through `config()`, not `env()`, outside config files. `env()` returns null when configuration is cached.
+
+## The response path
+
+Middleware unwinds in reverse order. A middleware can modify the response on the way out, which is how CORS headers, security headers and compression are applied. Terminable middleware runs after the response is sent; it is suitable for logging and metrics, not for changing the response.
+
+## Octane
+
+Octane keeps the application booted between requests. The request lifecycle is similar from the router's perspective, but the container, providers and static state persist. Code that assumed a fresh process must be audited: static caches, singletons holding request data, and listeners that accumulate.
+
+## Steps to debug "middleware not running"
+
+<Steps>
+  <Step title="Check the route list">`php artisan route:list` shows middleware attached to each route.</Step>
+  <Step title="Check the kernel">Global middleware lives in the HTTP kernel; route middleware is aliased in the same place.</Step>
+  <Step title="Check the group">A route inside a group inherits the group's middleware. Nested groups combine.</Step>
+  <Step title="Check the order">A middleware that throws or returns early prevents later ones from running.</Step>
+  <Step title="Check Octane">If the behaviour differs under Octane, suspect cached container state rather than routing.</Step>
+</Steps>
+
+<KeyTakeaways
+  items={[
+    "The framework is bootstrapped per request under PHP-FPM.",
+    "Global middleware, routing, route middleware, controller, response, terminate.",
+    "Route-model binding resolves by key, not by tenant or permission.",
+    "Middleware order determines whether context is available when needed.",
+    "Providers register bindings and boot behaviour; config caching changes env access.",
+    "Octane keeps the app alive and changes the state model.",
+  ]}
+/>

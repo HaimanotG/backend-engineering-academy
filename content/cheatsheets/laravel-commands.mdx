@@ -1,0 +1,248 @@
+import { Callout, KeyTakeaways } from "@/components/mdx";
+
+## Artisan essentials
+
+```bash
+php artisan route:list               # show routes and middleware
+php artisan route:list -v           # with middleware details
+php artisan make:model Product -mf  # model + migration + factory
+php artisan make:controller Api/ProductController --api
+php artisan make:request StoreProductRequest
+php artisan make:policy ProductPolicy --model=Product
+php artisan make:job SyncSupplierReceipt
+php artisan make:event StockAdjusted
+php artisan make:listener SendLowStockAlert --event=StockAdjusted
+php artisan make:test ProductContractTest --pest
+php artisan migrate --pretend       # print SQL without running
+php artisan migrate:fresh --seed
+php artisan db:seed --class=DemoSeeder
+php artisan tinker
+```
+
+## Cache and config
+
+```bash
+php artisan config:cache
+php artisan config:clear
+php artisan route:cache
+php artisan route:clear
+php artisan view:cache
+php artisan optimize           # config + routes + views
+php artisan optimize:clear     # clear them all
+```
+
+<Callout variant="warning" title="Never call env() outside config files">
+  When configuration is cached, `env()` returns `null`. Read `config('inventory.reservation_minutes')` in application code.
+</Callout>
+
+## Queues
+
+```bash
+php artisan queue:work --queue=notifications,default --tries=3
+php artisan queue:work --queue=integrations --timeout=60
+php artisan queue:failed
+php artisan queue:retry 123
+php artisan queue:retry all
+php artisan queue:forget 123
+php artisan queue:flush
+php artisan horizon
+php artisan horizon:status
+```
+
+## Routing
+
+```php
+Route::prefix('v1')->middleware(['auth:sanctum', 'tenant'])->group(function () {
+    Route::apiResource('products', ProductController::class);
+    Route::get('products/{product}/stock', [StockController::class, 'show']);
+});
+```
+
+- Route-model binding resolves by primary key, **not** by tenant. Always authorize the bound instance.
+- `route:list -v` is the fastest way to see which middleware is attached.
+
+## Validation
+
+```php
+final class StoreProductRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return $this->user()->can('create', Product::class);
+    }
+
+    public function rules(): array
+    {
+        return [
+            'sku' => ['required', 'string', 'max:32', new ValidSku()],
+            'name' => ['required', 'string', 'max:255'],
+            'category_id' => ['required', 'uuid', 'exists:categories,id'],
+            'quantity' => ['required', 'integer', 'min:0'],
+        ];
+    }
+}
+```
+
+```php
+$data = $request->validated(); // only validated keys
+```
+
+`authorize()` runs before `rules()`. Validation covers shape and range; domain invariants cover state.
+
+## Eloquent queries
+
+```php
+Product::query()
+    ->where('organisation_id', $tenantId)
+    ->where('status', Status::Active)
+    ->with(['category', 'supplier'])
+    ->withCount('movements')
+    ->orderByDesc('created_at')
+    ->paginate(50);
+
+Product::find($id);
+Product::findOrFail($id);
+Product::where('sku', $sku)->firstOrFail();
+
+Product::create($validated);
+$product->update($validated);
+$product->delete();
+```
+
+## Relationships
+
+```php
+// Model definitions
+public function category(): BelongsTo
+{
+    return $this->belongsTo(Category::class);
+}
+
+public function movements(): HasMany
+{
+    return $this->hasMany(StockMovement::class);
+}
+```
+
+```php
+$product->category;              // lazy: N+1 inside a loop
+$product->load('category');      // explicit
+$products = Product::with('category')->get();
+$products = Product::with('category.parent')->get();
+```
+
+## Transactions
+
+```php
+DB::transaction(function () use ($product, $quantity) {
+    $locked = Product::query()->whereKey($product->id)->lockForUpdate()->firstOrFail();
+
+    if ($locked->available_quantity < $quantity) {
+        throw new InsufficientStock($locked->sku, $quantity);
+    }
+
+    $locked->decrement('available_quantity', $quantity);
+    $locked->reservations()->create(['quantity' => $quantity]);
+}, attempts: 3);
+```
+
+- Keep transactions short: no HTTP calls, mail or long loops.
+- Lock rows in a deterministic order to avoid deadlocks.
+- Dispatch jobs with `->afterCommit()`.
+
+## Jobs
+
+```php
+final class SendReceiptNotification implements ShouldQueue
+{
+    use InteractsWithQueue, Queueable;
+
+    public int $tries = 5;
+    public int $timeout = 30;
+    public array $backoff = [10, 30, 60, 120];
+
+    public function __construct(
+        public readonly string $receiptId,
+        public readonly string $tenantId,
+    ) {}
+
+    public function handle(NotificationService $notifications): void
+    {
+        $notifications->sendReceipt($this->receiptId, $this->tenantId);
+    }
+}
+```
+
+- Pass IDs, not models.
+- Timeout must be shorter than the visibility timeout.
+- Call `$this->fail($e)` for permanent failures.
+
+## Policies
+
+```php
+final class ProductPolicy
+{
+    public function view(User $user, Product $product): bool
+    {
+        return $user->organisation_id === $product->organisation_id;
+    }
+
+    public function update(User $user, Product $product): bool
+    {
+        return $this->view($user, $product) && $user->hasRole('buyer', 'admin');
+    }
+}
+```
+
+```php
+$this->authorize('update', $product);
+Gate::allows('update', $product);
+```
+
+## Testing
+
+```php
+uses(RefreshDatabase::class);
+
+it('returns the documented envelope', function () {
+    Product::factory()->count(3)->create();
+
+    $this->getJson('/api/v1/products')
+        ->assertOk()
+        ->assertJsonStructure(['data' => [['id', 'sku']], 'meta' => ['total']]);
+});
+
+it('rejects an invalid payload', function () {
+    $this->postJson('/api/v1/products', [])
+        ->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed');
+});
+```
+
+```php
+$this->travelTo(now()->setTime(9, 0));
+$this->travel(15)->minutes();
+Queue::fake();
+Mail::fake();
+Event::fake([StockAdjusted::class]);
+Queue::assertPushed(SendReceiptNotification::class);
+```
+
+## Common traps
+
+- `$request->all()` passed to `create()`, bypassing mass-assignment protection.
+- Testing only the happy path.
+- Faking a job and asserting its side effect; the job never ran.
+- Forgetting `afterCommit` and dispatching jobs for rolled-back work.
+- A queue worker consuming the wrong connection or queue.
+
+<KeyTakeaways
+  items={[
+    "`authorize()` runs before validation, which avoids leaking details.",
+    "Route-model binding is not authorization and not tenant-scoped.",
+    "Eager load relationships the resource actually serializes.",
+    "Keep transactions short and lock in a deterministic order.",
+    "Queues are at-least-once; every handler must be idempotent.",
+    "Assert status, contract shape and persisted state in tests.",
+  ]}
+/>

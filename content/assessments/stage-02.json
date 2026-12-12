@@ -1,0 +1,24 @@
+{
+  "id": "stage-2-assessment",
+  "slug": "stage-2-database-api",
+  "title": "Stage 2 — Relational Databases and APIs",
+  "stageSlug": "database-api",
+  "summary": "Prove that you can model relational data, query it efficiently and expose a stable API.",
+  "description": "The Stage 2 assessment will combine schema-reading questions, SQL and Eloquent analysis, query-plan diagnosis, API contract decisions and a practical challenge to design and implement a procurement endpoint. It is being authored after the Stage 2 lesson bodies. The blueprint below defines its scope.",
+  "status": "planned",
+  "durationMinutes": 90,
+  "passScore": 70,
+  "questions": [],
+  "blueprint": [
+    "Relational modelling and constraint design",
+    "Normalisation versus deliberate denormalisation",
+    "Index selection and composite column order",
+    "Reading EXPLAIN ANALYZE output",
+    "Detecting and fixing N+1 queries",
+    "Eloquent relationship loading and serialization",
+    "Transaction boundaries in multi-step writes",
+    "REST resource design and status codes",
+    "Validation, error envelopes and pagination",
+    "Writing feature tests for contracts and query budgets"
+  ]
+}

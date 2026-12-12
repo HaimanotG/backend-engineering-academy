@@ -1,0 +1,24 @@
+{
+  "id": "stage-3-assessment",
+  "slug": "stage-3-architecture-concurrency",
+  "title": "Stage 3 — Architecture, Concurrency and Asynchrony",
+  "stageSlug": "advanced-architecture",
+  "summary": "Test the decisions that separate a working application from a correct, maintainable system.",
+  "description": "Stage 3 will assess domain boundaries, transaction and locking strategy, event design, queue reliability, caching and integration resilience. Questions will be scenario-driven: you will be given a failure or a design pressure and asked to choose and defend a response.",
+  "status": "planned",
+  "durationMinutes": 90,
+  "passScore": 70,
+  "questions": [],
+  "blueprint": [
+    "Bounded contexts and module contracts",
+    "Domain invariants and value objects",
+    "Lost updates, write skew and isolation levels",
+    "Row locking, lock ordering and deadlock retries",
+    "Domain events, listeners and transaction ordering",
+    "Queued jobs, retries, backoff and failure paths",
+    "Idempotent consumers and duplicate delivery",
+    "Cache-aside, invalidation and stampedes",
+    "External API timeouts, retries and anti-corruption layers",
+    "Designing a stock reservation workflow end to end"
+  ]
+}

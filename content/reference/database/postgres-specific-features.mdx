@@ -1,0 +1,167 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Use the database you have
+
+PostgreSQL is not a generic SQL box. It has features that remove whole categories of application code: JSONB for flexible attributes, partial indexes for soft deletes, generated columns for derived values, advisory locks for coordination and row-level security for tenancy. Reaching for these instead of reimplementing them badly is a mark of a senior engineer.
+
+## JSONB
+
+`jsonb` stores binary JSON and supports indexing, containment and path queries. `json` stores text and preserves whitespace and key order; it is rarely what you want.
+
+```sql
+CREATE TABLE products (
+    id uuid PRIMARY KEY,
+    sku text NOT NULL,
+    attributes jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX products_attributes_gin ON products USING gin (attributes);
+```
+
+Query with containment and path operators:
+
+```sql
+-- Products with a specific attribute
+SELECT * FROM products WHERE attributes @> '{"colour": "red"}';
+
+-- Nested value as text
+SELECT attributes #>> '{dimensions, width}' FROM products;
+```
+
+<Callout variant="warning" title="JSONB is not a schema substitute">
+  Flexible attributes are fine for optional, low-cardinality data. Anything you filter, join or enforce belongs in a column with a type and a constraint. A table whose business rules live inside a JSON blob is a document database with worse tooling.
+</Callout>
+
+Partial and expression indexes work directly on JSONB expressions:
+
+```sql
+CREATE INDEX products_brand_idx ON products ((attributes ->> 'brand'));
+```
+
+The query must use the same expression to use the index.
+
+## Partial indexes
+
+A partial index covers rows matching a predicate. It is smaller and cheaper when the predicate is selective and stable.
+
+```sql
+CREATE INDEX products_active_idx
+    ON products (organisation_id, name)
+    WHERE deleted_at IS NULL;
+```
+
+This is the natural companion to soft deletes: every live query filters `deleted_at IS NULL`, and the index only contains live rows. The catch is that queries must include the predicate; otherwise the planner cannot use the index.
+
+## Generated columns
+
+A generated column is computed from other columns and stored, or virtual.
+
+```sql
+ALTER TABLE products
+    ADD COLUMN search_vector tsvector
+    GENERATED ALWAYS AS (to_tsvector('english', coalesce(name, '') || ' ' || coalesce(description, '')))
+    STORED;
+```
+
+Stored generated columns are computed on write and can be indexed. They replace trigger-maintained denormalisation for simple derivations.
+
+## Advisory locks
+
+Advisory locks coordinate application work that is not row-scoped: ensuring one instance runs a scheduled job, serialising a migration, or guarding an external resource.
+
+```sql
+SELECT pg_try_advisory_lock(42);
+
+-- Do work
+
+SELECT pg_advisory_unlock(42);
+```
+
+`pg_try_advisory_lock` returns immediately; `pg_advisory_lock` blocks. Session-level locks are released when the connection closes; transaction-level locks (`pg_advisory_xact_lock`) are released at commit. Prefer the transaction-scoped form for jobs.
+
+They are cooperative: nothing forces other code to respect them.
+
+## Row-level security
+
+RLS enforces tenant or ownership rules inside the database, so a forgotten `WHERE` clause cannot leak rows.
+
+```sql
+ALTER TABLE products ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY products_tenant_isolation ON products
+    USING (organisation_id = current_setting('app.tenant_id', true)::uuid);
+```
+
+The session must set the tenant per transaction:
+
+```sql
+BEGIN;
+SET LOCAL app.tenant_id = '...';
+SELECT * FROM products;
+COMMIT;
+```
+
+<Callout variant="danger" title="Connection pools and session state">
+  `SET LOCAL` is scoped to the transaction, which is why it is safe with a pool. A plain `SET` persists on the connection and can leak the previous tenant's context to the next request. Use `SET LOCAL` inside every transaction, and fail closed when the setting is missing.
+</Callout>
+
+RLS is a strong backstop and a real operational cost: table owners and superusers bypass it unless `FORCE ROW LEVEL SECURITY` is set, and debugging an empty result because a policy filtered it is confusing. Adopt it deliberately for high-risk tables.
+
+## Upserts
+
+`INSERT ... ON CONFLICT` makes idempotent writes a single statement.
+
+```sql
+INSERT INTO stock_levels (organisation_id, sku, available)
+VALUES ($1, $2, $3)
+ON CONFLICT (organisation_id, sku)
+DO UPDATE SET available = stock_levels.available + EXCLUDED.available;
+```
+
+This is the foundation of counters and idempotency keys. It requires a unique constraint on the conflict target.
+
+## Full-text search
+
+Before adding a search service, check whether PostgreSQL is enough. `tsvector` with a GIN index handles ranked text search for moderate volumes.
+
+```sql
+CREATE INDEX products_search_idx ON products USING gin (search_vector);
+
+SELECT id, name, ts_rank(search_vector, query) AS rank
+FROM products, websearch_to_tsquery('english', $1) AS query
+WHERE search_vector @@ query
+ORDER BY rank DESC
+LIMIT 20;
+```
+
+## Steps to choose a feature
+
+<Steps>
+  <Step title="Identify the actual problem">Filtering, isolation, coordination or search. Each has a distinct tool.</Step>
+  <Step title="Check the constraints it requires">JSONB queries need indexes; RLS needs session setup; upserts need a unique key.</Step>
+  <Step title="Measure the cost">GIN indexes are larger and slower to write; RLS adds per-row evaluation.</Step>
+  <Step title="Prefer the database primitive">It is usually more correct and less code than reimplementing it in the application.</Step>
+  <Step title="Document the operational implications">Backups, migrations and debugging differ.</Step>
+</Steps>
+
+## Common traps
+
+- Using `json` instead of `jsonb` and losing indexing.
+- Querying JSONB without a matching GIN or expression index.
+- A partial index whose predicate the query does not include.
+- Session-level advisory locks that outlive the work and block the next run.
+- RLS without `SET LOCAL` and a fail-closed default.
+- Using RLS on every table and paying the complexity without the risk that justifies it.
+- `ON CONFLICT` without the unique constraint it depends on.
+
+<KeyTakeaways
+  items={[
+    "JSONB is for flexible, optional attributes; core fields belong in typed columns.",
+    "Partial indexes match soft-delete and status filters exactly.",
+    "Stored generated columns replace simple trigger-maintained denormalisation.",
+    "Advisory locks coordinate application work and are cooperative.",
+    "RLS enforces isolation in the database but requires per-transaction session context.",
+    "`ON CONFLICT` enables idempotent writes and atomic counters.",
+    "Evaluate PostgreSQL's own features before adding another service.",
+  ]}
+/>

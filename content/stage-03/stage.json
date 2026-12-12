@@ -1,0 +1,22 @@
+{
+  "number": 3,
+  "slug": "advanced-architecture",
+  "title": "Advanced Backend Architecture",
+  "shortTitle": "Architecture",
+  "tagline": "Structure complex domains and make correctness explicit when requests, jobs and money collide.",
+  "description": "This stage moves from framework usage to engineering judgment: SOLID boundaries, domain modelling, transaction design, locking, events, queues, caching and external integrations. RetailOS becomes a system with real invariants under concurrency.",
+  "outcomes": [
+    "Choose between actions, services, repositories and domain events with explicit trade-offs.",
+    "Reason about isolation levels, locks, deadlocks and transactional boundaries.",
+    "Design event-driven workflows that remain safe when handlers fail or run twice.",
+    "Operate queues, Redis and outbound integrations without hiding failure modes."
+  ],
+  "estimatedWeeks": 4,
+  "moduleSlugs": [
+    "domain-architecture",
+    "transactions-concurrency",
+    "events",
+    "queues",
+    "caching-integrations"
+  ]
+}

@@ -1,0 +1,98 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## EXPLAIN versus EXPLAIN ANALYZE
+
+`EXPLAIN` shows the plan the planner intends to use, with estimated costs and row counts. `EXPLAIN ANALYZE` executes the query and reports actual timings and rows. Use `ANALYZE` when you need the truth; use plain `EXPLAIN` when you cannot afford to run the query.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT p.id, p.name, c.name AS category
+FROM products p
+JOIN categories c ON c.id = p.category_id
+WHERE p.organisation_id = $1 AND p.status = 'active'
+ORDER BY p.created_at DESC
+LIMIT 50;
+```
+
+`BUFFERS` adds shared and local buffer reads, which tells you whether the query is doing I/O or reading cache.
+
+## Reading a plan
+
+Read from the innermost node outward. Each node has:
+
+- **Node type:** Seq Scan, Index Scan, Bitmap Heap Scan, Nested Loop, Hash Join, Sort, Aggregate.
+- **Cost:** estimated startup and total cost in arbitrary units.
+- **Rows:** estimated rows, then actual rows with ANALYZE.
+- **Width:** average row width in bytes.
+- **Time:** actual startup and total time with ANALYZE.
+
+The most important comparison is estimated versus actual rows. A large discrepancy means stale statistics or a correlation the planner does not know about, and it often explains a bad join order.
+
+## Scan types
+
+- **Seq Scan:** reads the whole table. Correct for small tables or when most rows match.
+- **Index Scan:** walks the index and fetches each row from the heap.
+- **Bitmap Heap Scan:** builds a bitmap of matching rows, then fetches them in physical order. Good for medium selectivity.
+- **Index Only Scan:** answers from the index when all needed columns are present and the visibility map is current.
+
+A sequential scan is not automatically bad. On a 200-row table it is the right choice.
+
+## Joins
+
+- **Nested Loop:** for each outer row, scan the inner. Good when the outer set is small and the inner is indexed.
+- **Hash Join:** builds a hash of one side. Good for larger sets without useful indexes.
+- **Merge Join:** sorts both sides and merges. Good for large, pre-sorted inputs.
+
+A nested loop with a sequential inner scan is a common disaster: it turns an O(n) join into O(n²).
+
+## Sorts and limits
+
+A `Sort` node may spill to disk if `work_mem` is too small. An index that matches the `ORDER BY` can eliminate the sort entirely.
+
+```sql
+CREATE INDEX products_recent_idx
+    ON products (organisation_id, status, created_at DESC);
+```
+
+With this index, the query above can read rows in order and stop after 50, instead of sorting the whole result.
+
+## Statistics
+
+The planner relies on statistics from `ANALYZE` (or autovacuum). After a bulk load, run `ANALYZE` on the affected tables. For correlated columns, extended statistics can help.
+
+```sql
+CREATE STATISTICS products_org_status (dependencies)
+ON organisation_id, status FROM products;
+```
+
+## Steps to diagnose a slow query
+
+<Steps>
+  <Step title="Get the real SQL">Use the actual parameters; a generic plan may differ.</Step>
+  <Step title="Run EXPLAIN ANALYZE with BUFFERS">Measure, do not guess.</Step>
+  <Step title="Compare estimated and actual rows">A big gap points to statistics or a predicate the planner misreads.</Step>
+  <Step title="Find the most expensive node">Focus on time, not cost, when ANALYZE is available.</Step>
+  <Step title="Check for sequential scans on large tables">They may be correct, but verify the row count.</Step>
+  <Step title="Check sorts and spills">Look for `Sort Method: external merge Disk`.</Step>
+  <Step title="Add or adjust an index, then re-measure">Verify the plan actually changed.</Step>
+</Steps>
+
+## Common traps
+
+- Optimising based on cost estimates without ANALYZE.
+- Adding an index that the query cannot use because of a cast or function.
+- Assuming a sequential scan is always a bug.
+- Ignoring a large estimated-versus-actual row gap.
+- Testing with tiny data where the planner chooses a different plan.
+- Forgetting to run `ANALYZE` after a bulk import.
+
+<KeyTakeaways
+  items={[
+    "`EXPLAIN ANALYZE` executes and measures; `EXPLAIN` only estimates.",
+    "Estimated versus actual rows is the most diagnostic comparison.",
+    "Scan type depends on selectivity; a sequential scan can be correct.",
+    "A nested loop with a sequential inner scan is often the real problem.",
+    "Indexes can eliminate sorts and enable index-only scans.",
+    "Statistics quality determines plan quality.",
+  ]}
+/>

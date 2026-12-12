@@ -1,0 +1,203 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+A regional manager submitted a purchase order to a supplier. The request timed out. They clicked submit again. RetailOS created a second order and sent it again. The supplier shipped twice, and the reconciliation took two weeks.
+
+Retries are not exceptional. Clients retry, gateways retry, queues redeliver, and people double-click. An API that cannot safely handle a repeated request is an API that will eventually duplicate money. This lab makes purchase order submission and supplier callbacks idempotent.
+
+## The semantics you are promising
+
+Idempotency does not mean "the endpoint does nothing twice". It means:
+
+- A request with the same idempotency key and the same payload returns the original result, including the original status code and body.
+- A request with the same key but a different payload is a conflict (409), not a silent overwrite.
+- Concurrent requests with the same key produce one side effect and the same result for both callers.
+- Records expire after a defined retention window; after that, the key may be reused.
+
+<Callout variant="insight" title="Idempotency is a storage problem">
+  The algorithm is easy; the hard part is durable storage. You need a unique constraint on the key, a stored response (or a reference to the resource), and a transaction that makes the side effect and the key record atomic.
+</Callout>
+
+## Requirements
+
+1. `POST /api/v1/purchase-orders/{id}/submit` requires an `Idempotency-Key` header. Missing key returns 400 with `idempotency.key_missing`.
+2. The key is scoped per tenant and per endpoint. The same key used on two different endpoints is not a match.
+3. The first request stores the key, a request fingerprint, the response status and body, and the resource ID.
+4. Concurrent duplicates wait for the first to finish and return the same response, or receive a 409 `idempotency.in_progress` with `Retry-After`.
+5. A different payload with the same key returns 409 `idempotency.key_reuse`.
+6. Supplier webhooks deduplicate on the supplier's event ID, not on a hash of the body.
+7. Processed message records are retained for 30 days and cleaned by a scheduled job.
+8. Every duplicate is counted in a metric so the team can see how often clients retry.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Write the state machine">
+    Submission moves an order from draft to submitted. Decide what the response contains on the first call and on a replay. The replay must be byte-identical for the same key.
+  </Step>
+  <Step title="Create the idempotency table">
+    Columns: `id`, `tenant_id`, `scope`, `key`, `request_hash`, `status`, `response_status`, `response_body`, `resource_id`, `locked_at`, `expires_at`. A unique index on `(tenant_id, scope, key)` is the core guarantee.
+  </Step>
+  <Step title="Make the write atomic">
+    Open a transaction, attempt the insert, and let the unique constraint decide the winner. The loser reads the winner's record. Do not do a check-then-insert across two statements without handling the race.
+  </Step>
+  <Step title="Handle in-progress requests">
+    If the record exists but has no response yet, return 409 with `Retry-After: 1`. Alternatively, block briefly on a row lock. Choose one and document it; clients need deterministic behaviour.
+  </Step>
+  <Step title="Fingerprint the request">
+    Hash the method, path, tenant and canonicalised payload. On replay, compare the hash. A mismatch is key reuse, not a cache hit.
+  </Step>
+  <Step title="Deduplicate webhooks">
+    Store the supplier event ID with a unique constraint. Validate the signature, then insert the event record and apply the effect in one transaction. A duplicate is a no-op that returns 200.
+  </Step>
+  <Step title="Expire and clean">
+    Add a scheduled command that deletes or archives records older than the retention window. Decide whether expired keys may be reused; document the consequence.
+  </Step>
+  <Step title="Test the races">
+    Fire two concurrent requests with the same key and assert one order, one response, and two identical bodies. Fire the same key with a different payload and assert a 409.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- A replayed submission returns the original status and body and creates no second order.
+- Two concurrent submissions with the same key create exactly one order.
+- The same key with a different payload returns 409 `idempotency.key_reuse`.
+- A missing key on a protected endpoint returns 400.
+- A duplicate supplier webhook produces no second stock movement.
+- Duplicate counts are recorded in a metric or log.
+- Retention and cleanup are documented and tested.
+
+## Testing
+
+```php title="tests/Feature/IdempotencyTest.php"
+it('replays the original response for the same key', function () {
+    $order = PurchaseOrder::factory()->draft()->create();
+    $key = Str::uuid()->toString();
+
+    $first = $this->postJson("/api/v1/purchase-orders/{$order->id}/submit", [], [
+        'Idempotency-Key' => $key,
+    ])->assertStatus(202);
+
+    $second = $this->postJson("/api/v1/purchase-orders/{$order->id}/submit", [], [
+        'Idempotency-Key' => $key,
+    ])->assertStatus(202);
+
+    expect($second->json())->toBe($first->json())
+        ->and(PurchaseOrder::query()->submitted()->count())->toBe(1);
+});
+
+it('rejects reuse with a different payload', function () {
+    $order = PurchaseOrder::factory()->draft()->create();
+    $key = Str::uuid()->toString();
+
+    $this->postJson("/api/v1/purchase-orders/{$order->id}/submit", ['note' => 'a'], [
+        'Idempotency-Key' => $key,
+    ]);
+
+    $this->postJson("/api/v1/purchase-orders/{$order->id}/submit", ['note' => 'b'], [
+        'Idempotency-Key' => $key,
+    ])->assertStatus(409)
+        ->assertJsonPath('error.code', 'idempotency.key_reuse');
+});
+
+it('handles concurrent duplicates', function () {
+    $order = PurchaseOrder::factory()->draft()->create();
+    $key = Str::uuid()->toString();
+
+    $responses = runConcurrently(5, fn () => $this->postJson(
+        "/api/v1/purchase-orders/{$order->id}/submit",
+        [],
+        ['Idempotency-Key' => $key],
+    ));
+
+    expect(collect($responses)->where('status', 202)->count())->toBeGreaterThan(0)
+        ->and(PurchaseOrder::query()->submitted()->count())->toBe(1);
+});
+```
+
+```php title="Webhook deduplication"
+it('ignores a duplicate supplier event', function () {
+    $event = ['id' => 'evt_123', 'type' => 'order.confirmed', 'order_id' => 'PO-1'];
+
+    $this->postJson('/api/webhooks/supplier', $event)->assertOk();
+    $this->postJson('/api/webhooks/supplier', $event)->assertOk();
+
+    expect(StockMovement::query()->count())->toBe(1);
+});
+```
+
+<Callout variant="danger" title="Do not deduplicate webhooks by body hash">
+  Suppliers legitimately resend the same body with a new signature or timestamp. Deduplicate on the event ID they provide, and store the raw payload for replay and audit.
+</Callout>
+
+## Progressive hints
+
+<Hint title="Hint 1 — Where does the unique constraint go?">
+  `(tenant_id, scope, idempotency_key)`. Including the endpoint scope prevents one key from colliding across different operations. A tenant dimension prevents one organisation from probing another's keys.
+</Hint>
+
+<Hint title="Hint 2 — What should the stored response include?">
+  Status, headers that matter (such as `Location`), body and resource ID. Replaying only the body is not enough if clients depend on the status or a header.
+</Hint>
+
+<Hint title="Hint 3 — How do I avoid two in-flight requests?">
+  Insert the key record with a unique constraint before doing the work. The winner proceeds; the loser sees a conflicting row and returns 409 `idempotency.in_progress` with `Retry-After`. This is simpler and more predictable than blocking on a lock.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Store the full response", strengths: "Exact replay; simplest client behaviour", costs: "Storage; must handle sensitive fields carefully", useWhen: "Most write endpoints" },
+    { approach: "Store a reference and re-fetch", strengths: "Less storage; response reflects current state", costs: "Not a true replay; the resource may have changed", useWhen: "Resources that are immutable after creation" },
+    { approach: "409 while in progress", strengths: "No long-held locks; predictable", costs: "Client must retry after a delay", useWhen: "Long-running submissions" },
+    { approach: "Blocking wait", strengths: "Client gets a result in one call", costs: "Holds a connection; risk of timeouts under load", useWhen: "Very short operations with low contention" },
+  ]}
+/>
+
+## Common mistakes
+
+- Storing idempotency keys in Redis without durability guarantees, then losing them on restart.
+- Checking for an existing key and inserting in a separate transaction, leaving a race.
+- Scoping the key globally instead of per tenant and endpoint.
+- Replaying only the body and losing the status code.
+- Retaining keys forever, growing a table nobody prunes.
+- Treating a duplicate webhook as an error and causing the supplier to retry forever.
+- Forgetting that an idempotent endpoint is not the same as a safe-to-repeat queued job.
+
+## Submission
+
+Save the PR link and include the retention policy and a sample of the idempotency record. In the reflection, describe how a duplicate moves through your system from the client's first retry to the final response.
+
+<Challenge
+  title="Idempotency for goods receiving"
+  deliverables={[
+    "A receiving endpoint that accepts a receipt reference and is safe to retry.",
+    "Deduplication of supplier delivery notes by their document number.",
+    "A test that replays a partial receipt and asserts no double-posting.",
+    "A note on what happens when two receipts for the same line arrive out of order.",
+  ]}
+>
+  Apply the same pattern to goods receiving. The receipt document number is the natural idempotency key. Handle partial receipts, out-of-order delivery and a supplier that resends the same document with a corrected quantity.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Retries are normal; duplicate side effects are the bug.",
+    "A unique constraint on (tenant, scope, key) is the core guarantee.",
+    "Store the original status and body to replay exactly.",
+    "A different payload under the same key is a conflict, not a cache hit.",
+    "Deduplicate webhooks on the supplier's event ID, not a body hash.",
+    "Retention and cleanup are part of the design, not an afterthought.",
+  ]}
+/>

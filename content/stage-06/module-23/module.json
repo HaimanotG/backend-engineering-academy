@@ -1,0 +1,109 @@
+{
+  "code": "Module 23",
+  "number": 23,
+  "stageSlug": "final-project",
+  "slug": "production-hardening",
+  "title": "Production Hardening",
+  "summary": "Architecture review, incident response, performance forensics and a security review of the real system.",
+  "description": "This module simulates the work senior engineers do before and after launch: review the architecture, respond to incidents, investigate a performance regression and audit the security posture. Each exercise includes evidence and constraints.",
+  "level": "advanced",
+  "estimatedHours": 12,
+  "status": "outline",
+  "prerequisites": [
+    "All previous stages"
+  ],
+  "requiredAssessmentId": "stage-5-assessment",
+  "objectives": [
+    "Run a structured architecture review with written findings.",
+    "Lead an incident investigation from symptom to root cause.",
+    "Produce a performance investigation report with evidence.",
+    "Complete a security review and prioritized remediation plan."
+  ],
+  "topics": [
+    "Architecture review",
+    "Incident command",
+    "Root cause analysis",
+    "Performance forensics",
+    "Security review",
+    "Release readiness",
+    "Risk registers"
+  ],
+  "lessons": [
+    {
+      "id": "m23-l01",
+      "slug": "architecture-review",
+      "title": "Architecture Review: RetailOS",
+      "summary": "Evaluate boundaries, coupling and failure modes against the business model.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Review module boundaries and dependency direction.",
+        "Identify single points of failure and hidden coupling.",
+        "Write decisions and follow-ups."
+      ]
+    },
+    {
+      "id": "m23-l02",
+      "slug": "incident-response",
+      "title": "Production Incident Response",
+      "summary": "Work a realistic outage with incomplete information.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Establish roles and communication.",
+        "Mitigate before diagnosing completely.",
+        "Write a blameless postmortem."
+      ]
+    },
+    {
+      "id": "m23-l03",
+      "slug": "performance-investigation",
+      "title": "Performance Investigation",
+      "summary": "Find the cause of a latency regression under production constraints.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Form and test hypotheses with evidence.",
+        "Correlate metrics, traces and query plans.",
+        "Recommend a fix with measured impact."
+      ]
+    },
+    {
+      "id": "m23-l04",
+      "slug": "security-review",
+      "title": "Security Review",
+      "summary": "Audit a multi-tenant API for authorization, injection and secret risks.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Review access control paths end to end.",
+        "Test injection and tenant isolation.",
+        "Prioritize remediation by exploitability and impact."
+      ]
+    },
+    {
+      "id": "m23-l05",
+      "slug": "release-readiness",
+      "title": "Release Readiness",
+      "summary": "Decide whether a system is safe to launch.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Build a release checklist from real risks.",
+        "Verify migrations, backups and rollback.",
+        "Define launch monitoring and ownership."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-6-assessment",
+  "milestoneIds": [
+    "production-hardening",
+    "deployment"
+  ]
+}

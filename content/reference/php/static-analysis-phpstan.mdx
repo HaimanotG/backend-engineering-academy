@@ -1,0 +1,129 @@
+import { Callout, KeyTakeaways, Term, TradeoffTable } from "@/components/mdx";
+
+## What static analysis buys you
+
+PHP checks types at runtime. That catches many errors, but only when the code path executes. Static analysis reads the code without running it and reports impossible types, missing methods, bad array shapes and unsafe null access. On a large codebase, it is the difference between finding a bug in review and finding it in production.
+
+## PHPStan levels
+
+PHPStan's levels are cumulative. Level 0 is permissive; level 8 (and `max` in newer versions) is strict. Most production codebases should target 8 for domain and application code.
+
+| Level | Adds |
+| --- | --- |
+| 0–2 | Basic unknown classes, methods and functions |
+| 3–5 | Return types, argument types, property types |
+| 6 | Missing type hints reported |
+| 7 | Union type handling, partial invalid types |
+| 8 | Nullsafe checks, strict mixed handling |
+| max | Everything, including precise array shapes |
+
+```neon title="phpstan.neon"
+includes:
+    - vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: 8
+    paths:
+        - app
+        - tests
+    treatPhpDocTypesAsCertain: false
+```
+
+`treatPhpDocTypesAsCertain: false` avoids treating an annotation as a runtime guarantee, which is important when data comes from the outside world.
+
+## Generics by example
+
+PHPStan supports templates in PHPDoc. They let you express collection element types that the runtime cannot.
+
+```php
+/**
+ * @template T of object
+ */
+final class Collection
+{
+    /** @var list<T> */
+    private array $items = [];
+
+    /**
+     * @param T $item
+     */
+    public function add(object $item): void
+    {
+        $this->items[] = $item;
+    }
+
+    /**
+     * @return list<T>
+     */
+    public function all(): array
+    {
+        return $this->items;
+    }
+}
+```
+
+Now `Collection<Product>` is understood by the analyser, and returning a `Product` where a `Supplier` is expected is caught.
+
+## Array shapes
+
+Shapes are often more useful than a generic wrapper for boundary data.
+
+```php
+/**
+ * @param array{
+ *     sku: string,
+ *     quantity: int,
+ *     unit_cost_minor: int
+ * } $row
+ */
+function importRow(array $row): void {}
+```
+
+<Callout variant="warning" title="Shapes are static, not runtime">
+  PHPStan verifies that the code uses the documented keys and types. It does not verify that an incoming JSON payload matches. Validate external input before assuming the shape.
+</Callout>
+
+## Baselines
+
+A baseline records existing errors so you can adopt analysis incrementally. It is a migration tool, not a permanent policy.
+
+- Acceptable: a baseline on a legacy codebase with a plan to shrink it.
+- Unacceptable: a baseline on new code.
+- Dangerous: a baseline that grows with every feature.
+
+Prefer narrow `ignoreErrors` entries with comments explaining why a specific pattern is necessary.
+
+## Larastan
+
+Larastan teaches PHPStan about Laravel's magic: container bindings, model properties, facades, route model binding and relationship return types. Without it, level 8 on a Laravel app produces noise about magic methods that are real at runtime.
+
+## In CI
+
+1. Run PHPStan on every pull request.
+2. Fail on new errors; allow an existing baseline to remain temporarily.
+3. Run the same configuration locally and in CI.
+4. Cache the result directory to keep runs fast.
+5. Treat new errors as review comments, not as a separate cleanup task.
+
+<Callout variant="insight" title="Types are design feedback">
+  A persistent PHPStan error is often telling you that a method has too many responsibilities or that a value should be a domain type. Fix the design, not the annotation.
+</Callout>
+
+## Common traps
+
+- Suppressing errors with `@phpstan-ignore` without a comment.
+- Using `mixed` to silence a complaint.
+- A baseline that grows silently.
+- Running analysis only in CI, so developers never see it.
+- Annotating array shapes that external data does not satisfy.
+
+<KeyTakeaways
+  items={[
+    "Static analysis catches errors that runtime tests may never execute.",
+    "Target level 8 for domain and application code.",
+    "Generics and array shapes describe what the runtime cannot express.",
+    "A baseline is a migration tool, not a permanent policy.",
+    "Larastan is required for accurate analysis of Laravel magic.",
+    "A persistent error is often a design signal.",
+  ]}
+/>

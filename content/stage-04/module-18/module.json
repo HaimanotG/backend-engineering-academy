@@ -1,0 +1,109 @@
+{
+  "code": "Module 18",
+  "number": 18,
+  "stageSlug": "testing-production",
+  "slug": "deployment",
+  "title": "Deployment and DevOps",
+  "summary": "Docker, Nginx, PHP-FPM, CI/CD, zero-downtime releases and backups you have actually restored.",
+  "description": "Deployment is a repeatable process, not a heroic event. This module containerizes RetailOS, tunes the web and process stack, builds a GitHub Actions pipeline, deploys without downtime and proves backups can be restored.",
+  "level": "advanced",
+  "estimatedHours": 10,
+  "status": "outline",
+  "prerequisites": [
+    "Module 15 — Testing Strategies"
+  ],
+  "requiredAssessmentId": "stage-4-assessment",
+  "objectives": [
+    "Build a production-grade Docker image for a Laravel application.",
+    "Tune Nginx and PHP-FPM for predictable concurrency.",
+    "Automate testing, building and deployment with GitHub Actions.",
+    "Plan zero-downtime releases and tested database recovery."
+  ],
+  "topics": [
+    "Docker and multi-stage builds",
+    "Nginx",
+    "PHP-FPM pools",
+    "Environment and secrets",
+    "GitHub Actions",
+    "Release strategies",
+    "Migrations during deploy",
+    "Backups and restore drills"
+  ],
+  "lessons": [
+    {
+      "id": "m18-l01",
+      "slug": "docker",
+      "title": "Dockerizing a Laravel Application",
+      "summary": "Create small, reproducible images with correct permissions and health checks.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Write multi-stage builds with cached dependencies.",
+        "Run as a non-root user with production PHP settings.",
+        "Separate web, worker and scheduler processes."
+      ]
+    },
+    {
+      "id": "m18-l02",
+      "slug": "nginx-fpm",
+      "title": "Nginx, PHP-FPM and Process Tuning",
+      "summary": "Match process configuration to memory and concurrency.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Configure Nginx location and fastcgi behavior.",
+        "Tune PHP-FPM pool sizing from memory budgets.",
+        "Diagnose 502s, queueing and slow upstreams."
+      ]
+    },
+    {
+      "id": "m18-l03",
+      "slug": "github-actions",
+      "title": "CI/CD with GitHub Actions",
+      "summary": "Build one pipeline that tests, builds and deploys deterministically.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Cache safely and run parallel jobs.",
+        "Build and tag immutable artifacts.",
+        "Gate deployment on health checks."
+      ]
+    },
+    {
+      "id": "m18-l04",
+      "slug": "zero-downtime",
+      "title": "Zero-Downtime Deployment",
+      "summary": "Release code and schema changes without dropping requests.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use atomic releases and shared storage.",
+        "Order migrations for backward compatibility.",
+        "Drain workers and restart gracefully."
+      ]
+    },
+    {
+      "id": "m18-l05",
+      "slug": "backups",
+      "title": "Backups, Restores and Recovery Drills",
+      "summary": "A backup you have not restored is a hope, not a control.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Design backup frequency and retention.",
+        "Automate restore verification.",
+        "Set recovery objectives and test them."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-4-assessment",
+  "milestoneIds": [
+    "deployment"
+  ]
+}

@@ -1,0 +1,92 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Why the engine matters
+
+You do not need to read PHP's C source to be effective, but you do need a correct model of how a request becomes executed code. Most "PHP is slow" or "PHP has no types" claims come from a wrong model of the engine. The Zend Engine is a virtual machine that compiles PHP source to opcodes and executes them. Understanding that pipeline explains OPcache, JIT, request memory and why long-lived workers behave differently.
+
+## From source to opcodes
+
+When PHP includes a file, it runs four phases:
+
+1. **Lexing** turns the source into tokens.
+2. **Parsing** builds an abstract syntax tree.
+3. **Compilation** lowers the AST into opcodes — a compact instruction set for the Zend VM.
+4. **Execution** runs the opcodes against request memory.
+
+The important detail is that PHP is compiled on every request unless the compiled form is cached. <Term definition="A compiled instruction for the Zend virtual machine.">Opcodes</Term> are not machine code; they are an intermediate representation the VM interprets. This is why PHP can be fast enough for web workloads while remaining portable.
+
+```php title="A rough mental model of one file"
+source.php
+  └─ lexer → tokens
+       └─ parser → AST
+            └─ compiler → opcodes
+                 └─ Zend VM → output
+```
+
+## OPcache changes the cost model
+
+OPcache stores compiled opcodes in shared memory, keyed by absolute file path and validated against file metadata. If nothing changed, the parser and compiler are skipped. For a typical Laravel application with thousands of files, this is the difference between tens of milliseconds and single-digit milliseconds of bootstrap time.
+
+The cache does not store application state. A common misconception is that OPcache "keeps objects in memory". It does not. It keeps code. Your container, models and static properties are rebuilt per request.
+
+```ini title="Production-oriented OPcache settings"
+opcache.enable=1
+opcache.memory_consumption=192
+opcache.interned_strings_buffer=16
+opcache.max_accelerated_files=20000
+opcache.validate_timestamps=0
+```
+
+With `validate_timestamps=0`, PHP does not stat files on every request. You must reload PHP-FPM on deploy. That is the correct trade for production and a bad one for development.
+
+## The JIT
+
+The just-in-time compiler can translate hot opcode sequences into machine code. It helps CPU-bound code: image processing, parsers, cryptography, heavy loops. It does not help a request that spends 90% of its time waiting for PostgreSQL. Enabling JIT without profiling is a common cargo-cult optimisation.
+
+<Callout variant="insight" title="Measure the workload, then choose">
+  A Laravel CRUD endpoint is database-bound. OPcache matters; JIT usually does not. A CLI data-processing job is CPU-bound; JIT may matter. The engine does not decide for you — the profile does.
+</Callout>
+
+## Request memory and teardown
+
+At the end of a request, the engine destroys the symbol tables, userland objects and request memory. Reference counting frees most values; a cycle collector handles circular references. This is why PHP has no cross-request memory leaks in the Node sense: the process may be reused, but the request's memory is not.
+
+Long-lived runtimes break this assumption. Laravel Octane, queue workers and ReactPHP keep the process and often the application container alive across units of work. In those environments, retained state is a design decision, and leaked state is a correctness bug.
+
+## Execution is single-threaded per request
+
+A single PHP request executes one opcode at a time. That does not make the application single-threaded: PHP-FPM runs many workers, queue workers run in parallel, and all of them share a database. Concurrency is a property of the deployment, not the language. This distinction is the root of most read-modify-write bugs.
+
+## Steps to reason about a performance problem
+
+<Steps>
+  <Step title="Separate bootstrap from work">
+    Time the framework boot separately from the endpoint logic. If bootstrap dominates, OPcache or Octane is relevant.
+  </Step>
+  <Step title="Separate CPU from waiting">
+    Profile; do not guess. If the process is idle waiting on I/O, more CPU will not help.
+  </Step>
+  <Step title="Check opcode cache hit rate">
+    A low hit rate or frequent restarts means you are recompiling. Check `opcache_get_status()` in a safe environment.
+  </Step>
+  <Step title="Check memory per worker">
+    Memory limits are per process. A high limit with many workers can exhaust the host before CPU is saturated.
+  </Step>
+</Steps>
+
+## Common misconceptions
+
+- "PHP interprets line by line." It compiles to opcodes first.
+- "OPcache caches data." It caches compiled code.
+- "PHP is single-threaded, so there are no races." One request is single-threaded; the system is not.
+- "JIT makes everything faster." It helps CPU-bound code, not I/O-bound requests.
+
+<KeyTakeaways
+  items={[
+    "PHP compiles source to opcodes and executes them on the Zend VM.",
+    "OPcache stores compiled code, not application state.",
+    "JIT is a CPU-bound optimisation; profile before enabling it.",
+    "Request memory is destroyed after each request under PHP-FPM.",
+    "Long-lived runtimes change the state model and require explicit cleanup.",
+  ]}
+/>

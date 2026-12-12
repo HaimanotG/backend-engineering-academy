@@ -1,0 +1,126 @@
+{
+  "code": "Module 06",
+  "number": 6,
+  "stageSlug": "database-api",
+  "slug": "eloquent",
+  "title": "Eloquent ORM and Query Builder",
+  "summary": "Use Eloquent as a powerful persistence tool without letting its conveniences hide SQL or performance.",
+  "description": "Eloquent rewards engineers who understand the SQL it generates. This module covers model lifecycle, relationships, eager loading, casts, scopes, raw expressions and the patterns that keep large models maintainable.",
+  "level": "intermediate",
+  "estimatedHours": 11,
+  "status": "outline",
+  "prerequisites": [
+    "Module 05 — Relational Database Engineering"
+  ],
+  "requiredAssessmentId": "stage-1-assessment",
+  "objectives": [
+    "Explain the SQL and lifecycle behind common Eloquent calls.",
+    "Model relationships and eliminate N+1 queries with eager loading.",
+    "Use scopes, casts and attribute objects to encode behavior.",
+    "Know when to drop to the query builder or raw SQL."
+  ],
+  "topics": [
+    "Models and hydration",
+    "Mass assignment",
+    "Relationships",
+    "Eager and lazy loading",
+    "Casts and accessors",
+    "Local and global scopes",
+    "Query builder",
+    "Transactions and upserts",
+    "N+1 diagnosis"
+  ],
+  "lessons": [
+    {
+      "id": "m06-l01",
+      "slug": "eloquent-models",
+      "title": "Eloquent Models and the Persistence Lifecycle",
+      "summary": "Understand hydration, dirty tracking, events and the cost of treating models as domain objects.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Trace a model from query to hydrated instance and back.",
+        "Use casts and fillable/guarded settings deliberately.",
+        "Recognise where model events create hidden coupling."
+      ]
+    },
+    {
+      "id": "m06-l02",
+      "slug": "relationships",
+      "title": "Relationships and Eager Loading",
+      "summary": "Model graphs correctly and load them without multiplying queries.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Choose between hasMany, belongsToMany and polymorphic relations.",
+        "Use with(), load() and constrained eager loads.",
+        "Diagnose relationship cardinality mistakes."
+      ]
+    },
+    {
+      "id": "m06-l03",
+      "slug": "query-builder",
+      "title": "Query Builder, SQL and Raw Expressions",
+      "summary": "Drop a level of abstraction when the ORM obscures the query you need.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Build complex queries with the query builder.",
+        "Use raw expressions safely with bindings.",
+        "Decide when SQL is clearer than Eloquent."
+      ]
+    },
+    {
+      "id": "m06-l04",
+      "slug": "casts-scopes",
+      "title": "Casts, Scopes and Attribute Objects",
+      "summary": "Encode recurring behavior once instead of repeating it in every caller.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Create custom casts and value objects.",
+        "Write composable local and global scopes.",
+        "Avoid global scopes that silently change reports and jobs."
+      ]
+    },
+    {
+      "id": "m06-l05",
+      "slug": "n-plus-one",
+      "title": "Diagnosing N+1 Problems",
+      "summary": "Find and fix the performance bug that hides behind clean-looking code.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Detect N+1 queries with logs and tooling.",
+        "Fix N+1 with eager loading and aggregate subqueries.",
+        "Prevent regressions with query-count assertions."
+      ]
+    },
+    {
+      "id": "m06-l06",
+      "slug": "advanced-eloquent",
+      "title": "Advanced Eloquent Patterns",
+      "summary": "Subqueries, upserts, chunking and the limits of the active record model.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use subqueries and whereHas efficiently.",
+        "Stream large datasets with cursor and chunkById.",
+        "Recognise when a separate read model is justified."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-7"
+  ],
+  "assessmentId": "stage-2-assessment",
+  "milestoneIds": [
+    "catalog-api"
+  ]
+}

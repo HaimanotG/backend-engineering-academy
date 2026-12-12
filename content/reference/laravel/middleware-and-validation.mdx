@@ -1,0 +1,138 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## The HTTP boundary
+
+Middleware and form requests are the two places where an HTTP request is turned into something the application can trust. Middleware handles cross-cutting concerns; form requests handle validation, authorization and input shaping. Getting the boundary right keeps controllers thin and domain code free of HTTP details.
+
+## Middleware
+
+Middleware wraps the request. It can modify the request, short-circuit with a response, or modify the response on the way out.
+
+```php
+final class ResolveTenant
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $tenant = Tenant::query()
+            ->where('slug', $request->header('X-Tenant'))
+            ->firstOrFail();
+
+        app()->instance(TenantContext::class, new TenantContext($tenant));
+
+        return $next($request);
+    }
+}
+```
+
+Order matters. Tenant resolution must run before authorization that depends on the tenant, and after authentication. Request ID middleware should run early so every log line carries it.
+
+## Terminable middleware
+
+Terminable middleware runs after the response is sent. It is suitable for logging, metrics and cleanup, not for changing the response.
+
+```php
+public function terminate(Request $request, Response $response): void
+{
+    Metrics::timing('http.request', $request->startedAt);
+}
+```
+
+## Form requests
+
+A form request combines validation rules, authorization and a place to shape input into a DTO.
+
+```php
+final class ReceiveGoodsRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return $this->user()->can('receive', $this->route('purchaseOrder'));
+    }
+
+    public function rules(): array
+    {
+        return [
+            'lines' => ['required', 'array', 'min:1'],
+            'lines.*.line_id' => ['required', 'uuid', 'distinct'],
+            'lines.*.quantity' => ['required', 'integer', 'min:1'],
+            'lines.*.reason' => ['nullable', 'string', 'max:255'],
+        ];
+    }
+}
+```
+
+<Callout variant="insight" title="Authorization before validation">
+  A form request runs `authorize()` before `rules()`. If authorization fails, validation does not run, which avoids leaking validation details to an unauthorized caller. Keep it that way; do not move authorization into the controller after validation.
+</Callout>
+
+## Validation is not a domain invariant
+
+Validation checks the shape and range of input. It does not enforce business rules that depend on state: whether stock is available, whether the order is still a draft, whether a role transition is allowed.
+
+- Validation: "quantity is an integer >= 1".
+- Domain: "the order has enough unreserved stock to reserve 12 units".
+
+Both are needed. Only relying on validation lets a console command or a job bypass the rule.
+
+## Custom rules
+
+A custom rule is appropriate when the check is reusable and purely about input.
+
+```php
+final class ValidSku implements ValidationRule
+{
+    public function validate(string $attribute, mixed $value, Closure $fail): void
+    {
+        if (preg_match('/^[A-Z0-9-]{4,32}$/', (string) $value) !== 1) {
+            $fail('The :attribute must be a valid SKU.');
+        }
+    }
+}
+```
+
+Do not put database-state checks in a rule if the same rule must hold for non-HTTP callers. Put them in the domain and translate the exception at the boundary.
+
+## Error shape
+
+Laravel's default validation response is useful for HTML forms and inconsistent for APIs. For a JSON API, customize the failed-validation response to match your error envelope.
+
+```php
+protected function failedValidation(Validator $validator): void
+{
+    throw new ValidationException($validator, response()->json([
+        'error' => [
+            'code' => 'validation.failed',
+            'message' => 'The request is invalid.',
+            'fields' => $validator->errors()->toArray(),
+        ],
+    ], 422));
+}
+```
+
+## Steps to debug a validation or middleware issue
+
+<Steps>
+  <Step title="Check the route middleware">`route:list -v` shows what is attached.</Step>
+  <Step title="Check the order">A form request's `authorize()` runs before the controller; a middleware may return earlier.</Step>
+  <Step title="Check `prepareForValidation`">Input may be transformed before rules run.</Step>
+  <Step title="Check `stopOnFirstFailure`">It changes which errors are returned, not which are checked.</Step>
+  <Step title="Check the exception handler">A custom handler may be reshaping the response.</Step>
+</Steps>
+
+## Common traps
+
+- Authorization in the controller after validation, leaking error details.
+- Business rules only in form requests, so jobs and commands bypass them.
+- Middleware that depends on a later middleware having run.
+- Returning Laravel's default validation shape from a JSON API with a documented envelope.
+- Doing heavy work in middleware that should be a job.
+
+<KeyTakeaways
+  items={[
+    "Middleware handles cross-cutting concerns; form requests handle input and authorization.",
+    "Order matters: correlation ID, auth, tenancy, authorization.",
+    "`authorize()` runs before validation, which avoids leaking details.",
+    "Validation covers shape and range; domain invariants cover state.",
+    "Customize the validation error shape for a consistent API contract.",
+  ]}
+/>

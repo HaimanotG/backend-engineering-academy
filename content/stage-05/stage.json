@@ -1,0 +1,21 @@
+{
+  "number": 5,
+  "slug": "distributed-systems",
+  "title": "Distributed Systems and Advanced Engineering",
+  "shortTitle": "Distributed",
+  "tagline": "Operate multi-tenant, asynchronous systems that fail partially and still behave correctly.",
+  "description": "RetailOS now serves many organizations with asynchronous workflows. This stage covers tenant isolation, idempotency, the transactional outbox, eventual consistency, PostgreSQL replication and partitioning, and the operational telemetry required to run it all.",
+  "outcomes": [
+    "Enforce tenant isolation at every layer, including background jobs and reports.",
+    "Make retried and duplicated messages safe with idempotency and outbox patterns.",
+    "Scale PostgreSQL with partitioning, pooling and read models without breaking invariants.",
+    "Observe production behavior with logs, metrics, traces, health checks and alerts."
+  ],
+  "estimatedWeeks": 4,
+  "moduleSlugs": [
+    "multi-tenancy",
+    "distributed-reliability",
+    "advanced-postgres",
+    "observability"
+  ]
+}

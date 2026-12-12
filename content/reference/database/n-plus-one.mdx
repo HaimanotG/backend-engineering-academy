@@ -1,0 +1,143 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## The shape of the problem
+
+The N+1 query problem happens when code issues one query to fetch a list, then one additional query per row to fetch a relationship. A 100-row list becomes 101 queries. Each query is fast; the sum is not.
+
+ORMs make this the default because lazy loading is convenient. You write `$product->category->name` inside a loop, and the ORM quietly fetches the category. Nothing in the code looks like a loop over the network, which is why it survives review and reaches production.
+
+```php
+$products = Product::query()->where('status', 'active')->get(); // 1 query
+
+foreach ($products as $product) {
+    echo $product->category->name; // +1 query per product
+}
+```
+
+## Detecting it
+
+Three signals, in order of reliability:
+
+1. **Query count** scales with row count. Log queries in a test and compare a 10-row page to a 50-row page. If the count grows linearly, it is an N+1.
+2. **Timing** grows linearly with page size while CPU stays flat. That pattern is round-trip latency, not computation.
+3. **A query repeated with different IDs** in the log is the smoking gun.
+
+<Callout variant="insight" title="Prevent lazy loading in development">
+  `Model::preventLazyLoading()` turns an N+1 into an exception outside production. It is the cheapest way to catch the problem at the moment it is introduced rather than during an incident.
+</Callout>
+
+## The fixes
+
+### Eager loading
+
+`with('category')` issues one additional query for all parents. Two queries instead of 101.
+
+```php
+Product::query()
+    ->with(['category', 'supplier'])
+    ->where('status', 'active')
+    ->paginate(50);
+```
+
+Eager loading is the default fix and the right one for most list endpoints. It has limits: a very large `IN (...)` list, or a relationship that the response rarely uses.
+
+### Nested eager loading
+
+Use dot notation to load nested relationships in a fixed number of queries.
+
+```php
+Product::query()->with('category.parent', 'movements.actor')->paginate(50);
+```
+
+Each level adds a query, not a query per row. Three levels is six queries, not six hundred.
+
+### Counts and aggregates
+
+Loading a collection to call `count()` is a common accidental N+1 with extra memory cost. Use `withCount` or a subquery.
+
+```php
+Product::query()
+    ->withCount('movements')
+    ->withSum('movements as total_received', 'quantity')
+    ->paginate(50);
+```
+
+This adds correlated subqueries to the main query. Typically one query total, and no hydration of movement rows.
+
+### Joins for filtering
+
+When you filter parents by a child property, a join can be cheaper than eager loading plus filtering in PHP.
+
+```php
+Product::query()
+    ->join('categories', 'categories.id', '=', 'products.category_id')
+    ->where('categories.slug', $slug)
+    ->select('products.*')
+    ->paginate(50);
+```
+
+Do not combine a join with eager loading of the same relationship unless you alias the columns; the selected columns collide.
+
+### Read models
+
+For hot, complex pages, a denormalised read model or a materialised view can replace a graph of relationships with one query. The cost is a write path that must maintain it.
+
+## Why tests do not catch it
+
+Factories create related records lazily, and small test datasets hide linear growth. A test with four products issues five queries and feels fine. The production page has fifty.
+
+The fix is a query budget assertion, not a bigger dataset.
+
+```php
+it('lists products within the query budget', function () {
+    Product::factory()->count(50)->withRelations()->create();
+
+    $queries = 0;
+    DB::listen(function () use (&$queries) {
+        $queries++;
+    });
+
+    $this->getJson('/api/v1/products?page[size]=50')->assertOk();
+
+    expect($queries)->toBeLessThanOrEqual(6);
+});
+```
+
+<Callout variant="warning" title="Count only the request">
+  Register the listener after setup, or filter setup queries. Otherwise factory inserts inflate the count and the budget stops meaning anything.
+</Callout>
+
+## Pagination changes the risk
+
+An unpaginated endpoint with an N+1 grows without bound as data accumulates. Pagination caps the damage at the page size, but a hundred-row page with a per-row query is still a hundred round trips. Pagination is necessary and not sufficient.
+
+## Steps to fix an N+1
+
+<Steps>
+  <Step title="Measure the current query count">Log queries for a realistic page size and save the baseline.</Step>
+  <Step title="Group identical statements">A statement repeated with different IDs is an N+1; one slow statement is a different problem.</Step>
+  <Step title="Add eager loads">Match them to the relationships the resource actually serializes.</Step>
+  <Step title="Replace loaded collections with aggregates">Use `withCount` and `withSum` where you only need a number.</Step>
+  <Step title="Trim columns">Select what the response needs; wide rows multiply the cost of every query.</Step>
+  <Step title="Add a query budget test">The fix is temporary without a guard.</Step>
+</Steps>
+
+## Common traps
+
+- Eager loading a relationship the resource never uses, replacing one problem with over-fetching.
+- Eager loading one relationship while the resource lazily touches another.
+- Using `withCount` without an index on the foreign key, turning the fix into a slow subquery.
+- Loading a large collection to compute a sum in PHP.
+- A query budget test that includes setup queries.
+- Fixing the endpoint and not the queued job or export that runs the same query pattern.
+
+<KeyTakeaways
+  items={[
+    "N+1 is one query per row, hidden behind lazy loading.",
+    "Detect it by query count scaling with row count, not by reading the code.",
+    "Eager loading fixes the common case in a constant number of queries.",
+    "Aggregates replace hydrating collections just to count or sum them.",
+    "Small test datasets hide linear growth; assert a query budget instead.",
+    "Pagination caps the blast radius but does not fix the pattern.",
+  ]}
+/>

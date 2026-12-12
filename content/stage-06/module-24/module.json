@@ -1,0 +1,93 @@
+{
+  "code": "Module 24",
+  "number": 24,
+  "stageSlug": "final-project",
+  "slug": "final-assessment",
+  "title": "Final Engineering Assessment",
+  "summary": "A capstone implementation, architecture defense and structured final review.",
+  "description": "The final assessment is a professional evaluation, not a quiz. You will implement a capstone feature against acceptance criteria, defend architectural decisions under questioning, and produce a written review of what you would change next.",
+  "level": "advanced",
+  "estimatedHours": 14,
+  "status": "outline",
+  "prerequisites": [
+    "Module 23 — Production Hardening"
+  ],
+  "requiredAssessmentId": "stage-5-assessment",
+  "objectives": [
+    "Deliver a capstone implementation that satisfies production acceptance criteria.",
+    "Defend architecture and trade-off decisions with evidence.",
+    "Evaluate your own work against a senior-engineer rubric.",
+    "Produce a credible next-step engineering roadmap."
+  ],
+  "topics": [
+    "Capstone brief",
+    "Acceptance criteria",
+    "Architecture defense",
+    "Code review",
+    "Operational review",
+    "Final rubric"
+  ],
+  "lessons": [
+    {
+      "id": "m24-l01",
+      "slug": "capstone-brief",
+      "title": "Capstone Brief",
+      "summary": "Understand the problem, constraints and evaluation rubric.",
+      "durationMinutes": 30,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Scope the capstone feature.",
+        "Identify affected modules and invariants.",
+        "Define a delivery plan."
+      ]
+    },
+    {
+      "id": "m24-l02",
+      "slug": "architecture-defense",
+      "title": "Architecture Defense",
+      "summary": "Answer hard questions about your design choices.",
+      "durationMinutes": 60,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Explain boundaries and trade-offs.",
+        "Defend data model and concurrency decisions.",
+        "Identify the weakest part of the design."
+      ]
+    },
+    {
+      "id": "m24-l03",
+      "slug": "implementation-challenge",
+      "title": "Implementation Challenge",
+      "summary": "Build the capstone under production constraints.",
+      "durationMinutes": 120,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Implement the feature end to end.",
+        "Add tests and operational instrumentation.",
+        "Document migrations and rollout."
+      ]
+    },
+    {
+      "id": "m24-l04",
+      "slug": "final-review",
+      "title": "Final Review and Next Steps",
+      "summary": "Assess your work and plan the next level of growth.",
+      "durationMinutes": 30,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Score against the senior-engineer rubric.",
+        "Write a retrospective with evidence.",
+        "Choose the next engineering depth area."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-6-assessment",
+  "milestoneIds": [
+    "capstone"
+  ]
+}

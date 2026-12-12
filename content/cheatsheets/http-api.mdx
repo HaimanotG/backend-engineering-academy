@@ -1,0 +1,205 @@
+import { Callout, KeyTakeaways } from "@/components/mdx";
+
+## Methods and semantics
+
+| Method | Safe | Idempotent | Typical use |
+| --- | --- | --- | --- |
+| `GET` | Yes | Yes | Read a resource or collection |
+| `POST` | No | No (unless keyed) | Create, submit, trigger |
+| `PUT` | No | Yes | Full replacement |
+| `PATCH` | No | Not guaranteed | Partial update |
+| `DELETE` | No | Yes | Remove a resource |
+
+"Idempotent" means repeating the request has the same effect, not that the response is identical. `POST` with an `Idempotency-Key` becomes idempotent by design.
+
+## Status codes
+
+| Code | Use |
+| --- | --- |
+| 200 | Success with body |
+| 201 | Created, with `Location` |
+| 202 | Accepted for async work |
+| 204 | Success, no body |
+| 400 | Malformed request |
+| 401 | Not authenticated |
+| 403 | Authenticated, not permitted |
+| 404 | Not found, or hidden from this actor |
+| 409 | Conflict: state or idempotency |
+| 422 | Semantic validation failure |
+| 429 | Rate limited, with `Retry-After` |
+| 500 | Unhandled server error |
+| 503 | Dependency unavailable, retryable |
+
+<Callout variant="insight" title="403 or 404?">
+  For tenant-owned or private resources, prefer 404 so an attacker cannot enumerate existence. Use 403 when the actor legitimately knows the resource exists but lacks permission.
+</Callout>
+
+## Success envelope
+
+```json
+{
+  "data": [
+    { "id": "p_1", "sku": "HAMMER-01", "name": "Claw hammer" }
+  ],
+  "meta": { "total": 42, "per_page": 25, "current_page": 2 },
+  "links": { "next": "...?page[number]=3", "prev": "...?page[number]=1" }
+}
+```
+
+```json
+{ "data": { "id": "p_1", "sku": "HAMMER-01" } }
+```
+
+One envelope for collections, one for single resources, applied everywhere.
+
+## Error envelope
+
+```json
+{
+  "error": {
+    "code": "catalog.product_not_found",
+    "message": "The requested product does not exist.",
+    "fields": { "sku": ["The SKU is required."] },
+    "request_id": "01J8Z..."
+  }
+}
+```
+
+- `code` is stable, dotted and documented. Clients branch on it.
+- `fields` appears only for validation errors.
+- Never include stack traces, SQL or internal paths.
+
+## Pagination
+
+```text
+GET /api/v1/products?page[size]=50&page[number]=2
+GET /api/v1/products?cursor=eyJpZCI6...&limit=50
+```
+
+| Strategy | Strengths | Costs |
+| --- | --- | --- |
+| Page number | Simple, jumpable | Unstable under inserts, slow at depth |
+| Cursor | Stable, efficient at depth | No random access, needs a stable sort |
+
+Cap page size (100 is common) and return 422 for larger requests rather than silently clamping.
+
+## Filtering and sorting
+
+```text
+filter[category]=tools
+filter[status]=active
+sort=-created_at
+sort=name,-sku
+```
+
+- Use an explicit allowlist; never interpolate user input into SQL.
+- Reject unknown filters and sorts with 422.
+- Document default ordering; cursor pagination depends on it.
+
+## Idempotent writes
+
+```text
+POST /api/v1/purchase-orders/123/submit
+Idempotency-Key: 5f0c2b1e-...
+```
+
+| Situation | Response |
+| --- | --- |
+| First request | Perform work, store result, return it |
+| Same key, same payload | Replay stored status and body |
+| Same key, different payload | 409 `idempotency.key_reuse` |
+| Same key, still in progress | 409 `idempotency.in_progress` + `Retry-After` |
+| Missing key on protected endpoint | 400 `idempotency.key_missing` |
+
+## Rate limiting
+
+```text
+HTTP/1.1 429 Too Many Requests
+Retry-After: 30
+RateLimit-Limit: 600
+RateLimit-Remaining: 0
+RateLimit-Reset: 30
+```
+
+Publish limits. Undocumented limits are discovered through failures.
+
+## Caching headers
+
+```text
+ETag: "abc123"
+Cache-Control: private, max-age=60, must-revalidate
+If-None-Match: "abc123"   → 304 Not Modified
+```
+
+Use `private` for authenticated responses. `public` on a response containing user data is a leak.
+
+## Versioning
+
+```text
+/api/v1/products
+Deprecation: true
+Sunset: Wed, 31 Dec 2026 23:59:59 GMT
+```
+
+These are breaking changes:
+
+- Removing or renaming a field.
+- Changing a type or nullability.
+- Changing a status code's meaning.
+- Adding a required parameter or validation rule.
+- Changing pagination or default ordering.
+
+Additive changes are usually safe. Document the deprecation, overlap and removal policy.
+
+## Webhooks
+
+- Verify the signature before parsing.
+- Deduplicate on the provider's event ID, not a body hash.
+- Respond 2xx quickly; do the work in a job.
+- Store the raw payload for replay and audit.
+- Make the receiver idempotent; providers retry.
+
+## Contract tests
+
+```php
+it('returns the documented collection envelope', function () {
+    Product::factory()->count(3)->create();
+
+    $this->getJson('/api/v1/products')
+        ->assertOk()
+        ->assertJsonStructure([
+            'data' => [['id', 'sku', 'name']],
+            'meta' => ['total', 'per_page', 'current_page'],
+        ]);
+});
+
+it('returns a stable error code', function () {
+    $this->getJson('/api/v1/products/missing')
+        ->assertNotFound()
+        ->assertJsonPath('error.code', 'catalog.product_not_found')
+        ->assertJsonMissingPath('error.trace');
+});
+```
+
+Test 404, 422, 403, 409 and 503, not only 200.
+
+## Common traps
+
+- Returning models directly, leaking columns and relationships.
+- Mapping errors by message text.
+- Silent filter typos.
+- Pagination that changes ordering between pages.
+- `public` cache headers on authenticated responses.
+- A `/v1` prefix with no deprecation policy.
+
+<KeyTakeaways
+  items={[
+    "One success envelope and one error envelope, applied everywhere.",
+    "Stable codes let clients branch without parsing messages.",
+    "For private resources, 404 avoids confirming existence.",
+    "Idempotency keys make POST safe to retry.",
+    "Paginate deliberately and document the ordering.",
+    "Allowlist filters and sorts; reject the unknown.",
+    "Contract tests must cover failure paths.",
+  ]}
+/>

@@ -1,0 +1,98 @@
+{
+  "code": "Module 21",
+  "number": 21,
+  "stageSlug": "distributed-systems",
+  "slug": "advanced-postgres",
+  "title": "Advanced PostgreSQL",
+  "summary": "Replication, partitioning, pooling and indexing strategies for data that no longer fits the simple case.",
+  "description": "This module covers the operational side of PostgreSQL: read replicas, logical replication, table partitioning, connection pooling with PgBouncer, advanced index types and the trade-offs each introduces for a Laravel application.",
+  "level": "advanced",
+  "estimatedHours": 8,
+  "status": "outline",
+  "prerequisites": [
+    "Module 05 — Relational Database Engineering",
+    "Module 17 — Performance Engineering"
+  ],
+  "requiredAssessmentId": "stage-4-assessment",
+  "objectives": [
+    "Choose replication strategies and handle replica lag.",
+    "Partition large tables without breaking application queries.",
+    "Plan connection pooling for PHP's process model.",
+    "Apply GIN, BRIN and expression indexes where they win."
+  ],
+  "topics": [
+    "Streaming replication",
+    "Logical replication",
+    "Replica lag",
+    "Declarative partitioning",
+    "Partition pruning",
+    "PgBouncer",
+    "GIN, GiST and BRIN",
+    "Expression indexes"
+  ],
+  "lessons": [
+    {
+      "id": "m21-l01",
+      "slug": "replication",
+      "title": "Replication and Read Models",
+      "summary": "Use replicas without serving stale data where correctness matters.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Configure streaming replication concepts.",
+        "Route reads and writes deliberately.",
+        "Measure and tolerate replica lag."
+      ]
+    },
+    {
+      "id": "m21-l02",
+      "slug": "partitioning",
+      "title": "Partitioning Large Tables",
+      "summary": "Keep large tables manageable without rewriting every query.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Choose range, list or hash partitioning.",
+        "Ensure queries prune partitions.",
+        "Automate partition creation and retention."
+      ]
+    },
+    {
+      "id": "m21-l03",
+      "slug": "connection-pooling",
+      "title": "Connection Pooling and PgBouncer",
+      "summary": "Fit many PHP workers behind a small database connection budget.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Understand pooling modes and prepared statements.",
+        "Size pools from worker counts and database limits.",
+        "Avoid transaction-mode surprises."
+      ]
+    },
+    {
+      "id": "m21-l04",
+      "slug": "advanced-indexing",
+      "title": "Advanced Indexing Strategies",
+      "summary": "Use specialized indexes when B-tree is not the answer.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Apply GIN for JSONB and full-text search.",
+        "Use BRIN for large append-only tables.",
+        "Measure index write amplification."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-10"
+  ],
+  "assessmentId": "stage-5-assessment",
+  "milestoneIds": [
+    "analytics-scale"
+  ]
+}

@@ -1,0 +1,139 @@
+import { Callout, KeyTakeaways, Step, Steps, Term, TradeoffTable } from "@/components/mdx";
+
+## A cache is a copy that can be wrong
+
+Every cache introduces a second source of truth. The engineering question is not "can we cache this?" but "how wrong can this value be, and for how long?" A <Term definition="The maximum age of data a product can tolerate before it must be refreshed.">staleness budget</Term> turns caching from a guess into a design decision.
+
+A product price can be a minute stale. Stock availability cannot. A tenant's name can be hours stale. An authorization decision should probably not be cached at all, or only for the life of one request.
+
+## Cache-aside
+
+The most common pattern: read from cache, miss, read from the database, write to cache.
+
+```php
+$products = Cache::remember(
+    "tenant:{$tenantId}:catalog:page:{$page}",
+    now()->addMinutes(5),
+    fn () => Product::query()
+        ->where('organisation_id', $tenantId)
+        ->with('category')
+        ->paginate(50),
+);
+```
+
+Cache-aside is simple and tolerant of cache downtime: a miss is slow, not fatal. It has three weaknesses:
+
+- **Invalidation is manual.** If you forget to clear a key on write, the stale value lives until expiry.
+- **Stampedes.** Many concurrent misses hit the database at once.
+- **Key design.** A key that omits the tenant or a filter dimension serves the wrong data.
+
+<Callout variant="danger" title="A cache key without the tenant is a data leak">
+  If the key does not include every dimension that affects the result, one tenant can receive another's data. Keys are part of the isolation boundary, not an implementation detail.
+</Callout>
+
+## Write strategies
+
+- **Write-through:** write to the database and the cache in the same operation. Consistent, slower writes, and the cache can fail the write.
+- **Write-behind:** write to the cache and flush to the database asynchronously. Fast, but a crash can lose data.
+- **Write-around:** write to the database and invalidate the cache. Simple, and the next read repopulates it.
+
+For most transactional systems, write-around plus explicit invalidation is the safest default: the database is authoritative and the cache is a best-effort accelerator.
+
+## Invalidation
+
+The hard part. Three approaches:
+
+1. **TTL only.** Accept staleness up to the TTL. Simple, and often good enough for read-heavy reference data.
+2. **Explicit delete on write.** Delete the affected keys in the same transaction or immediately after commit. Requires knowing every key that contains the changed data.
+3. **Versioned keys.** Embed a version in the key; bump the version on write. Old keys expire naturally, and there is no delete race.
+
+```php
+$version = Cache::get("tenant:{$tenantId}:catalog:version", 1);
+$key = "tenant:{$tenantId}:catalog:v{$version}:page:{$page}";
+```
+
+Versioning avoids the "delete then repopulate with a stale read" race because old and new keys coexist.
+
+## Stampedes and hot keys
+
+When a popular key expires, hundreds of requests miss simultaneously and hit the database together. Mitigations:
+
+- **Locking:** one process recomputes while others wait or serve stale.
+- **Probabilistic early expiry:** refresh before expiry with a random chance, spreading the work.
+- **Serve stale while revalidating:** return the old value and refresh in the background.
+
+```php
+$lock = Cache::lock("catalog:{$tenantId}:refresh", 10);
+
+if ($lock->get()) {
+    try {
+        // recompute
+    } finally {
+        $lock->release();
+    }
+}
+```
+
+## What not to cache
+
+- Authorization decisions that can change mid-request.
+- Data that must be exact: balances used for a reservation, inventory counts in a transaction.
+- Anything whose invalidation you cannot describe.
+- Per-user data in a shared key.
+
+## Observability
+
+A cache without metrics is a liability. Track:
+
+- Hit rate per key family.
+- Miss latency versus hit latency.
+- Evictions and memory pressure.
+- Errors talking to the cache.
+
+A hit rate that quietly drops from 95% to 40% means the database is now serving traffic it was never sized for.
+
+## Redis specifics
+
+- Set a memory policy; `noeviction` for critical data, `allkeys-lru` for pure caches.
+- Use separate logical databases or key prefixes for cache, queues and locks.
+- Set timeouts on every client call; a hung Redis is a hung request.
+- Do not use `KEYS` in production; use `SCAN`.
+- Prefer `SET` with `EX` over separate `SET` and `EXPIRE`.
+
+<Callout variant="insight" title="A cache is a performance decision with a correctness cost">
+  If you cannot state the staleness budget and the invalidation path in one sentence each, you are not ready to cache that value.
+</Callout>
+
+## Steps to add a cache
+
+<Steps>
+  <Step title="Measure first">Confirm the read is actually expensive and hot. Caching a cold query adds complexity for nothing.</Step>
+  <Step title="State the staleness budget">How old can this value be before it is a bug?</Step>
+  <Step title="Choose the pattern">Cache-aside for most reads; write-through only when consistency demands it.</Step>
+  <Step title="Design the key">Include tenant, filters and a version if invalidation is hard.</Step>
+  <Step title="Define invalidation">TTL, explicit delete or version bump. Write it down.</Step>
+  <Step title="Protect against stampedes">Lock or serve stale.</Step>
+  <Step title="Add metrics">Hit rate, latency and evictions.</Step>
+  <Step title="Test the miss path">The system must work correctly, if slowly, with an empty cache.</Step>
+</Steps>
+
+## Common traps
+
+- Caching without a tenant dimension in the key.
+- Invalidating after a write but before the transaction commits, repopulating with old data.
+- Caching a value that must be exact inside a transaction.
+- No timeout on the cache client.
+- Assuming Redis persistence makes it a database.
+- A hit rate nobody monitors.
+
+<KeyTakeaways
+  items={[
+    "A cache is a copy that can be wrong; define the staleness budget.",
+    "Cache-aside is the safe default; invalidation is the hard part.",
+    "Cache keys must include every dimension that affects the result, including tenant.",
+    "Versioned keys avoid delete-and-repopulate races.",
+    "Protect hot keys from stampedes with locks or stale-while-revalidate.",
+    "Never cache values that must be exact inside a transaction.",
+    "Monitor hit rate; a silent drop is a database incident waiting to happen.",
+  ]}
+/>

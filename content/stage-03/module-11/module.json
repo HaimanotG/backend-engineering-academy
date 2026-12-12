@@ -1,0 +1,113 @@
+{
+  "code": "Module 11",
+  "number": 11,
+  "stageSlug": "advanced-architecture",
+  "slug": "transactions-concurrency",
+  "title": "Transactions and Concurrency",
+  "summary": "ACID, isolation, locks and the concurrency bugs that only appear when two customers buy the last item.",
+  "description": "Inventory is a concurrency problem. This module builds a precise model of PostgreSQL transactions, isolation anomalies, pessimistic and optimistic locking, deadlocks and the placement of transactional boundaries in Laravel.",
+  "level": "advanced",
+  "estimatedHours": 10,
+  "status": "outline",
+  "prerequisites": [
+    "Module 05 — Relational Database Engineering",
+    "Module 10 — Application and Domain Architecture"
+  ],
+  "requiredAssessmentId": "stage-3-assessment",
+  "objectives": [
+    "Explain isolation levels and the anomalies each one permits.",
+    "Choose pessimistic or optimistic concurrency control per use case.",
+    "Recognise, reproduce and resolve deadlocks.",
+    "Place transactions so domain invariants hold under concurrency."
+  ],
+  "topics": [
+    "ACID",
+    "Read committed and repeatable read",
+    "Serializable",
+    "Lost updates",
+    "SELECT FOR UPDATE",
+    "Optimistic version columns",
+    "Deadlocks",
+    "Advisory locks",
+    "Transaction boundaries"
+  ],
+  "lessons": [
+    {
+      "id": "m11-l01",
+      "slug": "acid-isolation",
+      "title": "ACID and Isolation Levels",
+      "summary": "What the database guarantees, what it does not, and what your application must handle.",
+      "durationMinutes": 50,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Map each isolation level to concrete anomalies.",
+        "Read committed versus repeatable read in PostgreSQL.",
+        "Decide when serializable is worth the retry cost."
+      ]
+    },
+    {
+      "id": "m11-l02",
+      "slug": "row-locking",
+      "title": "Pessimistic Locking and Row Locks",
+      "summary": "Use SELECT FOR UPDATE correctly without turning every request into a queue.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Lock the smallest set of rows possible.",
+        "Order lock acquisition to reduce deadlocks.",
+        "Understand lock waits, timeouts and skipped locks."
+      ]
+    },
+    {
+      "id": "m11-l03",
+      "slug": "optimistic-locking",
+      "title": "Optimistic Concurrency",
+      "summary": "Detect conflicting writes without holding locks across user think time.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Implement version columns and compare-and-set updates.",
+        "Return meaningful conflict responses.",
+        "Choose between optimistic and pessimistic strategies."
+      ]
+    },
+    {
+      "id": "m11-l04",
+      "slug": "deadlocks",
+      "title": "Deadlocks and Contention",
+      "summary": "Diagnose the deadlock graph and design it out.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Read PostgreSQL deadlock errors and logs.",
+        "Reproduce deadlocks in tests.",
+        "Reduce contention through ordering and shorter transactions."
+      ]
+    },
+    {
+      "id": "m11-l05",
+      "slug": "transaction-boundaries",
+      "title": "Transactional Boundaries and Domain Invariants",
+      "summary": "Make the unit of work match the business promise.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Keep external calls outside database transactions.",
+        "Use savepoints and nested transaction semantics deliberately.",
+        "Test invariants under concurrent execution."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-2"
+  ],
+  "assessmentId": "stage-3-assessment",
+  "milestoneIds": [
+    "stock-reservations"
+  ]
+}

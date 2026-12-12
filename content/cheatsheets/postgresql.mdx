@@ -1,0 +1,214 @@
+import { Callout, KeyTakeaways } from "@/components/mdx";
+
+## psql essentials
+
+```bash
+psql "$DATABASE_URL"
+\dt                  # list tables
+\d products          # describe table
+\d+ products         # with storage and description
+\di                  # list indexes
+\dn                  # list schemas
+\du                  # list roles
+\x                   # toggle expanded output
+\timing              # show query timing
+\watch 5             # rerun last query every 5s
+\e                   # open editor
+\copy (SELECT ...) TO 'file.csv' CSV HEADER
+```
+
+## Transaction control
+
+```sql
+BEGIN;
+SET LOCAL statement_timeout = '5s';
+SET LOCAL lock_timeout = '2s';
+
+-- statements
+
+COMMIT;   -- or ROLLBACK;
+```
+
+```sql
+SELECT current_setting('transaction_isolation');
+SHOW default_transaction_isolation;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+```
+
+| Level | Prevents | Allows |
+| --- | --- | --- |
+| READ COMMITTED (default) | Dirty reads | Lost updates, write skew, phantoms |
+| REPEATABLE READ | Non-repeatable, phantom | Write skew |
+| SERIALIZABLE | All serialization anomalies | Aborts on conflict |
+
+<Callout variant="danger" title="READ COMMITTED does not prevent lost updates">
+  A read-modify-write sequence under READ COMMITTED is a race. Lock the row (`FOR UPDATE`), use an atomic conditional update, or raise the isolation level and handle retries.
+</Callout>
+
+## Locking
+
+```sql
+SELECT * FROM products WHERE id = $1 FOR UPDATE;
+SELECT * FROM jobs WHERE status = 'pending' ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED;
+SELECT * FROM products WHERE id = $1 FOR NO KEY UPDATE;
+SELECT pg_try_advisory_lock(42);
+SELECT pg_advisory_xact_lock(42);   -- released at commit
+```
+
+| Mode | Blocks |
+| --- | --- |
+| `FOR UPDATE` | Other `FOR UPDATE`, writes |
+| `FOR NO KEY UPDATE` | Other `FOR UPDATE`, not FK checks |
+| `FOR SHARE` | Writers |
+| `FOR KEY SHARE` | Key-changing writes |
+
+Deadlock diagnosis:
+
+```sql
+SELECT pid, state, wait_event_type, wait_event, xact_start, query
+FROM pg_stat_activity
+WHERE state <> 'idle'
+ORDER BY xact_start;
+```
+
+Lock ordering prevents deadlocks: always lock rows in ascending ID order.
+
+## EXPLAIN
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT p.id, p.name
+FROM products p
+WHERE p.organisation_id = $1 AND p.status = 'active'
+ORDER BY p.created_at DESC
+LIMIT 50;
+```
+
+Read from the innermost node outward. Compare **estimated rows** to **actual rows**: a large gap means stale statistics or a correlation the planner missed.
+
+| Node | Meaning |
+| --- | --- |
+| Seq Scan | Full table; correct for small tables |
+| Index Scan | Index lookup, then heap fetch |
+| Bitmap Heap Scan | Medium selectivity, physical order |
+| Index Only Scan | Answers from the index |
+| Nested Loop | Small outer, indexed inner |
+| Hash Join | Larger sets without useful indexes |
+| Sort | Check for `external merge Disk` |
+
+## Indexes
+
+```sql
+CREATE INDEX CONCURRENTLY products_list_idx
+    ON products (organisation_id, status, created_at DESC)
+    INCLUDE (sku, name);
+
+CREATE INDEX products_active_idx
+    ON products (organisation_id, name)
+    WHERE deleted_at IS NULL;
+
+CREATE INDEX users_lower_email_idx ON users (lower(email));
+```
+
+- Equality predicates first, range/sort last.
+- `CONCURRENTLY` cannot run inside a transaction and can leave an invalid index.
+- Partial indexes require the query to include the predicate.
+- Expression indexes require the query to use the same expression.
+
+```sql
+-- Find unused indexes
+SELECT relname, indexrelname, idx_scan
+FROM pg_stat_user_indexes
+WHERE idx_scan = 0
+ORDER BY pg_relation_size(indexrelid) DESC;
+```
+
+## Schema changes
+
+```sql
+ALTER TABLE products ADD COLUMN sku_normalised text;
+
+ALTER TABLE products
+    ADD CONSTRAINT products_sku_nonempty
+    CHECK (length(sku_normalised) > 0) NOT VALID;
+
+ALTER TABLE products VALIDATE CONSTRAINT products_sku_nonempty;
+```
+
+Set `lock_timeout` before DDL. Split expand and contract across deploys. Backfill in bounded batches.
+
+## JSONB
+
+```sql
+SELECT * FROM products WHERE attributes @> '{"colour": "red"}';
+SELECT attributes ->> 'brand' FROM products;
+SELECT attributes #>> '{dimensions, width}' FROM products;
+
+CREATE INDEX products_attributes_gin ON products USING gin (attributes);
+CREATE INDEX products_brand_idx ON products ((attributes ->> 'brand'));
+```
+
+## Upserts and idempotency
+
+```sql
+INSERT INTO stock_levels (organisation_id, sku, available)
+VALUES ($1, $2, $3)
+ON CONFLICT (organisation_id, sku)
+DO UPDATE SET available = stock_levels.available + EXCLUDED.available;
+```
+
+```sql
+CREATE TABLE idempotency_keys (
+    id bigserial PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    scope text NOT NULL,
+    key text NOT NULL,
+    request_hash text NOT NULL,
+    response_status int,
+    response_body jsonb,
+    expires_at timestamptz NOT NULL,
+    UNIQUE (tenant_id, scope, key)
+);
+```
+
+## Constraints
+
+```sql
+NOT NULL
+CHECK (quantity >= 0)
+UNIQUE (organisation_id, sku)
+FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE RESTRICT
+EXCLUDE USING gist (room WITH =, period WITH &&)   -- no overlapping ranges
+```
+
+## Maintenance
+
+```sql
+VACUUM (ANALYZE) products;
+ANALYZE products;
+REINDEX INDEX CONCURRENTLY products_list_idx;
+SELECT pg_size_pretty(pg_total_relation_size('products'));
+SELECT * FROM pg_stat_activity WHERE state = 'active';
+SELECT pg_cancel_backend(pid);    -- polite
+SELECT pg_terminate_backend(pid); -- forceful, rolls back
+```
+
+## Common traps
+
+- A sequential scan on a 200-row table is not a bug.
+- `WHERE id::text = $1` prevents index use.
+- Forgetting `ANALYZE` after a bulk load.
+- Long transactions hold back vacuum and bloat tables.
+- `ON CONFLICT` without the matching unique constraint.
+- Session-level advisory locks outliving the work.
+
+<KeyTakeaways
+  items={[
+    "READ COMMITTED allows lost updates; lock or use atomic updates.",
+    "EXPLAIN ANALYZE with BUFFERS is the ground truth.",
+    "Composite indexes: equality first, range and sort last.",
+    "CONCURRENTLY for indexes; NOT VALID then VALIDATE for constraints.",
+    "JSONB works when you index the expressions you query.",
+    "Keep transactions short and lock in a deterministic order.",
+  ]}
+/>

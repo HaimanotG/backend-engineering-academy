@@ -1,0 +1,92 @@
+import { Callout, KeyTakeaways, Term, TradeoffTable } from "@/components/mdx";
+
+## Why memory behaves differently
+
+PHP's memory model is request-scoped under PHP-FPM and process-scoped under long-lived runtimes. Arrays are values with copy-on-write; objects are handles with reference counting. Most memory surprises come from assuming one model when the other is in play.
+
+## Reference counting and zvals
+
+Every PHP value is represented by a <Term definition="The C structure for a PHP value: type tag, value union and refcount metadata.">zval</Term>. Scalars live inline. Strings, arrays and objects point to heap structures with a reference count. When the count reaches zero, the value is freed. Cycles are handled by a separate collector.
+
+This is why a large array assigned to a second variable does not immediately double memory: both zvals point to the same structure and the refcount is incremented.
+
+## Copy-on-write
+
+A write separates shared arrays. The engine copies only when one holder mutates.
+
+```php
+$big = range(1, 1_000_000);
+$alias = $big;                    // shared, memory unchanged
+
+$alias[] = 1_000_001;             // separation, memory grows
+```
+
+The practical implication: passing arrays around is cheaper than it looks, and references are not needed to "avoid copies". The exception is a function that mutates a large array; then the copy is real.
+
+## Objects and handles
+
+Objects are not copied on assignment. The variable holds a handle; copying the variable copies the handle. Memory is freed when the last handle disappears. Cloning creates a new object but is shallow by default.
+
+## Generators keep memory flat
+
+A generator yields values lazily, so you can process a million rows without materialising a million-element array.
+
+```php
+function rows(string $path): Generator
+{
+    $handle = fopen($path, 'rb');
+
+    while (($line = fgets($handle)) !== false) {
+        yield json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    fclose($handle);
+}
+
+foreach (rows('products.ndjson') as $row) {
+    // one row in memory at a time
+}
+```
+
+<Callout variant="insight" title="Stream, do not collect">
+  Imports, exports and reports should stream. `->get()` on a large table materialises every model; `->cursor()` or `->lazy()` keeps memory bounded. The difference is often the difference between a working export and an OOM.
+</Callout>
+
+## Long-lived runtimes change the rules
+
+Under PHP-FPM, request memory is destroyed after every request, so a request-scoped cache is safe. Under Octane or a queue worker, the process persists. Static properties, container singletons and module-level caches now live for the worker's lifetime.
+
+```php
+final class TenantContext
+{
+    public static ?Tenant $current = null; // leaks across requests under Octane
+}
+```
+
+The fix is deliberate lifecycle management: request-scoped objects, middleware that resets state, and tests that run under the same runtime you deploy.
+
+## Diagnosing a memory problem
+
+- Measure `memory_get_peak_usage(true)` around the suspect block.
+- Look for `->get()` on unbounded queries and `array_merge` in loops.
+- Check for accidental retention: static arrays, singletons holding request data, event listeners that never detach.
+- Under Octane, reproduce with the same worker count and multiple requests.
+
+## Common traps
+
+- Assuming assignment deep-copies arrays.
+- Assuming assignment deep-copies objects.
+- Using references for performance and creating aliasing bugs.
+- Loading an entire table to export it.
+- Caching per request in a static property under Octane.
+- Forgetting that `readonly` does not freeze nested arrays or objects.
+
+<KeyTakeaways
+  items={[
+    "PHP uses reference counting plus a cycle collector.",
+    "Arrays are copy-on-write; the copy happens on mutation.",
+    "Objects are handles; clone is shallow unless customised.",
+    "Generators and cursors keep memory flat for large datasets.",
+    "Under long-lived runtimes, retained state must be intentional and reset.",
+  ]}
+/>

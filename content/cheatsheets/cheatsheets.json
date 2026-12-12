@@ -1,0 +1,47 @@
+[
+  {
+    "id": "cs-php",
+    "slug": "php-language",
+    "title": "PHP language cheat sheet",
+    "summary": "Types, enums, readonly classes, match, nullsafe, attributes and error handling in one dense page.",
+    "category": "PHP",
+    "order": 1,
+    "file": "php-language.mdx"
+  },
+  {
+    "id": "cs-laravel",
+    "slug": "laravel-commands",
+    "title": "Laravel commands and Eloquent",
+    "summary": "Artisan, routing, validation, Eloquent relationships, eager loading and testing helpers.",
+    "category": "Laravel",
+    "order": 2,
+    "file": "laravel-commands.mdx"
+  },
+  {
+    "id": "cs-postgres",
+    "slug": "postgresql",
+    "title": "PostgreSQL cheat sheet",
+    "summary": "Transactions, isolation, EXPLAIN, indexes, locks, JSONB and the psql commands worth memorising.",
+    "category": "Database",
+    "order": 3,
+    "file": "postgresql.mdx"
+  },
+  {
+    "id": "cs-api",
+    "slug": "http-api-design",
+    "title": "HTTP and API design",
+    "summary": "Methods, status codes, error envelopes, pagination, idempotency and rate-limit headers.",
+    "category": "API",
+    "order": 4,
+    "file": "http-api.mdx"
+  },
+  {
+    "id": "cs-ops",
+    "slug": "production-operations",
+    "title": "Production operations checklist",
+    "summary": "Deployment, migrations, queues, logs, metrics and the incident questions to ask first.",
+    "category": "Operations",
+    "order": 5,
+    "file": "production-operations.mdx"
+  }
+]

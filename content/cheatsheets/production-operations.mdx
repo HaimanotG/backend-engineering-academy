@@ -1,0 +1,194 @@
+import { Callout, KeyTakeaways } from "@/components/mdx";
+
+## Deploy checklist
+
+- [ ] Artefact built once and promoted through environments.
+- [ ] Migrations run as **expand only**; contractions ship in a later release.
+- [ ] `lock_timeout` set on the migration connection.
+- [ ] Feature flags off until the new code is verified.
+- [ ] Health and readiness endpoints respond before traffic shifts.
+- [ ] Contract smoke tests pass against the deployed version.
+- [ ] Error rate and p95 watched for at least 15 minutes.
+- [ ] Rollback rehearsed and timed.
+
+```bash
+php artisan down --retry=60        # maintenance mode with Retry-After
+php artisan up
+php artisan migrate --force        # production requires --force
+php artisan optimize
+php artisan queue:restart          # workers pick up new code
+```
+
+<Callout variant="warning" title="Queue workers run old code until restarted">
+  A deploy replaces the web process but not long-running workers. `php artisan queue:restart` signals them to finish the current job and restart. Without it, jobs run the previous release indefinitely.
+</Callout>
+
+## Health and readiness
+
+```php
+Route::get('/health/live', fn () => response()->noContent());
+
+Route::get('/health/ready', function () {
+    DB::select('select 1');
+    Cache::store('redis')->get('ping');
+
+    return response()->noContent();
+});
+```
+
+- **Liveness:** is the process alive? Restart it if not.
+- **Readiness:** can it serve traffic? Withdraw it if not.
+- Keep both cheap. A health check that runs a heavy query is an outage amplifier.
+
+## Migrations
+
+```sql
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '30s';
+
+CREATE INDEX CONCURRENTLY products_list_idx
+    ON products (organisation_id, status, created_at DESC);
+```
+
+- Expand and contract across deploys.
+- Index concurrently; verify `indisvalid` afterwards.
+- Backfill in bounded batches with a progress marker.
+- Add constraints `NOT VALID`, then `VALIDATE CONSTRAINT`.
+- Rehearse on a production-sized copy.
+
+## Queues
+
+```bash
+php artisan queue:work --queue=notifications,default --tries=3
+php artisan queue:work --queue=integrations --timeout=60
+php artisan queue:failed
+php artisan queue:retry all
+php artisan queue:flush
+php artisan horizon:status
+```
+
+Watch: depth, oldest job age, wait time, failure rate, worker memory.
+
+| Symptom | Likely cause |
+| --- | --- |
+| Depth rising, workers idle | Jobs on a queue no worker consumes |
+| Wait time rising, runtime flat | Too few workers or workers blocked on a dependency |
+| Repeated failures | Bug, missing dependency, or non-retryable error being retried |
+| Memory climbing | Leak in a long-lived worker; restart policy or fix |
+
+## Logs
+
+```json
+{
+  "level": "error",
+  "message": "supplier submission failed",
+  "correlation_id": "01J...",
+  "tenant_id": "7f...",
+  "endpoint": "POST /api/v1/purchase-orders/123/submit",
+  "error_code": "supplier.timeout",
+  "duration_ms": 5021
+}
+```
+
+- Structured fields, one line per event.
+- Correlation ID across HTTP and jobs.
+- No secrets, tokens or full payloads.
+- Stable error codes for aggregation.
+
+## Metrics
+
+- **Latency:** p50 / p95 / p99 per endpoint, never an average.
+- **Traffic:** requests per second, queue depth.
+- **Errors:** rate by class and endpoint.
+- **Saturation:** CPU, memory, DB connections, queue wait.
+
+```php
+Metrics::histogram('http_request_duration_ms', [
+    'endpoint' => $route,
+    'status' => $status,
+], $duration);
+```
+
+High-cardinality labels (user ID, request ID) belong in logs and traces, not metrics.
+
+## Database operations
+
+```sql
+SELECT pid, state, wait_event_type, wait_event, xact_start, query
+FROM pg_stat_activity
+WHERE state <> 'idle'
+ORDER BY xact_start;
+
+SELECT pg_cancel_backend(pid);
+SELECT pg_terminate_backend(pid);
+```
+
+- Check active connections against the pool limit before scaling workers.
+- Long `xact_start` means a transaction is holding locks and blocking vacuum.
+- A connection pool exhausted by slow queries will not be fixed by more app workers.
+
+## Backups
+
+- Automated, scheduled, encrypted.
+- **Restore drill** on a schedule, with time-to-recovery recorded.
+- Point-in-time recovery configured.
+- Retention matches contracts and regulation.
+- Deletion and offboarding tested, not improvised.
+
+<Callout variant="danger" title="An untested backup is a hope">
+  The worst time to discover the backup is unrestorable is during an incident. Restore into a scratch environment regularly and record how long it takes.
+</Callout>
+
+## Incident first questions
+
+1. What is the user-visible symptom, and when did it start?
+2. What changed recently? (deploy, migration, config, dependency)
+3. Who is affected — all tenants, one tenant, one endpoint?
+4. What is saturated? (CPU, connections, locks, queue, disk)
+5. What is the fastest safe mitigation? (roll back, disable feature, scale, failover)
+6. How will we know it recovered?
+
+Answer in that order. Do not start with root cause while the system is down.
+
+## Rollback
+
+```bash
+# Re-deploy the previous artefact
+# Keep migrations backward-compatible so code can roll back alone
+php artisan queue:restart
+```
+
+- Code rollback is fast only if the schema is compatible with the old version.
+- Data rollback is rarely possible; prefer a forward fix.
+- A rollback that requires a down migration on live data is a plan, not a reflex.
+
+## Security quick pass
+
+- Secrets in a manager, not the repo.
+- Role matrix tests for every protected action.
+- Tenant isolation attack suite in CI.
+- Dependency vulnerability scan.
+- Audit records for sensitive changes.
+- `APP_DEBUG=false` in production.
+
+## Common traps
+
+- Migrations and code deployed in one step with no compatibility window.
+- Workers not restarted after deploy.
+- Health checks that hit the database on every probe.
+- Alerts on causes (CPU) instead of symptoms (error rate, latency).
+- No runbook for a dependency outage.
+- Capacity numbers without workload assumptions.
+- Backups taken and never restored.
+
+<KeyTakeaways
+  items={[
+    "Deploy expand-only migrations, then contract later.",
+    "Restart queue workers on every deploy.",
+    "Separate liveness from readiness and keep both cheap.",
+    "Watch queue depth and oldest job age, not just failures.",
+    "Correlation IDs make incidents reconstructable.",
+    "Restore backups on a schedule and time the recovery.",
+    "Answer the user-visible symptom first, root cause later.",
+  ]}
+/>

@@ -1,0 +1,115 @@
+import { Callout, KeyTakeaways, Term, TradeoffTable } from "@/components/mdx";
+
+## Values, handles and aliases
+
+PHP has three related but distinct mechanisms that engineers routinely conflate:
+
+- **Value semantics** with copy-on-write for arrays.
+- **Object handles** for objects.
+- **References** (`&`), which alias a variable.
+
+Getting these right explains most "why did my array/object change?" confusion.
+
+## Arrays are values
+
+An array is a value type. Assignment and argument passing share the underlying structure until one side writes, at which point the engine separates them. This is <Term definition="Sharing data until a mutation forces a private copy.">copy-on-write</Term>.
+
+```php
+$a = ['x' => 1];
+$b = $a;          // shared
+$b['x'] = 2;      // separation happens here
+
+echo $a['x'];     // 1
+echo $b['x'];     // 2
+```
+
+The cost of "passing a big array" is usually zero until the callee mutates it. That is why using references to "avoid copying arrays" is usually a pessimisation in disguise, and always a readability cost.
+
+## Objects are handles
+
+An object variable holds a handle to an object in the engine's object store. Assignment copies the handle, not the object. Two variables can therefore point to the same instance.
+
+```php
+$one = new stdClass();
+$one->name = 'original';
+
+$two = $one;
+$two->name = 'changed';
+
+echo $one->name; // changed
+```
+
+To get an independent instance, use `clone`. Cloning is shallow: nested objects are still shared unless `__clone` clones them explicitly.
+
+```php
+final class Order
+{
+    public function __construct(public Customer $customer) {}
+
+    public function __clone(): void
+    {
+        $this->customer = clone $this->customer;
+    }
+}
+```
+
+<Callout variant="warning" title="Clone is shallow by default">
+  A cloned aggregate with nested mutable objects is only partially independent. If the nested object matters, clone it in `__clone` or make it immutable.
+</Callout>
+
+## References are aliases, not handles
+
+A reference makes two variables names for the same value slot. It is a different mechanism from an object handle, and it is rarely needed.
+
+```php
+$a = 1;
+$b = &$a;
+$b = 2;
+
+echo $a; // 2
+```
+
+References create hidden mutation: a function can change the caller's variable without returning anything. They also interact badly with copy-on-write and can force separation in surprising places.
+
+Use references only for deliberate in-place algorithms where profiling shows a real cost, or for narrow APIs such as sorting helpers that require them. Do not use them as a default performance trick.
+
+## Immutability as a design choice
+
+Because objects are shared handles, mutating an object passed into a function changes the caller's object. That is often not what you want. Value objects solve this by returning new instances.
+
+```php
+final readonly class Quantity
+{
+    public function __construct(public int $value) {}
+
+    public function add(self $other): self
+    {
+        return new self($this->value + $other->value);
+    }
+}
+```
+
+The caller's `Quantity` is unchanged. There is no moment when a half-updated value is visible to another part of the system.
+
+## Memory and lifetimes
+
+Reference counting frees values when the last reference disappears. Cycles are collected by a separate cycle collector, which runs periodically. Long-lived arrays that hold many references delay destruction; a cache inside a request is fine, a cache inside a static property under Octane is a leak.
+
+## Common traps
+
+- Expecting `$b = $a` to deep-copy an array. It is copy-on-write, not a deep clone.
+- Expecting object assignment to copy. It copies the handle.
+- Using `clone` and assuming nested objects are independent.
+- Using references to "optimise" and introducing aliasing bugs.
+- Storing request-scoped objects in static properties under a long-lived runtime.
+- Assuming `==` is domain equality for value objects; implement `equals()`.
+
+<KeyTakeaways
+  items={[
+    "Arrays are value types with copy-on-write; the copy happens on write.",
+    "Objects are handles; assignment shares the instance.",
+    "Clone is shallow unless `__clone` deep-copies nested objects.",
+    "References alias a variable and create hidden mutation; use them rarely.",
+    "Immutable value objects remove an entire class of aliasing bugs.",
+  ]}
+/>

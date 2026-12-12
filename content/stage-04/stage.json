@@ -1,0 +1,21 @@
+{
+  "number": 4,
+  "slug": "testing-production",
+  "title": "Testing and Production Engineering",
+  "shortTitle": "Production",
+  "tagline": "Prove behavior, secure the surface and ship changes without holding your breath.",
+  "description": "Production engineering is a set of habits, not a deployment day. This stage builds a real test strategy, audits the security surface, profiles performance with evidence, and deploys a tuned Docker, Nginx and PHP-FPM stack through CI/CD.",
+  "outcomes": [
+    "Design a test portfolio that catches regressions without becoming slow or brittle.",
+    "Audit and harden authentication, input handling, sessions and secrets.",
+    "Investigate performance with query plans, profiling and load tests.",
+    "Deploy with automated pipelines, safe migrations and recoverable backups."
+  ],
+  "estimatedWeeks": 4,
+  "moduleSlugs": [
+    "testing",
+    "security",
+    "performance",
+    "deployment"
+  ]
+}

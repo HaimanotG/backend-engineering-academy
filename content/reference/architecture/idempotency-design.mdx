@@ -1,0 +1,133 @@
+import { Callout, KeyTakeaways, SequenceDiagram, Step, Steps, Term } from "@/components/mdx";
+
+## Exactly-once is a story
+
+Networks retry. Clients retry. Gateways retry. Queues redeliver. Under at-least-once delivery, the only way to achieve "exactly once" is at-least-once plus deduplication. <Term definition="A property where repeating the same request produces the same result as performing it once.">Idempotency</Term> is the mechanism, and it is a design property of the operation, not a library you drop in.
+
+## The contract
+
+A well-designed idempotent endpoint promises:
+
+- The same key and the same payload returns the original result, including status code and body.
+- The same key with a different payload is a conflict, not a silent overwrite.
+- Concurrent requests with the same key produce one side effect and the same result.
+- The key has a retention window, after which reuse is permitted.
+
+<SequenceDiagram
+  title="A retried submission"
+  actors={["Client", "API", "Store"]}
+  steps={[
+    { from: "Client", to: "API", label: "POST with Idempotency-Key K", note: "first attempt" },
+    { from: "API", to: "Store", label: "INSERT key K + fingerprint", note: "unique constraint wins" },
+    { from: "API", to: "Client", label: "202 Accepted", note: "response stored with K" },
+    { from: "Client", to: "API", label: "POST with Idempotency-Key K", note: "retry" },
+    { from: "API", to: "Store", label: "SELECT key K", note: "replay stored response" },
+    { from: "API", to: "Client", label: "202 Accepted", note: "byte-identical body" },
+  ]}
+/>
+
+## Where the guarantee lives
+
+The guarantee lives in a unique constraint. Everything else is orchestration.
+
+```sql
+CREATE TABLE idempotency_keys (
+    id bigserial PRIMARY KEY,
+    tenant_id uuid NOT NULL,
+    scope text NOT NULL,
+    key text NOT NULL,
+    request_hash text NOT NULL,
+    response_status int,
+    response_body jsonb,
+    resource_id uuid,
+    locked_at timestamptz,
+    expires_at timestamptz NOT NULL,
+    UNIQUE (tenant_id, scope, key)
+);
+```
+
+The insert either succeeds (first request) or violates the constraint (duplicate). There is no check-then-insert race because the database decides.
+
+## Handling the in-progress state
+
+Between the insert and the stored response, a duplicate may arrive. Two valid strategies:
+
+- **Return 409 `idempotency.in_progress`** with `Retry-After`. Simple, predictable, no long-held locks.
+- **Block briefly** on a row lock and return the result. Better UX for fast operations, worse under load.
+
+Choose one and document it. Clients need deterministic behaviour, not a coin flip.
+
+<Callout variant="warning" title="Do not deduplicate on a body hash alone">
+  Suppliers legitimately resend the same payload with a new signature or timestamp. Webhooks should deduplicate on the provider's event ID, not a hash of the body. Use a hash to detect payload mismatch for the same idempotency key, not as the primary identity.
+</Callout>
+
+## Fingerprinting
+
+Hash the method, path, tenant and canonicalised payload. On replay, compare hashes. A mismatch means the client reused a key for a different request, which is a 409, not a cache hit.
+
+Canonicalisation matters: key order and whitespace should not change the fingerprint. Serialise deterministically before hashing.
+
+## Queues and jobs
+
+Queues are at-least-once, so every job handler that has a side effect must be idempotent too. The same pattern applies at a smaller scale: a processed-message record keyed by a business identifier, checked inside the job's transaction.
+
+```php
+DB::transaction(function () use ($receipt) {
+    ProcessedMessage::query()->create([
+        'key' => "receipt:{$receipt->id}",
+        'processed_at' => now(),
+    ]);
+
+    $this->apply($receipt);
+});
+```
+
+A duplicate insert throws a unique-constraint exception, which the job treats as "already done" and returns successfully.
+
+## Retention
+
+Keys cannot be kept forever; the table grows and the index bloats. Choose a window longer than any realistic client retry (24 hours is common, 30 days for webhooks). Clean up with a scheduled job, and document what happens when an expired key is reused: it is treated as a new request.
+
+## What is not idempotent
+
+- `POST` that always creates a new resource without a key.
+- A handler that increments a counter based on the number of deliveries.
+- A notification sender that fires on every invocation.
+- A webhook receiver that trusts the delivery count.
+
+`GET`, `PUT` and `DELETE` are naturally idempotent at the HTTP level, but a `PUT` that appends to a list or a `DELETE` that decrements a counter is not.
+
+## Steps to make an operation idempotent
+
+<Steps>
+  <Step title="Name the side effect">What must happen exactly once? Order creation, stock movement, email.</Step>
+  <Step title="Choose the key">A client-supplied idempotency key, or a natural business identifier such as a document number.</Step>
+  <Step title="Add the unique constraint">Tenant plus scope plus key, in durable storage.</Step>
+  <Step title="Store the result">Status, meaningful headers and body for exact replay.</Step>
+  <Step title="Fingerprint the request">Detect key reuse with a different payload.</Step>
+  <Step title="Handle concurrency">Return in-progress or block, deterministically.</Step>
+  <Step title="Expire and clean">A retention window and a scheduled deletion.</Step>
+  <Step title="Test the races">Concurrent duplicates, payload mismatch, and a retry after success.</Step>
+</Steps>
+
+## Common traps
+
+- Keys stored only in Redis without durability, lost on restart.
+- Check-then-insert in separate transactions, leaving a race.
+- Global key scope instead of per tenant and endpoint.
+- Replaying only the body and losing the status code.
+- Keeping keys forever.
+- Treating a duplicate webhook as an error, causing infinite retries.
+- Using idempotency at the HTTP layer while the queue path can still duplicate.
+
+<KeyTakeaways
+  items={[
+    "Exactly-once is at-least-once plus deduplication.",
+    "The guarantee lives in a unique constraint, not application checks.",
+    "Store the original status and body for exact replay.",
+    "A different payload under the same key is a conflict.",
+    "Webhooks deduplicate on the provider's event ID.",
+    "Jobs need the same discipline as HTTP endpoints.",
+    "Retention and cleanup are part of the design.",
+  ]}
+/>

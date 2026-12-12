@@ -1,0 +1,24 @@
+{
+  "id": "stage-4-assessment",
+  "slug": "stage-4-testing-security-performance",
+  "title": "Stage 4 — Testing, Security and Production Engineering",
+  "stageSlug": "testing-production",
+  "summary": "Demonstrate that you can make a system verifiable, defensible and operable.",
+  "description": "Stage 4 will combine threat modelling, security review, test-design questions, performance diagnosis and deployment decisions. The practical section will ask you to design a CI pipeline and a rollout plan for a risky migration.",
+  "status": "planned",
+  "durationMinutes": 90,
+  "passScore": 70,
+  "questions": [],
+  "blueprint": [
+    "Test pyramid and risk-based test selection",
+    "Database isolation and deterministic tests",
+    "Threat modelling for an authenticated API",
+    "Mass assignment, injection and SSRF",
+    "Authorization matrices and policy testing",
+    "Rate limiting and abuse resistance",
+    "Profiling, query budgets and index design",
+    "Zero-downtime migrations and expand/contract",
+    "CI quality gates and branch protection",
+    "Rollout, rollback and operational runbooks"
+  ]
+}

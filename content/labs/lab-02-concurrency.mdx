@@ -1,0 +1,188 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  SequenceDiagram,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+RetailOS oversold the last unit of a popular SKU three times in one week. Each incident looked like bad luck: two warehouse operators reserved the same unit at the same moment. The logs showed both requests reading `available_quantity = 1`, both passing the check, and both writing a reservation.
+
+This is not a hardware problem or a rare edge case. It is the default behaviour of a read-modify-write sequence under concurrency. The lab is to make overselling impossible, prove it with a parallel test, and document the locking and retry policy you chose.
+
+## The failure you are fixing
+
+```php title="The racy path"
+$product = Product::findOrFail($id);          // reads available_quantity = 1
+
+if ($product->available_quantity < $quantity) {
+    throw new InsufficientStock();
+}
+
+$product->reservations()->create([...]);       // both requests reach here
+$product->decrement('available_quantity', $quantity);
+```
+
+Two processes execute this independently. Nothing in PHP serialises them. The database only serialises writes if you ask it to, with a lock or an atomic conditional update.
+
+<SequenceDiagram
+  title="Two requests, one unit"
+  actors={["Request A", "Request B", "Database"]}
+  steps={[
+    { from: "Request A", to: "Database", label: "SELECT available_quantity", note: "reads 1" },
+    { from: "Request B", to: "Database", label: "SELECT available_quantity", note: "reads 1" },
+    { from: "Request A", to: "Database", label: "INSERT reservation, decrement", note: "succeeds" },
+    { from: "Request B", to: "Database", label: "INSERT reservation, decrement", note: "also succeeds — oversold" },
+  ]}
+  caption="Both requests made a decision on stale data. The fix is to make the read and write one serialised operation."
+/>
+
+## Requirements
+
+1. Reservation must be atomic: checking availability and reserving happen inside one transaction.
+2. Two concurrent requests for the last unit must produce exactly one success and one domain conflict (409), never two successes.
+3. The database must reject a negative balance even if application code is bypassed. Add a check constraint or a conditional update.
+4. Add bounded retry for deadlocks: at least three attempts, exponential backoff with jitter, and a metric or log when a retry occurs.
+5. Reservations must be idempotent by key: a retried request with the same key returns the original reservation.
+6. Expired reservations release stock exactly once.
+7. Document the isolation level and the lock ordering in a runbook note.
+
+## Constraints
+
+- Use PostgreSQL, not MySQL, so `FOR UPDATE` and `SKIP LOCKED` semantics are explicit.
+- Do not solve this with a global mutex or by serialising all reservations through one queue unless you can justify the throughput cost.
+- The HTTP response must remain fast under contention; a lock wait should be bounded and observable.
+- No sleep-based tests that rely on timing luck. The concurrency test must be deterministic enough to trust.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Reproduce the bug">
+    Write a test that fires ten parallel reservation requests for one unit against a real database. Confirm that more than one succeeds before you change anything. A bug you cannot reproduce is a bug you cannot prove fixed.
+  </Step>
+  <Step title="Choose the mechanism">
+    Row-level lock (`SELECT ... FOR UPDATE`) is the simplest correct choice for short transactions. An atomic conditional `UPDATE ... WHERE available_quantity >= ?` is also valid and can be cheaper. Pick one and write down why.
+  </Step>
+  <Step title="Move the check inside the transaction">
+    The availability read and the reservation write must be in the same transaction, with the row locked. Do not read outside the transaction and trust the value.
+  </Step>
+  <Step title="Add the database backstop">
+    Add a `CHECK (available_quantity >= 0)` constraint. Application bugs should fail loudly at the database, not silently corrupt the ledger.
+  </Step>
+  <Step title="Add idempotency">
+    Accept an `Idempotency-Key` header, store it with a unique constraint, and return the original reservation on replay. A different request with the same key is a 409.
+  </Step>
+  <Step title="Handle deadlocks">
+    Laravel's `DB::transaction($callback, attempts: 3)` retries on deadlock. Add backoff and log each retry. Keep transactions short: no HTTP calls, no mail, no long loops inside the lock.
+  </Step>
+  <Step title="Prove the invariant under load">
+    Run the parallel test with 20 workers. Assert exactly one 201, the rest 409, and a final quantity of zero. Then remove the lock and confirm the test fails.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- The parallel test produces exactly one success for the last unit.
+- Removing the lock makes the test fail. The test is sensitive to the protection.
+- A check constraint prevents negative stock even from a raw SQL update.
+- A repeated request with the same idempotency key returns the same reservation.
+- Deadlocks are retried with bounded attempts and observable logging.
+- A runbook note documents isolation level, lock ordering and retry budget.
+
+## Testing
+
+```php title="tests/Feature/ReservationConcurrencyTest.php"
+it('never oversells the last unit', function () {
+    $product = Product::factory()->create(['available_quantity' => 1]);
+
+    $responses = runConcurrently(20, fn () => $this->postJson('/api/v1/reservations', [
+        'product_id' => $product->id,
+        'quantity' => 1,
+    ], ['Idempotency-Key' => Str::uuid()->toString()]));
+
+    expect(collect($responses)->where('status', 201))->toHaveCount(1)
+        ->and(collect($responses)->where('status', 409))->toHaveCount(19)
+        ->and($product->fresh()->available_quantity)->toBe(0);
+});
+```
+
+```php title="The database backstop"
+it('rejects a negative balance at the database', function () {
+    $product = Product::factory()->create(['available_quantity' => 1]);
+
+    expect(fn () => DB::table('products')
+        ->where('id', $product->id)
+        ->update(['available_quantity' => -1]))
+        ->toThrow(QueryException::class);
+});
+```
+
+<Callout variant="danger" title="A concurrency test that passes without the lock is worthless">
+  After the suite is green, delete `lockForUpdate()` and run it again. If it still passes, either the parallel harness is not actually concurrent or the assertion is too weak. Fix the test before trusting it.
+</Callout>
+
+## Progressive hints
+
+<Hint title="Hint 1 — Which row do I lock?">
+  Lock the product row you are reserving against. Locking the reservation table does not help because the invariant lives on the product balance. If you use a ledger, lock the account or balance row, not the movement rows.
+</Hint>
+
+<Hint title="Hint 2 — Why do deadlocks still happen?">
+  Two transactions locking rows in different orders can deadlock. Establish a deterministic lock order (for example, by ascending product ID) when a request touches multiple products. Keep the transaction short enough that lock waits are milliseconds, not seconds.
+</Hint>
+
+<Hint title="Hint 3 — Idempotency and locking together">
+  Check the idempotency key inside the transaction, after acquiring the lock, or use a unique constraint and catch the duplicate. Checking before the lock leaves a race where two identical requests both proceed.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Pessimistic row lock", strengths: "Simple to reason about; strong correctness", costs: "Lock waits; deadlock risk; throughput bound by contention", useWhen: "Short transactions with high contention on one row" },
+    { approach: "Atomic conditional update", strengths: "No explicit lock; one statement; good throughput", costs: "Harder to compose for multi-row invariants; must check affected rows", useWhen: "Single-row decrements and counters" },
+    { approach: "Optimistic versioning", strengths: "No blocking; good for low contention", costs: "Retries under contention; client-visible conflicts", useWhen: "Edits that rarely collide" },
+    { approach: "Queue-serialised reservations", strengths: "Deterministic order; easy to audit", costs: "Added latency; a new failure domain; throughput ceiling", useWhen: "Strict ordering matters more than latency" },
+  ]}
+/>
+
+## Common mistakes
+
+- Reading availability outside the transaction, then writing inside it.
+- Locking the wrong table, or locking after the decision has already been made.
+- Holding a lock while calling a supplier API or sending mail.
+- Retrying without jitter, creating a retry storm after a deadlock.
+- Adding idempotency at the HTTP layer only, while the queue path can still duplicate.
+- Trusting a test that never actually runs requests in parallel.
+
+## Submission
+
+Save the PR link and a short note on the mechanism you chose. In the reflection, include the measured behaviour under 20 concurrent workers and the one test that fails when the lock is removed.
+
+<Challenge
+  title="Extend the invariant to multi-line orders"
+  deliverables={[
+    "Reservation of several SKUs in one transaction with a deterministic lock order.",
+    "All-or-nothing semantics: if any line is unavailable, nothing is reserved.",
+    "A test that interleaves two multi-line orders with overlapping SKUs.",
+    "A runbook entry explaining how to diagnose a deadlock from logs.",
+  ]}
+>
+  Real orders contain several products. Reserve them atomically, lock in a deterministic order to avoid deadlocks, and prove that two overlapping multi-line orders cannot both succeed when stock is insufficient. This is where naive locking starts to hurt, and where the runbook earns its place.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Read-modify-write without a lock is a lost update waiting to happen.",
+    "The check and the write must be in the same transaction, against a locked row.",
+    "A database constraint is the final backstop, not the primary defence.",
+    "Idempotency must be enforced inside the same transactional boundary.",
+    "Deadlock retries need bounds, backoff and jitter.",
+    "A concurrency test is only meaningful if it fails when the protection is removed.",
+  ]}
+/>

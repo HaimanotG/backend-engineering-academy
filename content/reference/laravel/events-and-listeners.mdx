@@ -1,0 +1,114 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## Events as facts
+
+A domain event is a statement that something happened: `PurchaseOrderSubmitted`, `StockAdjusted`, `GoodsReceived`. It is named in the past tense and carries the data needed by listeners. Events decouple the thing that happened from the things that must happen next.
+
+Laravel's event system supports synchronous listeners, queued listeners and model events. The design question is which of these you are using, because they have very different failure semantics.
+
+## Defining and dispatching
+
+```php
+final readonly class StockAdjusted
+{
+    public function __construct(
+        public string $tenantId,
+        public string $sku,
+        public int $delta,
+        public string $reason,
+        public string $actorId,
+        public string $correlationId,
+    ) {}
+}
+
+event(new StockAdjusted(...));
+// or
+StockAdjusted::dispatch(...);
+```
+
+## Synchronous versus queued listeners
+
+| Type | Runs | Failure affects | Use |
+| --- | --- | --- | --- |
+| Synchronous | In the same request | The request/transaction | Audit writes, invariants |
+| Queued | In a worker later | The queue, not the request | Notifications, integrations |
+| After commit | After the transaction | Neither if the tx rolls back | Side effects |
+
+<Callout variant="danger" title="Synchronous listeners inside a transaction">
+  A synchronous listener that sends mail or calls an API extends the transaction and can cause a rollback because an external service failed. Keep synchronous listeners fast and local; queue anything that crosses a network boundary.
+</Callout>
+
+## Model events
+
+Eloquent fires `creating`, `created`, `updating`, `updated`, `saving`, `saved`, `deleting` and `deleted`. They are convenient and implicit:
+
+- They fire in seeders and tests unless disabled.
+- They fire inside the transaction, so a listener can cause a rollback.
+- They are invisible at the call site; a `save()` can trigger a chain of effects.
+- `saveQuietly()` bypasses them, which may skip a required effect.
+
+Use model events for local bookkeeping (slug generation, timestamps) and explicit domain events for business side effects. If a listener is essential to correctness, make the operation explicit in an application service.
+
+## Transaction ordering
+
+An event dispatched inside a transaction may be handled before the transaction commits. A queued listener may run before the data is durable. Use `DB::afterCommit()` or the `afterCommit` property on the listener/job.
+
+```php
+StockAdjusted::dispatch($event)->afterCommit();
+```
+
+<Callout variant="insight" title="Outbox for reliability">
+  If an event must never be lost, write it to an outbox table in the same transaction and relay it with a worker. Dispatching directly is fire-and-forget; the database commit does not include the queue push.
+</Callout>
+
+## Listeners and side effects
+
+A listener should do one thing. If it needs to do several, dispatch further events or jobs rather than building a long chain of synchronous calls.
+
+```php
+final class SendLowStockAlert implements ShouldQueue
+{
+    public function handle(StockAdjusted $event): void
+    {
+        if ($event->delta >= 0) {
+            return;
+        }
+
+        // Re-check current balance; the event may be stale by now.
+    }
+}
+```
+
+The listener re-checks state because events can be delayed. An event says what happened, not what the state is now.
+
+## Testing events
+
+```php
+Event::fake([StockAdjusted::class]);
+
+$this->postJson('/api/v1/products/1/adjustments', ['delta' => -3]);
+
+Event::assertDispatched(StockAdjusted::class, fn ($event) => $event->delta === -3);
+```
+
+Fake events to assert dispatch, and test listeners separately with a real event object. Do not fake the event and then assert the listener's effect; that tests nothing.
+
+## Common traps
+
+- Queued listeners that are not idempotent.
+- Dispatching inside a transaction without after-commit semantics.
+- Using model events for critical business side effects.
+- Listeners that assume the event reflects current state.
+- Event names that describe commands ("SendEmail") rather than facts ("OrderSubmitted").
+- A growing chain of synchronous listeners that turns one request into ten.
+
+<KeyTakeaways
+  items={[
+    "Domain events are past-tense facts, not commands.",
+    "Synchronous listeners share the request's failure domain; queued listeners do not.",
+    "Model events are implicit and fire in tests and seeders.",
+    "Dispatch after commit for side effects that depend on durable state.",
+    "Use an outbox when an event must not be lost.",
+    "Listeners must be idempotent and re-check current state.",
+  ]}
+/>

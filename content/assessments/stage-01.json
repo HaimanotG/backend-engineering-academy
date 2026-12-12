@@ -1,0 +1,279 @@
+{
+  "id": "stage-1-assessment",
+  "slug": "stage-1-foundations",
+  "title": "Stage 1 — PHP and Laravel Foundations",
+  "stageSlug": "foundations",
+  "summary": "Verify the PHP mental model and framework foundations that every later stage assumes.",
+  "description": "Eighteen questions across six formats. The objective section tests precise mechanics: the execution model, type semantics, object identity, exceptions and Laravel's container. The written section asks you to reason about trade-offs and defend decisions, the way you will in code review and production incidents. Suggested time: 75 minutes. Pass mark: 70%.",
+  "status": "available",
+  "durationMinutes": 75,
+  "passScore": 70,
+  "questions": [
+    {
+      "id": "s1-q01",
+      "type": "multiple-choice",
+      "prompt": "In a standard PHP-FPM deployment, what is shared between two consecutive HTTP requests handled by the same worker process?",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "All global variables and static properties defined during the first request.", "rationale": "Request-scoped memory is torn down after each request." },
+        { "id": "b", "text": "Nothing at the application level, apart from compiled opcodes cached by OPcache and persistent extensions.", "rationale": "Correct. PHP's shared-nothing model resets request state; OPcache persists compiled code, not application objects." },
+        { "id": "c", "text": "The Laravel service container and all singleton bindings.", "rationale": "The container is rebuilt per request unless a long-lived runtime such as Octane is used." },
+        { "id": "d", "text": "Only session data, which is always held in process memory.", "rationale": "Sessions are normally stored externally or in files, not process memory." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "PHP-FPM reuses worker processes but not request state. At the end of a request the engine tears down the symbol tables, userland objects and request memory. OPcache is the significant exception: it stores compiled opcodes in shared memory. This is why PHP has no cross-request memory leaks in the Node sense, and why long-running workers (Octane, queue workers) require you to think about state differently."
+    },
+    {
+      "id": "s1-q02",
+      "type": "multiple-choice",
+      "prompt": "A file begins with declare(strict_types=1). Which call is still accepted?",
+      "code": "declare(strict_types=1);\n\nfunction add(int $a, int $b): int { return $a + $b; }\n\nadd(\"2\", 3);",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "It runs and returns 5." },
+        { "id": "b", "text": "It throws a TypeError because the call is made from a strict file." },
+        { "id": "c", "text": "It depends on whether the function was declared in the same file." },
+        { "id": "d", "text": "It returns a string concatenation because the return type is coerced." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "Strict typing is decided at the call site, not the declaration site. Because the call appears in a file with strict_types=1, the string \"2\" is not coerced to int; PHP throws a TypeError. The declaration's own file affects calls it makes, not calls made into it. This asymmetry surprises engineers who expect behaviour to follow the function."
+    },
+    {
+      "id": "s1-q03",
+      "type": "multiple-choice",
+      "prompt": "Why does modifying an array passed to a function not affect the caller's array, while modifying an object does?",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "Arrays are immutable in PHP; objects are mutable." },
+        { "id": "b", "text": "Arrays are passed by value with copy-on-write, while objects are passed as handles to the same instance." },
+        { "id": "c", "text": "Arrays are always copied deeply; objects are always serialized." },
+        { "id": "d", "text": "It is a historical inconsistency with no predictable rule." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "PHP arrays are value types. The array is shared through copy-on-write until a write occurs, at which point the callee gets its own copy. Objects are reference types in the practical sense: the variable holds a handle to the object, and passing it copies the handle, not the object. Both behaviours are predictable and central to PHP's semantics."
+    },
+    {
+      "id": "s1-q04",
+      "type": "code-reading",
+      "prompt": "What does this program print, and why?",
+      "code": "$a = ['x' => 1];\n$b = $a;\n$b['x'] = 2;\n\necho $a['x'] . '-' . $b['x'];",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "2-2, because arrays are references." },
+        { "id": "b", "text": "1-2, because assignment copies the array value; the write separates the copies." },
+        { "id": "c", "text": "1-1, because $b is a reference to $a." },
+        { "id": "d", "text": "A fatal error, because arrays cannot be assigned." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "This is copy-on-write in action. $b = $a shares the same array until $b is modified. The write triggers a separation, so $a keeps 1 and $b gets 2. No explicit clone is required. If the assignment had been $b = &$a, both would print 2 — and that is precisely why references are a sharp tool."
+    },
+    {
+      "id": "s1-q05",
+      "type": "code-reading",
+      "prompt": "Which statement about the output of this snippet is correct?",
+      "code": "$one = new stdClass();\n$one->name = 'original';\n\n$two = $one;\n$two->name = 'changed';\n\necho $one->name;",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "It prints original because objects are copied on assignment." },
+        { "id": "b", "text": "It prints changed because both variables reference the same object instance." },
+        { "id": "c", "text": "It prints nothing because stdClass is immutable." },
+        { "id": "d", "text": "It throws because properties cannot be changed after assignment." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "$two = $one copies the object handle, not the object. Both variables point to the same instance, so mutating through $two is visible through $one. To get an independent instance you need clone — and for aggregates you must consider whether a shallow clone is sufficient or whether nested objects need explicit copying."
+    },
+    {
+      "id": "s1-q06",
+      "type": "code-reading",
+      "prompt": "Read the following Laravel container resolution. What is injected?",
+      "code": "interface StockLedger {}\nclass DatabaseStockLedger implements StockLedger {}\n\n$this->app->bind(StockLedger::class, DatabaseStockLedger::class);\n\nclass ReserveStock\n{\n    public function __construct(private StockLedger $ledger) {}\n}\n\napp(ReserveStock::class);",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "A new DatabaseStockLedger, because the interface is bound to that implementation." },
+        { "id": "b", "text": "A fatal error, because interfaces cannot be resolved." },
+        { "id": "c", "text": "The same singleton instance every time, because bind() creates singletons." },
+        { "id": "d", "text": "Null, because the constructor is not annotated." }
+      ],
+      "correctOptionId": "a",
+      "explanation": "The container reads the constructor type, sees the StockLedger interface, looks up the binding and resolves DatabaseStockLedger. bind() creates a fresh instance each resolution; singleton() would reuse one. This is the mechanism that makes constructor injection in Laravel testable — you can swap the binding in a test service provider."
+    },
+    {
+      "id": "s1-q07",
+      "type": "debugging",
+      "prompt": "This code intermittently returns a stock level that is too high under concurrent requests. What is the most likely cause?",
+      "code": "$stock = Stock::find($id);\n$newLevel = $stock->quantity - $quantity;\n$stock->update(['quantity' => $newLevel]);",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "find() caches the model across requests." },
+        { "id": "b", "text": "A read-modify-write race: two requests read the same quantity before either writes." },
+        { "id": "c", "text": "The update() method silently ignores the quantity column." },
+        { "id": "d", "text": "MySQL and PostgreSQL cannot store negative integers." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "This is a classic lost update. Both requests read the same quantity, compute the same new level and write it back, so one decrement disappears. The fix is not a bigger integer; it is a transactional read with locking (SELECT ... FOR UPDATE) or an atomic conditional update, plus a database constraint that prevents negative stock."
+    },
+    {
+      "id": "s1-q08",
+      "type": "debugging",
+      "prompt": "A queued job works in tests but fails in production with 'Model not found'. The job receives a serialized model. What is the best fix?",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "Increase the queue timeout." },
+        { "id": "b", "text": "Pass the model's identifier and re-query it in the job, handling the missing case explicitly." },
+        { "id": "c", "text": "Disable model serialization globally." },
+        { "id": "d", "text": "Run the queue worker in the web process." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "Serialized models are re-fetched when the worker deserializes them. If the row was deleted or belongs to a different tenant context, the job fails. Passing a stable identifier and re-querying with explicit not-found handling makes the boundary obvious and testable. It also avoids resurrecting stale state that changed between dispatch and execution."
+    },
+    {
+      "id": "s1-q09",
+      "type": "debugging",
+      "prompt": "An exception handler maps every exception to HTTP 500. A validation failure inside a domain service now returns 500. What is the structural problem?",
+      "points": 3,
+      "options": [
+        { "id": "a", "text": "Validation should never happen in a domain service." },
+        { "id": "b", "text": "The system lacks a meaningful exception taxonomy, so the boundary cannot distinguish client errors from server faults." },
+        { "id": "c", "text": "HTTP 500 is always correct for exceptions." },
+        { "id": "d", "text": "The handler should catch Throwable and return 200." }
+      ],
+      "correctOptionId": "b",
+      "explanation": "The handler cannot make a good decision because the exception types do not carry meaning. A domain validation exception should be distinguishable from a database connection failure. Design an explicit hierarchy — domain rule violations, not-found, conflict, authentication, infrastructure — and map categories at the HTTP boundary. Otherwise every failure becomes an opaque 500 and the client cannot react."
+    },
+    {
+      "id": "s1-q10",
+      "type": "short-answer",
+      "prompt": "Explain why OPcache does not eliminate the need to think about PHP's shared-nothing request lifecycle when running Laravel Octane. Be specific about what persists and what must be reset.",
+      "points": 4,
+      "modelAnswer": "OPcache caches compiled opcodes in shared memory; it does not preserve application state between requests. Standard PHP-FPM tears down the request's symbol tables, objects and globals after every request, so container singletons, static properties and in-memory caches are naturally request-scoped. Octane deliberately keeps the framework booted and the container alive across requests. That improves latency but changes the state model: singletons now live for the worker's lifetime, static properties can leak data between requests, and request-scoped data captured in a singleton can be served to the wrong user or tenant. Octane provides sandboxing and flushing hooks, but the engineer must avoid storing request or tenant state in long-lived objects, reset mutable state, and be careful with global helpers. The mental model is no longer 'a fresh process per request'; it is 'a long-lived server that must be made request-safe'.",
+      "rubric": [
+        "Correctly distinguishes opcode caching from application state.",
+        "States that OPcache persists compiled code, not objects.",
+        "Explains that Octane keeps the container and singletons alive.",
+        "Identifies concrete risks: request/tenant leakage, static state, stale caches.",
+        "Mentions reset/flushing responsibilities rather than claiming Octane magically isolates everything."
+      ],
+      "explanation": "The key distinction is compiled code versus runtime state. Many engineers learn 'OPcache makes PHP fast' and conclude that persistence is solved; Octane is where the distinction becomes operationally important."
+    },
+    {
+      "id": "s1-q11",
+      "type": "short-answer",
+      "prompt": "A teammate proposes using PHP references (&) throughout the inventory service to 'avoid copying arrays'. Give a reasoned response covering correctness, readability and performance.",
+      "points": 4,
+      "modelAnswer": "PHP arrays use copy-on-write, so passing an array does not immediately duplicate it. A reference can avoid a copy only when the callee actually mutates the array, and even then the cost is usually small relative to database or I/O work. References make aliasing explicit and easy to miss: a function can mutate caller state without returning anything, which harms readability and testability. They also interact badly with lazy evaluation and can force separation in surprising places. Use references only for deliberate in-place algorithms where profiling shows a real cost, or for by-reference parameters in narrow APIs such as sorting helpers. Prefer returning new values, value objects and immutable updates. Measure before optimising; the database is almost always the bottleneck in a Laravel application.",
+      "rubric": [
+        "Mentions copy-on-write and that arrays are value types.",
+        "Explains that references introduce aliasing and hidden mutation.",
+        "Notes the readability and testability cost.",
+        "Distinguishes micro-optimisation from measured bottlenecks.",
+        "Recommends immutable/value-oriented design by default."
+      ],
+      "explanation": "This is a judgement question. The strongest answers refuse the false trade-off: references are not the default performance tool, and correctness costs dominate most array-copy micro-costs."
+    },
+    {
+      "id": "s1-q12",
+      "type": "short-answer",
+      "prompt": "Design an exception hierarchy for RetailOS's stock reservation flow. Name the categories, what each represents, and how the HTTP layer should translate them.",
+      "points": 4,
+      "modelAnswer": "A workable hierarchy has a base DomainException for expected business failures, with subtypes: ValidationException (malformed or semantically invalid input → 422), NotFoundException (unknown product or reservation → 404), ConflictException (insufficient stock, reservation already exists, version conflict → 409), and AuthorizationException (actor may not reserve for this organisation → 403). Infrastructure failures such as a database outage or supplier timeout should not extend DomainException; they extend a separate InfrastructureException and map to 503 or 500, with retryability metadata. Programmer errors remain Error or LogicException and map to 500. The HTTP handler maps by category, not by string matching, and logs unexpected exceptions with context. Each exception carries a stable machine code and safe contextual data, never secrets.",
+      "rubric": [
+        "Separates domain failures from infrastructure and programmer errors.",
+        "Assigns defensible HTTP statuses to categories.",
+        "Includes insufficient stock/conflict as a domain case.",
+        "Mentions stable codes and safe context.",
+        "Avoids mapping everything to 500 or leaking internals."
+      ],
+      "explanation": "The hierarchy is a communication contract. Its job is to let the HTTP boundary decide without inspecting messages, and to let operators distinguish 'the client asked for too much' from 'the database is down'."
+    },
+    {
+      "id": "s1-q13",
+      "type": "architecture",
+      "prompt": "You are building the first version of RetailOS. Argue for a modular monolith rather than microservices, and state the conditions under which you would revisit that decision.",
+      "points": 5,
+      "modelAnswer": "A modular monolith gives local transactions, one deployment, one database and cheap refactoring while the domain boundaries are still being discovered. Procurement and inventory have strong consistency requirements — reserving stock while creating an order should be atomic — which is dramatically simpler inside one process and database. Microservices would force distributed transactions or sagas before the team has evidence about where the real seams are. The cost of a monolith is coupling; mitigate it with explicit modules, public contracts, architectural tests and no cross-module model imports. Revisit when independent scaling is measurably needed, when team ownership creates deployment contention, or when a module's failure domain must be isolated. Even then, extract the module with the clearest boundary and the weakest transactional coupling first, not the trendiest one.",
+      "rubric": [
+        "Identifies transactional consistency as the core argument.",
+        "Mentions deployment and refactoring simplicity.",
+        "Acknowledges coupling risk and how to enforce boundaries.",
+        "Gives concrete, evidence-based triggers for extraction.",
+        "Avoids dogmatic either/or framing."
+      ],
+      "explanation": "Architecture questions reward explicit trade-offs. A good answer names what the monolith makes easy, what it makes hard, and the evidence that would change the decision."
+    },
+    {
+      "id": "s1-q14",
+      "type": "architecture",
+      "prompt": "Where should the business rule 'stock can never go negative' live? Consider the database, the domain model and the API validation layer, and explain the defence-in-depth you would choose.",
+      "points": 5,
+      "modelAnswer": "The authoritative rule belongs in the domain model and the database, not only in request validation. The database should enforce a non-negative constraint or a check on the derived balance so that no code path — including a console command, a job or a future service — can violate it. The domain model should express the rule in domain language and throw a meaningful conflict exception before attempting the write, so callers get a useful outcome and the invariant is documented and unit-tested. API validation should reject obviously invalid input early for a good developer experience, but it is not a correctness guarantee. Concurrency means a read-then-check in PHP is insufficient without locking or a conditional atomic update. Defence in depth: validate shape and range at the edge, enforce the invariant transactionally in the domain, and keep a database constraint as the final backstop. Test all three layers, including concurrent attempts.",
+      "rubric": [
+        "Places the authority in the domain and database, not only validation.",
+        "Explains why API validation alone is insufficient.",
+        "Addresses concurrency explicitly.",
+        "Describes defence in depth rather than one magic layer.",
+        "Mentions meaningful error behaviour for clients."
+      ],
+      "explanation": "The best answer refuses to choose one layer. Validation is UX, the domain is semantics, and the database is the last line of defence."
+    },
+    {
+      "id": "s1-q15",
+      "type": "architecture",
+      "prompt": "You must choose between an anemic Eloquent-centric service and a domain model with value objects and repository contracts for the inventory module. Make a decision for a small team shipping in three months, and justify it.",
+      "points": 5,
+      "modelAnswer": "For a small team with a three-month horizon, a pragmatic middle path is best: keep Eloquent for persistence and simple CRUD, but isolate the high-risk inventory invariants in a small domain layer with value objects such as Quantity, SKU and Money, plus explicit application services for operations like reserve and receive. Do not build a full repository abstraction for every table; that adds ceremony without protecting anything. Use repository contracts where they buy testability or isolate an external source. The decision should be driven by the cost of a wrong state, not by purity: stock errors are expensive, so those paths deserve domain modelling and tests. Leave catalog CRUD straightforward. Record the boundary in an ADR and revisit when the team or domain grows. This keeps the shipping date while preventing the most costly class of bugs.",
+      "rubric": [
+        "Makes a clear decision rather than listing options.",
+        "Considers team size and delivery horizon.",
+        "Targets domain modelling at high-risk invariants.",
+        "Avoids unnecessary abstraction for simple CRUD.",
+        "Mentions recording the trade-off and revisiting."
+      ],
+      "explanation": "There is no universal answer, but there is a defensible one. Strong responses apply rigour where the cost of failure is high and restraint elsewhere."
+    },
+    {
+      "id": "s1-q16",
+      "type": "practical",
+      "prompt": "Implement a framework-free Invoice total in PHP that cannot represent an invalid monetary value. Include the value objects, the calculation, and the tests you would write. Describe the files and key code, not every line.",
+      "points": 5,
+      "modelAnswer": "Create a Money value object storing an integer minor-unit amount and a currency, with private construction, named constructors fromMinor and fromDecimalString, and operations add, subtract and multiply that assert matching currencies and reject overflow. Create a LineItem with a SKU, Quantity and unit Money, and an Invoice that accepts line items and exposes total() by summing line totals and applying explicit discounts. All properties are readonly; no public setters. Use a domain exception for mixed currencies, negative quantities and invalid precision. Tests cover: parsing '10.99' to 1099, rejecting '10.999', adding different currencies, zero and large quantities, invoice totals with multiple lines, and a property-style test that the total always equals the sum of line totals. Run PHPStan at level 8. The key is that invalid states are unrepresentable: the constructor validates, values are immutable, and money is never a float.",
+      "rubric": [
+        "Uses integer minor units, not floats.",
+        "Value objects are immutable with validating named constructors.",
+        "Currency mismatch and invalid precision are rejected explicitly.",
+        "Calculation is expressed in the domain, not the controller.",
+        "Tests cover edge cases and invariants."
+      ],
+      "explanation": "The practical question tests whether you can turn a business rule into code structure. Money as a float is the canonical failure; immutability and named constructors are the canonical fix."
+    },
+    {
+      "id": "s1-q17",
+      "type": "practical",
+      "prompt": "Write the Pest tests you would require before merging a StockReservation service. List each test, what it sets up, and the assertion that makes it meaningful.",
+      "points": 5,
+      "modelAnswer": "Required tests: (1) reservation succeeds when sufficient stock exists and decrements available quantity; (2) reservation fails with a conflict when stock is insufficient, and leaves stock unchanged; (3) two concurrent reservations for the last unit — one succeeds, one fails, final stock is zero, using parallel processes or a deterministic lock simulation; (4) expired reservations release stock exactly once; (5) duplicate reservation with the same idempotency key returns the original reservation and does not double-decrement; (6) a database failure mid-transaction rolls back both the reservation and the stock movement; (7) cross-tenant reservation is impossible. Each test should assert database state, not only the returned object, and should use factories with explicit tenant context. Add a query-count or time budget assertion where relevant. The tests must fail if the lock is removed — verify that by temporarily deleting it.",
+      "rubric": [
+        "Covers happy path and insufficient stock.",
+        "Includes a genuine concurrency test, not just sequential calls.",
+        "Covers idempotency and expiry.",
+        "Asserts persisted state and rollback.",
+        "Mentions verifying the test fails without the protection."
+      ],
+      "explanation": "A test suite that passes without the lock is not testing concurrency. The strongest answers include the mutation check: remove the defence and confirm the test goes red."
+    },
+    {
+      "id": "s1-q18",
+      "type": "practical",
+      "prompt": "You inherit a Laravel endpoint that takes 1.8 seconds and issues 143 queries for 50 products. Outline your diagnosis and fix plan, including how you will prevent regression.",
+      "points": 5,
+      "modelAnswer": "First reproduce and measure: enable query logging or Laravel Debugbar in a local environment, capture the query list, and identify the repeated pattern. A count that scales with product count strongly suggests N+1 relationship loading, likely categories, supplier or latest movement. Fix by eager loading the relationships actually used with with(), selecting only needed columns, and using withCount or aggregate subqueries instead of loading collections to count them. Check whether the response shape forces per-row computation that could be a single query. Then inspect slow individual queries with EXPLAIN, add composite indexes matching filters and sort order, and paginate rather than returning 50+ rows with deep relations. Add a regression guard: a feature test that asserts a query-count budget via DB::listen, plus a response-time budget in CI or a performance test. Finally, verify the JSON contract is unchanged and measure again. Prevention matters more than the one-off fix.",
+      "rubric": [
+        "Starts with measurement and identifies N+1 as the likely cause.",
+        "Uses eager loading, selective columns and aggregates appropriately.",
+        "Mentions indexing and pagination.",
+        "Adds a query-count or performance regression test.",
+        "Preserves the API contract while optimising."
+      ],
+      "explanation": "The numbers are a clue, not a diagnosis. Strong answers separate measurement, structural fixes and regression prevention, and they do not 'optimise' by changing the response contract silently."
+    }
+  ]
+}

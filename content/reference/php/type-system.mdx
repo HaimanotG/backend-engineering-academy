@@ -1,0 +1,126 @@
+import { Callout, KeyTakeaways, Term, TradeoffTable } from "@/components/mdx";
+
+## Runtime types, static guarantees
+
+PHP's type system operates at two levels. The runtime enforces declarations when code executes. Static analysis (PHPStan, Psalm) reasons about types before execution. Neither is sufficient alone: the runtime cannot see generic collections, and static analysis cannot see the actual value a request delivered.
+
+The practical goal is to make the runtime check the things it can check, and use static analysis plus value objects for everything else.
+
+## Coercion and strict types
+
+By default, scalar arguments are coerced when possible. `declare(strict_types=1)` disables coercion **at call sites in that file**. This per-file behaviour is the most misunderstood detail in the language.
+
+```php
+<?php
+declare(strict_types=1);
+
+function add(int $a, int $b): int { return $a + $b; }
+
+add("2", 3); // TypeError: the call site is strict
+```
+
+If the call had been made from a non-strict file, `"2"` would become `2`. The declaration's file does not decide; the caller's file does. This is why every file in a serious codebase should opt in.
+
+<Callout variant="warning" title="Strict types are not validation">
+  A strict declaration constrains how a value is passed. It does not validate data read from JSON, a database or a request. `json_decode` returns whatever the payload contained. Parse external input into domain types at the boundary.
+</Callout>
+
+## The vocabulary
+
+| Construct | Guarantee | Typical use |
+| --- | --- | --- |
+| Scalar type | Runtime check at call/return | Signatures |
+| `?T` | Nullable | Optional values |
+| Union `A|B` | One of several types | Boundary parsing |
+| Intersection `A&B` | Implements all | Capability composition |
+| Enum | Closed set of cases | Statuses, reasons |
+| Readonly property | Write once | Immutable values |
+| `never` | Does not return | Fail-fast guards |
+| `mixed` | No information | True boundaries only |
+
+## Enums close sets
+
+Stringly-typed statuses are a persistent source of bugs. An enum makes the set explicit, supports exhaustive `match`, and can carry behaviour.
+
+```php title="A status with transition rules"
+enum PurchaseOrderStatus: string
+{
+    case Draft = 'draft';
+    case Submitted = 'submitted';
+    case Received = 'received';
+    case Cancelled = 'cancelled';
+
+    public function canTransitionTo(self $next): bool
+    {
+        return match ($this) {
+            self::Draft => in_array($next, [self::Submitted, self::Cancelled], true),
+            self::Submitted => in_array($next, [self::Received, self::Cancelled], true),
+            self::Received, self::Cancelled => false,
+        };
+    }
+}
+```
+
+The enum guarantees the value is one of the cases. It does not guarantee the transition is legal, the actor is authorized, or the order has lines. Those are domain invariants and belong in methods that express operations.
+
+## Generics and shapes through PHPDoc
+
+The runtime has no generics. Static analysis does. `@template`, `@param`, `@return` and array shapes let PHPStan verify collection element types and array keys.
+
+```php
+/**
+ * @template T of object
+ */
+interface Repository
+{
+    /**
+     * @param class-string<T> $type
+     * @return list<T>
+     */
+    public function all(string $type): array;
+}
+
+/**
+ * @param array{sku: string, quantity: int, unit_cost: int} $row
+ */
+function importRow(array $row): void {}
+```
+
+<Callout variant="insight" title="Generics are documentation the analyser checks">
+  They are erased at runtime, so they cost nothing in production. Their value is catching a `list<Product>` that receives a string before it reaches a query.
+</Callout>
+
+## Value objects versus type declarations
+
+A type declaration says `int`. A value object says `Quantity` and enforces the rules that make a quantity meaningful: non-negative, bounded, arithmetic that preserves invariants. Use value objects for money, quantities, identifiers, periods and any concept where an invalid value would be expensive.
+
+## PHP versus TypeScript
+
+| Concern | PHP | TypeScript |
+| --- | --- | --- |
+| Checking | Runtime + static analysis | Compile time, erased |
+| Typing discipline | Nominal | Structural |
+| Generics | PHPDoc only | First-class |
+| Enums | Runtime backed enums | Compile-time (mostly) |
+| Untrusted input | Parse manually | Parse manually |
+
+Do not assume a PHP declaration gives the guarantees a TypeScript compiler gives. Do not assume the reverse: PHP's runtime checks catch things erased types cannot.
+
+## Common traps
+
+- One non-strict file reintroduces coercion at its call sites.
+- `mixed` is a switch that turns the type system off; parse it immediately.
+- Floats cannot represent most decimal money amounts exactly.
+- Setters turn invariants into suggestions.
+- Validation only in form requests misses commands, jobs and imports.
+- PHPDoc shapes are not runtime checks; validate external arrays.
+
+<KeyTakeaways
+  items={[
+    "Strictness is evaluated at the call site, not the declaration.",
+    "Enums close sets; they do not enforce transitions or authorization.",
+    "Readonly is shallow; immutability of a graph needs discipline.",
+    "PHPStan generics and shapes cover what the runtime cannot express.",
+    "Parse untrusted input into domain types at the boundary.",
+  ]}
+/>

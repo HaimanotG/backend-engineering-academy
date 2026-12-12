@@ -1,0 +1,110 @@
+{
+  "code": "Module 07",
+  "number": 7,
+  "stageSlug": "database-api",
+  "slug": "authentication",
+  "title": "Authentication and Identity",
+  "summary": "Sessions, tokens, password storage and account recovery — implemented without inventing cryptography.",
+  "description": "Authentication answers who is acting. This module covers Laravel's guards and providers, Sanctum's token and SPA modes, password hashing, verification, reset flows and the architecture RetailOS needs for users who belong to organizations.",
+  "level": "intermediate",
+  "estimatedHours": 9,
+  "status": "outline",
+  "prerequisites": [
+    "Module 04 — Laravel Application Fundamentals",
+    "Module 05 — Relational Database Engineering"
+  ],
+  "requiredAssessmentId": "stage-1-assessment",
+  "objectives": [
+    "Explain session, token and SPA authentication modes and their threat models.",
+    "Implement Sanctum tokens with scopes, expiry and revocation.",
+    "Store and verify credentials using Laravel's hashing primitives.",
+    "Design account verification, reset and membership flows."
+  ],
+  "topics": [
+    "Guards and providers",
+    "Session lifecycle",
+    "Sanctum tokens",
+    "Token abilities and expiry",
+    "Password hashing",
+    "Email verification",
+    "Password reset",
+    "Organizations and memberships"
+  ],
+  "lessons": [
+    {
+      "id": "m07-l01",
+      "slug": "identity-sessions",
+      "title": "Identity, Sessions and State",
+      "summary": "Understand what a session actually is and when stateful authentication is appropriate.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Explain cookie, session and CSRF relationships.",
+        "Choose stateless or stateful authentication per client type.",
+        "Model users, memberships and organization context."
+      ]
+    },
+    {
+      "id": "m07-l02",
+      "slug": "sanctum",
+      "title": "API Tokens with Sanctum",
+      "summary": "Implement first-party and third-party token access with explicit abilities.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Issue, scope and revoke personal access tokens.",
+        "Configure token expiry and rotation.",
+        "Protect against token leakage and over-privileged clients."
+      ]
+    },
+    {
+      "id": "m07-l03",
+      "slug": "password-security",
+      "title": "Password Security and Credential Handling",
+      "summary": "Use the right primitives and avoid the classic credential leaks.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Use Argon2id or bcrypt with correct cost parameters.",
+        "Implement rehashing and credential stuffing defenses.",
+        "Avoid logging, timing and enumeration leaks."
+      ]
+    },
+    {
+      "id": "m07-l04",
+      "slug": "account-recovery",
+      "title": "Verification, Reset and Account Recovery",
+      "summary": "Design flows that are usable and resistant to abuse.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Implement signed, single-use verification and reset links.",
+        "Throttle recovery endpoints without leaking account existence.",
+        "Handle organization invitations and membership changes."
+      ]
+    },
+    {
+      "id": "m07-l05",
+      "slug": "auth-architecture",
+      "title": "Authentication Architecture for RetailOS",
+      "summary": "Fit identity into a multi-tenant platform without coupling every query to a session.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Separate authentication, identity and tenancy concerns.",
+        "Decide where tenant context is established.",
+        "Plan for SSO and future identity providers."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-2-assessment",
+  "milestoneIds": [
+    "auth-orgs"
+  ]
+}

@@ -1,0 +1,859 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  FlowDiagram,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LayerDiagram,
+  Step,
+  Steps,
+  Term,
+  TradeoffTable,
+} from "@/components/mdx";
+
+This is the module's practical lesson. You will build the inventory domain of RetailOS in plain PHP — no Laravel, no database, no framework — and prove it with tests and static analysis. The goal is not to produce a toy. It is to produce the part of the system where mistakes cost money, in a form you can reason about completely.
+
+Do the work in a scratch repository or a `packages/domain` directory inside the RetailOS project. By the end you will have a domain layer that later lessons wrap in HTTP, persistence and queues without changing its invariants.
+
+## What you will build
+
+A small but complete inventory domain with:
+
+- `Sku`, `Quantity`, `Money` and `StockMovement` as immutable value objects.
+- A `StockLedger` interface with an in-memory implementation.
+- A `ReserveStock` application service with explicit invariants.
+- A `PurchaseOrder` aggregate with guarded transitions and a derived total.
+- A Pest suite covering the invariants, including a mutation check.
+- PHPStan at level 8 with zero errors.
+
+<LayerDiagram
+  title="What you are building"
+  layers={[
+    { title: "Value objects", detail: "No identity, immutable", items: ["Sku", "Quantity", "Money", "StockMovement"] },
+    { title: "Contracts", detail: "Domain interfaces", items: ["StockLedger", "Clock", "PurchaseOrderRepository"] },
+    { title: "Domain", detail: "Behaviour and invariants", items: ["PurchaseOrder", "Reservation", "StockPolicy"] },
+    { title: "Application", detail: "Use cases", items: ["ReserveStock", "ReceiveGoods", "SubmitPurchaseOrder"] },
+  ]}
+  caption="Each layer depends only on the one below it. Persistence implementations live outside the domain."
+/>
+
+## The business rules
+
+Write these down before writing code. If a rule is ambiguous, the code will be ambiguous too.
+
+1. A SKU is a human-readable identifier matching `^[A-Z0-9-]{4,32}$` and is case-sensitive.
+2. Quantity is a non-negative integer; a movement may be signed, but a balance may never be negative.
+3. Money is stored in integer minor units with a three-letter currency; mixing currencies is an error.
+4. Stock is an append-only ledger of movements. A balance is derived, never assigned.
+5. A reservation reduces available stock and expires after a fixed window.
+6. A reservation must be idempotent: the same key returns the original reservation.
+7. A purchase order starts as a draft, must have at least one line, and can only move through legal transitions.
+8. A purchase order total is derived from its lines and never stored independently.
+
+<Callout variant="insight" title="Rules before types">
+  Notice that the rules are written in domain language, not PHP. The types come second. If you start with a database schema, you will encode column constraints and miss rules such as "the total must equal the sum of lines".
+</Callout>
+
+## Step 1: the value objects
+
+Start with `Sku` and `Quantity`. Both are small, and both are where invalid data must stop.
+
+```php title="src/Domain/Inventory/Sku.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Inventory;
+
+use InvalidArgumentException;
+
+final readonly class Sku
+{
+    private const PATTERN = '/^[A-Z0-9-]{4,32}$/';
+
+    private function __construct(public string $value)
+    {
+        if (preg_match(self::PATTERN, $value) !== 1) {
+            throw new InvalidArgumentException(
+                "SKU must be 4-32 uppercase alphanumeric characters or hyphens, got '{$value}'."
+            );
+        }
+    }
+
+    public static function of(string $value): self
+    {
+        return new self($value);
+    }
+
+    public function equals(self $other): bool
+    {
+        return $this->value === $other->value;
+    }
+
+    public function __toString(): string
+    {
+        return $this->value;
+    }
+}
+```
+
+```php title="src/Domain/Inventory/Quantity.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Inventory;
+
+use InvalidArgumentException;
+
+final readonly class Quantity
+{
+    public const MAX = 1_000_000;
+
+    private function __construct(public int $value)
+    {
+        if ($value < 0) {
+            throw new InvalidArgumentException('Quantity cannot be negative.');
+        }
+
+        if ($value > self::MAX) {
+            throw new InvalidArgumentException('Quantity exceeds the supported maximum.');
+        }
+    }
+
+    public static function of(int $value): self
+    {
+        return new self($value);
+    }
+
+    public static function zero(): self
+    {
+        return new self(0);
+    }
+
+    public function add(self $other): self
+    {
+        return new self($this->value + $other->value);
+    }
+
+    public function subtract(self $other): self
+    {
+        $result = $this->value - $other->value;
+
+        if ($result < 0) {
+            throw new InsufficientStock('Quantity cannot become negative.');
+        }
+
+        return new self($result);
+    }
+
+    public function isZero(): bool
+    {
+        return $this->value === 0;
+    }
+
+    public function greaterThan(self $other): bool
+    {
+        return $this->value > $other->value;
+    }
+}
+```
+
+<Callout variant="warning" title="One rule, one place">
+  `Quantity` rejects negatives in its constructor, and `subtract()` rejects a negative result. Both checks matter: the constructor protects direct construction, and `subtract()` gives a domain-specific failure. Do not rely on callers to check first.
+</Callout>
+
+Now `Money`. The key decision is integer minor units.
+
+```php title="src/Domain/Shared/Money.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Shared;
+
+use InvalidArgumentException;
+
+final readonly class Money
+{
+    private function __construct(
+        public int $minorUnits,
+        public string $currency,
+    ) {
+        if ($minorUnits < 0) {
+            throw new InvalidArgumentException('Money cannot be negative.');
+        }
+
+        if (preg_match('/^[A-Z]{3}$/', $currency) !== 1) {
+            throw new InvalidArgumentException('Currency must be an ISO 4217 code.');
+        }
+    }
+
+    public static function of(int $minorUnits, string $currency): self
+    {
+        return new self($minorUnits, $currency);
+    }
+
+    public static function fromDecimal(string $amount, string $currency): self
+    {
+        if (preg_match('/^\d+(\.\d{1,2})?$/', $amount) !== 1) {
+            throw new InvalidArgumentException("Invalid monetary amount '{$amount}'.");
+        }
+
+        [$whole, $fraction] = array_pad(explode('.', $amount, 2), 2, '0');
+        $minor = ((int) $whole) * 100 + (int) str_pad($fraction, 2, '0');
+
+        return new self($minor, $currency);
+    }
+
+    public static function zero(string $currency): self
+    {
+        return new self(0, $currency);
+    }
+
+    public function add(self $other): self
+    {
+        $this->assertSameCurrency($other);
+
+        return new self($this->minorUnits + $other->minorUnits, $this->currency);
+    }
+
+    public function multiply(int $factor): self
+    {
+        if ($factor < 0) {
+            throw new InvalidArgumentException('Factor cannot be negative.');
+        }
+
+        return new self($this->minorUnits * $factor, $this->currency);
+    }
+
+    public function equals(self $other): bool
+    {
+        return $this->minorUnits === $other->minorUnits
+            && $this->currency === $other->currency;
+    }
+
+    public function format(): string
+    {
+        return number_format($this->minorUnits / 100, 2, '.', '') . ' ' . $this->currency;
+    }
+
+    private function assertSameCurrency(self $other): void
+    {
+        if ($this->currency !== $other->currency) {
+            throw new InvalidArgumentException('Cannot combine different currencies.');
+        }
+    }
+}
+```
+
+## Step 2: the ledger
+
+Stock is not a mutable number. It is a sequence of facts. Model the fact first.
+
+```php title="src/Domain/Inventory/StockMovement.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Inventory;
+
+use DateTimeImmutable;
+use InvalidArgumentException;
+
+final readonly class StockMovement
+{
+    public function __construct(
+        public Sku $sku,
+        public int $signedQuantity,
+        public StockMovementReason $reason,
+        public ?string $sourceReference,
+        public DateTimeImmutable $recordedAt,
+    ) {
+        if ($signedQuantity === 0) {
+            throw new InvalidArgumentException('A stock movement must change the balance.');
+        }
+
+        if ($reason->increasesStock() !== ($signedQuantity > 0)) {
+            throw new InvalidArgumentException('Movement sign does not match its reason.');
+        }
+    }
+
+    public static function receipt(
+        Sku $sku,
+        Quantity $quantity,
+        string $purchaseOrderId,
+        DateTimeImmutable $at,
+    ): self {
+        return new self($sku, $quantity->value, StockMovementReason::PurchaseReceipt, $purchaseOrderId, $at);
+    }
+
+    public static function sale(
+        Sku $sku,
+        Quantity $quantity,
+        string $orderId,
+        DateTimeImmutable $at,
+    ): self {
+        return new self($sku, -$quantity->value, StockMovementReason::Sale, $orderId, $at);
+    }
+}
+```
+
+The constructor encodes a real invariant: the sign must agree with the reason. A "sale" that increases stock is a data error, and it cannot be constructed.
+
+```php title="src/Domain/Inventory/StockLedger.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Inventory;
+
+interface StockLedger
+{
+    /**
+     * @throws InsufficientStock when the movement would make the balance negative
+     */
+    public function post(StockMovement $movement): void;
+
+    public function balance(Sku $sku): Quantity;
+
+    /** @return list<StockMovement> */
+    public function movementsFor(Sku $sku): array;
+}
+```
+
+```php title="src/Domain/Inventory/InMemoryStockLedger.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Inventory;
+
+final class InMemoryStockLedger implements StockLedger
+{
+    /** @var array<string, int> */
+    private array $balances = [];
+
+    /** @var array<string, list<StockMovement>> */
+    private array $movements = [];
+
+    public function post(StockMovement $movement): void
+    {
+        $sku = $movement->sku->value;
+        $next = ($this->balances[$sku] ?? 0) + $movement->signedQuantity;
+
+        if ($next < 0) {
+            throw new InsufficientStock("Posting would make {$sku} negative.");
+        }
+
+        $this->balances[$sku] = $next;
+        $this->movements[$sku][] = $movement;
+    }
+
+    public function balance(Sku $sku): Quantity
+    {
+        return Quantity::of($this->balances[$sku->value] ?? 0);
+    }
+
+    public function movementsFor(Sku $sku): array
+    {
+        return $this->movements[$sku->value] ?? [];
+    }
+}
+```
+
+<Hint title="Why an in-memory ledger is not a mock">
+  The in-memory implementation enforces the same rule as the database version. It is a real implementation with different storage, not a stub that returns whatever the test wants. That is the difference between testing behaviour and testing a mock.
+</Hint>
+
+## Step 3: the reservation service
+
+Reservation is where concurrency enters. In this framework-free lesson we model the invariant and the idempotency contract; the database locking version arrives in a later stage.
+
+```php title="src/Application/ReserveStock.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Application;
+
+use DateTimeImmutable;
+use RetailOs\Domain\Inventory\Clock;
+use RetailOs\Domain\Inventory\InsufficientStock;
+use RetailOs\Domain\Inventory\Quantity;
+use RetailOs\Domain\Inventory\Reservation;
+use RetailOs\Domain\Inventory\ReservationId;
+use RetailOs\Domain\Inventory\ReservationRepository;
+use RetailOs\Domain\Inventory\Sku;
+use RetailOs\Domain\Inventory\StockLedger;
+
+final readonly class ReserveStock
+{
+    public function __construct(
+        private StockLedger $ledger,
+        private ReservationRepository $reservations,
+        private Clock $clock,
+        private int $reservationMinutes = 15,
+    ) {}
+
+    public function handle(Sku $sku, Quantity $quantity, string $idempotencyKey): Reservation
+    {
+        $existing = $this->reservations->findByIdempotencyKey($idempotencyKey);
+
+        if ($existing !== null) {
+            if (! $existing->sku->equals($sku) || $existing->quantity->value !== $quantity->value) {
+                throw new IdempotencyKeyReuse($idempotencyKey);
+            }
+
+            return $existing;
+        }
+
+        $available = $this->ledger->balance($sku);
+
+        if ($available->value < $quantity->value) {
+            throw new InsufficientStock(
+                "Requested {$quantity->value} of {$sku->value}, only {$available->value} available."
+            );
+        }
+
+        $reservation = Reservation::hold(
+            id: ReservationId::generate(),
+            sku: $sku,
+            quantity: $quantity,
+            expiresAt: $this->clock->now()->modify("+{$this->reservationMinutes} minutes"),
+        );
+
+        $this->reservations->save($reservation);
+
+        return $reservation;
+    }
+}
+```
+
+Three behaviours are worth naming:
+
+- The same key with the same request returns the original reservation. That makes retries safe.
+- The same key with a different request is a conflict, not a silent overwrite. That catches client bugs.
+- Availability is checked against the ledger, which is the source of truth.
+
+<Callout variant="danger" title="This is still not concurrency-safe">
+  The check-then-reserve sequence above races if two processes run it against shared storage. In this lesson's in-memory world there is one process, so the invariant holds. The transactional version — `SELECT ... FOR UPDATE` or a conditional update — is the point of the Stage 3 concurrency lesson. Do not mistake a clean domain model for a concurrency guarantee.
+</Callout>
+
+## Step 4: the purchase order aggregate
+
+The aggregate protects transitions and derives its total.
+
+```php title="src/Domain/Procurement/PurchaseOrder.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Procurement;
+
+use RetailOs\Domain\Shared\Money;
+use RetailOs\Domain\Inventory\Quantity;
+use RetailOs\Domain\Inventory\Sku;
+
+final class PurchaseOrder
+{
+    /** @param list<PurchaseOrderLine> $lines */
+    private function __construct(
+        public readonly PurchaseOrderId $id,
+        public readonly SupplierId $supplierId,
+        private PurchaseOrderStatus $status,
+        private array $lines = [],
+    ) {}
+
+    public static function draft(PurchaseOrderId $id, SupplierId $supplierId): self
+    {
+        return new self($id, $supplierId, PurchaseOrderStatus::Draft);
+    }
+
+    public function addLine(Sku $sku, Quantity $quantity, Money $unitCost): void
+    {
+        $this->assertDraft('add lines');
+
+        if ($this->hasLineFor($sku)) {
+            throw new DuplicateOrderLine($sku);
+        }
+
+        $this->lines[] = new PurchaseOrderLine($sku, $quantity, $unitCost);
+    }
+
+    public function submit(): void
+    {
+        $this->assertDraft('submit');
+
+        if ($this->lines === []) {
+            throw new EmptyPurchaseOrder($this->id);
+        }
+
+        $this->status = PurchaseOrderStatus::Submitted;
+    }
+
+    public function cancel(): void
+    {
+        if (! $this->status->canTransitionTo(PurchaseOrderStatus::Cancelled)) {
+            throw new IllegalOrderTransition($this->status, PurchaseOrderStatus::Cancelled);
+        }
+
+        $this->status = PurchaseOrderStatus::Cancelled;
+    }
+
+    public function total(): Money
+    {
+        return array_reduce(
+            $this->lines,
+            fn (Money $carry, PurchaseOrderLine $line) => $carry->add($line->total()),
+            Money::zero($this->currency()),
+        );
+    }
+
+    public function status(): PurchaseOrderStatus
+    {
+        return $this->status;
+    }
+
+    /** @return list<PurchaseOrderLine> */
+    public function lines(): array
+    {
+        return $this->lines;
+    }
+
+    private function assertDraft(string $operation): void
+    {
+        if ($this->status !== PurchaseOrderStatus::Draft) {
+            throw new IllegalOrderTransition($this->status, PurchaseOrderStatus::Draft);
+        }
+    }
+
+    private function hasLineFor(Sku $sku): bool
+    {
+        foreach ($this->lines as $line) {
+            if ($line->sku->equals($sku)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function currency(): string
+    {
+        return $this->lines === [] ? 'USD' : $this->lines[0]->unitCost->currency;
+    }
+}
+```
+
+```php title="src/Domain/Procurement/PurchaseOrderLine.php"
+<?php
+
+declare(strict_types=1);
+
+namespace RetailOs\Domain\Procurement;
+
+use InvalidArgumentException;
+use RetailOs\Domain\Inventory\Quantity;
+use RetailOs\Domain\Inventory\Sku;
+use RetailOs\Domain\Shared\Money;
+
+final readonly class PurchaseOrderLine
+{
+    public function __construct(
+        public Sku $sku,
+        public Quantity $quantity,
+        public Money $unitCost,
+    ) {
+        if ($quantity->isZero()) {
+            throw new InvalidArgumentException('Order line quantity must be positive.');
+        }
+    }
+
+    public function total(): Money
+    {
+        return $this->unitCost->multiply($this->quantity->value);
+    }
+}
+```
+
+Notice that `total()` cannot be wrong. There is no stored total to go stale, and the currency comes from the lines. If the lines disagree on currency, `add()` throws, which surfaces a data problem rather than hiding it.
+
+## Step 5: the test suite
+
+Tests are the specification. Write them before or alongside the code, but make them assert business behaviour.
+
+```php title="tests/Inventory/QuantityTest.php"
+<?php
+
+use RetailOs\Domain\Inventory\Quantity;
+
+it('rejects a negative quantity', function () {
+    expect(fn () => Quantity::of(-1))->toThrow(InvalidArgumentException::class);
+});
+
+it('rejects a quantity above the maximum', function () {
+    expect(fn () => Quantity::of(Quantity::MAX + 1))->toThrow(InvalidArgumentException::class);
+});
+
+it('returns a new instance when adding', function () {
+    $a = Quantity::of(2);
+    $b = Quantity::of(3);
+
+    expect($a->add($b)->value)->toBe(5)
+        ->and($a->value)->toBe(2)
+        ->and($b->value)->toBe(3);
+});
+
+it('refuses to subtract below zero', function () {
+    expect(fn () => Quantity::of(2)->subtract(Quantity::of(3)))
+        ->toThrow(InsufficientStock::class);
+});
+```
+
+```php title="tests/Inventory/StockLedgerTest.php"
+<?php
+
+use RetailOs\Domain\Inventory\InMemoryStockLedger;
+use RetailOs\Domain\Inventory\Quantity;
+use RetailOs\Domain\Inventory\Sku;
+use RetailOs\Domain\Inventory\StockMovement;
+
+it('derives the balance from posted movements', function () {
+    $ledger = new InMemoryStockLedger();
+    $sku = Sku::of('SKU-1001');
+    $now = new DateTimeImmutable('2026-01-01 09:00:00');
+
+    $ledger->post(StockMovement::receipt($sku, Quantity::of(10), 'PO-1', $now));
+    $ledger->post(StockMovement::sale($sku, Quantity::of(4), 'SO-1', $now));
+
+    expect($ledger->balance($sku)->value)->toBe(6)
+        ->and($ledger->movementsFor($sku))->toHaveCount(2);
+});
+
+it('refuses a movement that would make the balance negative', function () {
+    $ledger = new InMemoryStockLedger();
+    $sku = Sku::of('SKU-1001');
+    $now = new DateTimeImmutable('2026-01-01 09:00:00');
+
+    $ledger->post(StockMovement::receipt($sku, Quantity::of(2), 'PO-1', $now));
+
+    expect(fn () => $ledger->post(StockMovement::sale($sku, Quantity::of(3), 'SO-1', $now)))
+        ->toThrow(InsufficientStock::class);
+
+    expect($ledger->balance($sku)->value)->toBe(2);
+});
+```
+
+```php title="tests/Application/ReserveStockTest.php"
+<?php
+
+use RetailOs\Application\ReserveStock;
+use RetailOs\Domain\Inventory\FrozenClock;
+use RetailOs\Domain\Inventory\InMemoryReservationRepository;
+use RetailOs\Domain\Inventory\InMemoryStockLedger;
+use RetailOs\Domain\Inventory\Quantity;
+use RetailOs\Domain\Inventory\Sku;
+use RetailOs\Domain\Inventory\StockMovement;
+
+function ledgerWith(string $sku, int $quantity): InMemoryStockLedger
+{
+    $ledger = new InMemoryStockLedger();
+    $ledger->post(StockMovement::receipt(
+        Sku::of($sku),
+        Quantity::of($quantity),
+        'PO-SEED',
+        new DateTimeImmutable('2026-01-01 09:00:00'),
+    ));
+
+    return $ledger;
+}
+
+it('returns the original reservation for a repeated idempotency key', function () {
+    $service = new ReserveStock(
+        ledger: ledgerWith('SKU-1001', 5),
+        reservations: new InMemoryReservationRepository(),
+        clock: new FrozenClock(new DateTimeImmutable('2026-01-01 10:00:00')),
+    );
+
+    $first = $service->handle(Sku::of('SKU-1001'), Quantity::of(2), 'key-1');
+    $second = $service->handle(Sku::of('SKU-1001'), Quantity::of(2), 'key-1');
+
+    expect($second->id->value)->toBe($first->id->value);
+});
+
+it('rejects the same key with a different request', function () {
+    $service = new ReserveStock(
+        ledger: ledgerWith('SKU-1001', 5),
+        reservations: new InMemoryReservationRepository(),
+        clock: new FrozenClock(new DateTimeImmutable('2026-01-01 10:00:00')),
+    );
+
+    $service->handle(Sku::of('SKU-1001'), Quantity::of(2), 'key-1');
+
+    expect(fn () => $service->handle(Sku::of('SKU-1001'), Quantity::of(3), 'key-1'))
+        ->toThrow(IdempotencyKeyReuse::class);
+});
+
+it('rejects a reservation larger than available stock', function () {
+    $service = new ReserveStock(
+        ledger: ledgerWith('SKU-1001', 1),
+        reservations: new InMemoryReservationRepository(),
+        clock: new FrozenClock(new DateTimeImmutable('2026-01-01 10:00:00')),
+    );
+
+    expect(fn () => $service->handle(Sku::of('SKU-1001'), Quantity::of(2), 'key-1'))
+        ->toThrow(InsufficientStock::class);
+});
+```
+
+<Hint title="The mutation check">
+  Temporarily delete the idempotency check and run the suite. The repeated-key test must fail. If it still passes, the test is not exercising the behaviour you think. Do this for every invariant: remove the defence, confirm the test goes red, restore it.
+</Hint>
+
+## Step 6: static analysis
+
+Add PHPStan at level 8 and run it before you consider the work done. The first run will surface real issues: missing array value types, nullable access, `mixed` leaking in.
+
+```bash title="composer.json tooling"
+composer require --dev phpstan/phpstan pestphp/pest
+```
+
+```neon title="phpstan.neon"
+parameters:
+    level: 8
+    paths:
+        - src
+        - tests
+    treatPhpDocTypesAsCertain: false
+```
+
+```bash title="Run the gates"
+vendor/bin/phpstan analyse --no-progress
+vendor/bin/pest
+```
+
+<Callout variant="note" title="Zero errors means zero errors">
+  Do not add a baseline on day one of a greenfield domain. A baseline on new code is a record of decisions to ignore the type checker. If a rule genuinely cannot be expressed, use a narrow ignore with a comment explaining why.
+</Callout>
+
+## Step 7: prove the boundary
+
+Write one test that tries to break encapsulation from the outside. It should fail to compile or throw.
+
+```php title="tests/Domain/EncapsulationTest.php"
+it('cannot set an arbitrary purchase order status', function () {
+    $order = PurchaseOrder::draft(PurchaseOrderId::generate(), SupplierId::generate());
+
+    // There is no $order->status = ... path; this test documents the absence.
+    expect(method_exists($order, 'submit'))->toBeTrue()
+        ->and(property_exists($order, 'status'))->toBeTrue();
+
+    $reflection = new ReflectionProperty($order, 'status');
+    expect($reflection->isPrivate())->toBeTrue();
+});
+```
+
+This test is unusual but valuable: it asserts the design property that makes the other tests meaningful. Encapsulation is not a vibe; it is the absence of a public mutation path.
+
+## Common mistakes in this lab
+
+- **Using floats for money.** The total will drift by a cent under multiplication. Use integer minor units.
+- **Storing a total on the order.** It will disagree with the lines after an edit. Derive it.
+- **Making the reservation service responsible for locking.** This lesson is about domain invariants. Concurrency is a separate, later concern; do not pretend the in-memory service is production-safe.
+- **Testing getters instead of operations.** Assert the outcome of `submit()`, not that `status()` returns a value you just set.
+- **Mocking the ledger.** Use the in-memory implementation; it enforces the real rule. A mock that returns `true` tests nothing.
+- **Skipping the mutation check.** A test that passes without the defence is documentation, not protection.
+- **A PHPStan baseline on new code.** It hides exactly the mistakes the level is designed to catch.
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Rich domain, thin framework", strengths: "Invariants are testable and explicit; persistence can change", costs: "Mapping code; more classes; team must learn the pattern", useWhen: "Money, stock and order flows where errors are expensive" },
+    { approach: "Eloquent-first CRUD", strengths: "Fastest to ship; familiar to Laravel teams", costs: "Weak invariants; illegal states reachable from any caller", useWhen: "Low-risk resources such as settings or categories" },
+    { approach: "In-memory implementations", strengths: "Fast tests; real behaviour; no database setup", costs: "Must stay faithful to the production implementation", useWhen: "Domain and application tests" },
+    { approach: "PHPStan level 8 from day one", strengths: "Catches type and shape errors early; no baseline debt", costs: "Initial friction; annotation effort", useWhen: "All new domain code" },
+  ]}
+/>
+
+## Challenge
+
+<Challenge
+  title="Extend the domain with goods receiving"
+  deliverables={[
+    "A ReceiveGoods application service that posts movements against purchase order lines.",
+    "A policy for partial receipts and an explicit rejection of over-receipts.",
+    "A discrepancy reason value object, required when received quantity differs from ordered.",
+    "Tests for partial receipt, over-receipt rejection, and a receipt against a non-draft order.",
+    "PHPStan level 8 and Pest both green.",
+  ]}
+>
+  Receiving is where procurement meets the ledger. A receipt must update the order line, post a stock movement and record a discrepancy if the quantities differ — and it must do so without allowing a line to be received twice. Implement it in the framework-free domain first. In a later stage you will wrap the same operations in a transaction with row locks.
+</Challenge>
+
+## KnowledgeCheck
+
+<KnowledgeCheck
+  question="Why is a stored purchase order total a design smell?"
+  options={[
+    "It uses too much database space.",
+    "It can drift from the line items, creating a value that disagrees with its own source of truth.",
+    "Money should always be a float.",
+    "Laravel cannot store computed values.",
+  ]}
+  answer={1}
+  explanation="A total is derived data. Storing it is a cache, and every cache needs invalidation. If a line changes and the total does not, the order reports a number its lines contradict. Derive it, or treat it explicitly as a read model with a refresh strategy."
+/>
+
+<KnowledgeCheck
+  question="What makes the in-memory ledger a better test double than a mock?"
+  options={[
+    "It is faster than a mock.",
+    "It enforces the same invariants as the production implementation, so tests exercise real behaviour.",
+    "It requires a database connection.",
+    "It returns whatever the test configures, which is more flexible.",
+  ]}
+  answer={1}
+  explanation="A mock can be configured to return anything, including results the real system would never produce. The in-memory ledger implements the contract faithfully, so the tests prove behaviour rather than the test author's assumptions."
+/>
+
+<KnowledgeCheck
+  question="What does the mutation check prove?"
+  options={[
+    "That the test suite runs quickly.",
+    "That the test fails when the protection it claims to test is removed, so it is actually testing that behaviour.",
+    "That PHPStan passes at level 8.",
+    "That the code has no side effects.",
+  ]}
+  answer={1}
+  explanation="Removing the defence and confirming the test goes red proves the test is sensitive to the behaviour. A test that passes both with and without the lock or idempotency check is not protecting anything."
+/>
+
+## Summary
+
+You built a framework-free inventory domain where invalid values cannot be constructed, stock is an append-only ledger, reservations are idempotent by contract, and purchase orders expose only legal operations. The total is derived, the money is integer minor units, and the tests assert behaviour rather than state.
+
+The most important outcome is not the code. It is the habit: write the business rule down, choose the type that makes violations impossible, put the invariant in one place, and prove it with a test that fails when the protection is removed. Laravel will wrap this domain in later stages, but it will not make it more correct. That work is done here.
+
+<KeyTakeaways
+  items={[
+    "Write business rules in domain language before choosing types or schema.",
+    "Value objects with private constructors make invalid values unrepresentable.",
+    "Model stock as an append-only ledger; derive balances instead of storing them.",
+    "Idempotency is a contract: same key and request returns the original result, different request is a conflict.",
+    "In-memory implementations that enforce real invariants are better test doubles than mocks.",
+    "A mutation check proves a test actually guards the behaviour it claims to guard.",
+    "PHPStan level 8 on new code, with no baseline, is cheaper than debugging the types later.",
+  ]}
+/>
+
+## Further reading
+
+- Pest documentation: [pestphp.com/docs](https://pestphp.com/docs)
+- PHPStan: [getting started](https://phpstan.org/user-guide/getting-started) and [levels](https://phpstan.org/user-guide/rule-levels)
+- Book: *Implementing Domain-Driven Design* by Vaughn Vernon — value objects, aggregates and repositories
+- Book: *Object Design Style Guide* by Matthias Noback — named constructors and immutability
+- Article: "Parse, don't validate" by Alexis King — the principle behind boundary conversion

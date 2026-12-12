@@ -1,0 +1,502 @@
+import {
+  Callout,
+  Challenge,
+  Exercise,
+  Hint,
+  KeyTakeaways,
+  KnowledgeCheck,
+  LaravelPanel,
+  NestComparison,
+  NestPanel,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+PHP's type system is often described as weak, dynamic or "not real". That description is out of date. Modern PHP has scalar type declarations, strict typing, union and intersection types, enums, readonly properties, generics in static analysis and a mature ecosystem of tools that will reject unsafe code before it reaches production. What PHP still lacks is compile-time enforcement: types are checked at runtime, and the type checker that saves you is PHPStan, not the engine.
+
+The practical question is not "does PHP have types?" but "where do I put the type information, and what do I expect it to guarantee?" This lesson answers that for the RetailOS domain.
+
+## What this lesson will give you
+
+- A precise understanding of coercive versus strict type checking.
+- The ability to model domain constraints with union types, enums, readonly classes and value objects.
+- A working approach to generics and array shapes through PHPDoc and PHPStan.
+- A clear comparison with TypeScript's structural typing — including where the analogy breaks.
+- A rule for when a type declaration is enough and when you need a runtime invariant.
+
+## The real-world problem: a quantity that is sometimes a string
+
+RetailOS accepts goods receipts from a supplier integration. The payload is JSON, which means every value arrives with a JSON type, not a PHP type. A quantity may be `12`, `"12"`, `12.0` or `"12 units"`. The original code trusted the transport:
+
+```php title="A type bug that reaches the ledger"
+public function receive(array $payload): void
+{
+    $quantity = $payload['quantity'];          // int|string|float|null
+    $this->ledger->add($payload['sku'], $quantity);
+}
+```
+
+Downstream, `add()` declared `int $quantity`. With coercive typing, `"12"` becomes `12`; `12.5` becomes `12` with a deprecation in newer versions; `"12 units"` becomes a `TypeError`. The failure surfaces deep in the ledger, far from the boundary that accepted bad input. Worse, a float quantity can silently truncate and produce an inventory discrepancy that no test catches because the test fixture used an integer.
+
+The fix is not "add more type hints". It is to make the boundary explicit: parse untrusted input into a domain type, reject ambiguity, and let the rest of the code rely on invariants that are actually true.
+
+## Coercion versus strict typing
+
+PHP has two modes. In coercive mode, scalar arguments are converted to the declared type when possible. In strict mode, enabled per file with `declare(strict_types=1)`, the engine refuses conversions at call sites in that file.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+function add(int $a, int $b): int
+{
+    return $a + $b;
+}
+
+add(1, 2);      // ok
+add("1", 2);    // TypeError — the call site is strict
+```
+
+Three subtleties matter:
+
+1. **Strictness is decided at the call site.** A strict file calling a function declared in a non-strict file still gets strict argument checking. A non-strict file calling a strict function gets coercion. This is why every file in a serious codebase should declare strict types.
+2. **Strict types do not validate internal data.** A value read from JSON is whatever the decoder produced. A type declaration constrains how it may be passed, not what it is.
+3. **Return types are checked in the declaring file.** A function that promises `int` cannot return `"1"` from a strict file, but a non-strict file may coerce the return. Declare strict types everywhere and treat the exceptions as bugs.
+
+<Callout variant="insight" title="Strict types are a floor, not a ceiling">
+  `declare(strict_types=1)` prevents accidental scalar coercion at call boundaries. It does not check array shapes, generic parameters, nullability inside arrays or business invariants. Static analysis and value objects cover the rest.
+</Callout>
+
+## The type vocabulary
+
+Modern PHP gives you a useful set of building blocks. The skill is choosing the least expressive construct that makes invalid states impossible.
+
+| Construct | What it guarantees | Where it fits RetailOS |
+| --- | --- | --- |
+| Scalar type | Runtime check at call/return | Method signatures, DTOs |
+| `null` union | Explicit absence | Optional filters, nullable relations |
+| Union type | One of several types | Parsed input before domain conversion |
+| Intersection type | Satisfies several interfaces | Capability composition |
+| Enum | Closed set of named cases | Order status, movement reason |
+| Readonly property | Write once, then immutable | Value objects, DTOs |
+| Readonly class | All properties readonly | Domain values |
+| `never` | Function does not return | Fail-fast guards |
+| `mixed` | No information | Last resort at true boundaries |
+
+Enums deserve special attention because they replace a very common source of bugs: stringly-typed status fields.
+
+```php title="app/Domain/Procurement/PurchaseOrderStatus.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Procurement;
+
+enum PurchaseOrderStatus: string
+{
+    case Draft = 'draft';
+    case Submitted = 'submitted';
+    case PartiallyReceived = 'partially_received';
+    case Received = 'received';
+    case Cancelled = 'cancelled';
+
+    public function canTransitionTo(self $next): bool
+    {
+        return match ($this) {
+            self::Draft => $next === self::Submitted || $next === self::Cancelled,
+            self::Submitted => $next === self::PartiallyReceived
+                || $next === self::Received
+                || $next === self::Cancelled,
+            self::PartiallyReceived => $next === self::Received,
+            self::Received, self::Cancelled => false,
+        };
+    }
+}
+```
+
+The enum makes the set closed. The transition method makes the rules explicit and testable. A controller that accepts an arbitrary status string can no longer change state accidentally; it must perform a named domain operation.
+
+<Callout variant="warning" title="Enums are not validation">
+  An enum guarantees that a value is one of its cases. It does not guarantee that the transition is legal, that the actor is allowed, or that the order has lines. Those are domain invariants. Put them in methods that express the operation, not in setters that accept a status.
+</Callout>
+
+## Value objects: types that carry meaning
+
+A type declaration says `int`. A value object says `Quantity` — a positive integer with a maximum and a reason for existence. That difference is the difference between "the code compiles" and "the domain cannot be wrong".
+
+```php title="app/Domain/Inventory/Quantity.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Domain\Inventory;
+
+use InvalidArgumentException;
+
+final readonly class Quantity
+{
+    private function __construct(public int $value)
+    {
+        if ($value < 0) {
+            throw new InvalidArgumentException('Quantity cannot be negative.');
+        }
+
+        if ($value > 1_000_000) {
+            throw new InvalidArgumentException('Quantity exceeds the supported maximum.');
+        }
+    }
+
+    public static function of(int $value): self
+    {
+        return new self($value);
+    }
+
+    public static function zero(): self
+    {
+        return new self(0);
+    }
+
+    public function add(self $other): self
+    {
+        return new self($this->value + $other->value);
+    }
+
+    public function subtract(self $other): self
+    {
+        $result = $this->value - $other->value;
+
+        if ($result < 0) {
+            throw new InvalidArgumentException('Quantity cannot become negative.');
+        }
+
+        return new self($result);
+    }
+
+    public function isZero(): bool
+    {
+        return $this->value === 0;
+    }
+}
+```
+
+The private constructor forces callers through named constructors, which is where validation lives. The class is `readonly`, so no method can mutate it. Arithmetic returns a new instance. This is the pattern that should wrap every quantity, monetary amount, SKU, email and identifier in the domain.
+
+<Callout variant="note" title="Readonly is shallow">
+  A readonly class prevents reassignment of properties after construction. It does not deep-freeze arrays or objects. If a value object holds an array or another object, immutability depends on how that value is used. Prefer scalar properties and other immutable value objects.
+</Callout>
+
+## Unions, literals and parsed input
+
+Union types are most useful at the edge, before you have enough information to construct a domain type. Consider a parser for supplier quantities:
+
+```php title="Parse, then validate"
+/** @return Quantity */
+function parseQuantity(mixed $raw): Quantity
+{
+    if (is_int($raw)) {
+        return Quantity::of($raw);
+    }
+
+    if (is_string($raw) && preg_match('/^\d+$/', $raw) === 1) {
+        return Quantity::of((int) $raw);
+    }
+
+    throw new InvalidArgumentException('Quantity must be a whole number.');
+}
+```
+
+The union is `mixed` only because JSON is genuinely untyped. Immediately after parsing, the value becomes a `Quantity`, and the rest of the domain never sees a string. This is the "parse, don't validate" discipline: convert untrusted data into a type that carries the invariant, then stop checking.
+
+Literal types are useful in PHPDoc and in APIs that accept a small closed set of strings. In PHP 8.1+, enums are usually a better choice for domain values. Reserve literal types for internal helpers where an enum would be ceremony.
+
+## Generics and array shapes with PHPStan
+
+PHP's runtime has no generics. Static analysis does. PHPStan supports `@template`, `@param`, `@return` and array shape annotations, which lets you describe collections precisely enough to catch real bugs.
+
+```php title="A typed collection contract"
+/**
+ * @template T of object
+ */
+interface Repository
+{
+    /**
+     * @param  class-string<T>  $type
+     * @return T|null
+     */
+    public function find(string $id, string $type): ?object;
+
+    /**
+     * @param  class-string<T>  $type
+     * @return list<T>
+     */
+    public function all(string $type): array;
+}
+```
+
+For arrays that cross boundaries, array shapes are often more valuable than a generic wrapper:
+
+```php
+/**
+ * @param array{
+ *     sku: string,
+ *     quantity: int,
+ *     unit_cost_minor: int,
+ *     currency: string
+ * } $row
+ */
+function importRow(array $row): void
+{
+    // PHPStan verifies the keys and types used below.
+}
+```
+
+<Callout variant="insight" title="Static analysis is the type checker PHP does not have">
+  Run PHPStan at a high level (8 or max) with Larastan on a Laravel project. Treat new errors as design feedback, not noise. A baseline can be a temporary migration tool, but a growing baseline is technical debt with a progress bar.
+</Callout>
+
+## PHP versus TypeScript
+
+TypeScript's types are erased at runtime. They are checked by the compiler and then disappear. PHP's types exist at runtime and are enforced when code executes. That single difference produces most of the practical contrasts.
+
+| Concern | PHP | TypeScript |
+| --- | --- | --- |
+| Type checking time | Runtime + static analysis | Compile time (erased) |
+| Structural vs nominal | Nominal for classes, structural-ish for interfaces at runtime? No: nominal | Structural |
+| Generics | PHPDoc only | First-class |
+| Enums | Runtime backed enums | Compile-time enums (mostly) |
+| Untrusted input | Must parse into types manually | Must parse into types manually |
+| Exhaustiveness | `match` throws at runtime | Discriminated unions at compile time |
+| Null safety | Explicit `?` and null checks | `strictNullChecks` |
+
+<NestComparison title="A quantity in two type systems">
+  <NestPanel>
+    ```ts
+    type Quantity = number & { readonly __brand: 'Quantity' };
+
+    function quantity(value: number): Quantity {
+      if (!Number.isInteger(value) || value < 0) {
+        throw new Error('Invalid quantity');
+      }
+      return value as Quantity;
+    }
+    ```
+    Branded types give compile-time nominal-ish safety, but the check only exists where you call it.
+  </NestPanel>
+  <LaravelPanel>
+    ```php
+    final readonly class Quantity
+    {
+        private function __construct(public int $value)
+        {
+            if ($value < 0) {
+                throw new InvalidArgumentException('Invalid quantity');
+            }
+        }
+
+        public static function of(int $value): self
+        {
+            return new self($value);
+        }
+    }
+    ```
+    The check runs every time an instance is constructed, including from unserialized data.
+  </LaravelPanel>
+</NestComparison>
+
+The TypeScript analogy is useful but incomplete. Do not assume that a PHP type declaration gives you the guarantees a TypeScript compiler gives you. Do not assume the reverse either: PHP's runtime checks catch things that erased types cannot.
+
+## Step-by-step: type a new domain concept
+
+<Steps>
+  <Step title="Name the concept in domain language">
+    "Available quantity" is not the same as "on-hand quantity". Before choosing a type, decide which concept the code actually needs. Ambiguity here becomes a bug later.
+  </Step>
+  <Step title="Choose the least expressive representation">
+    If a closed set of values exists, use an enum. If a value has invariants, use a readonly value object. If it is a simple transfer object at a boundary, a readonly DTO with scalar types is enough.
+  </Step>
+  <Step title="Validate in the constructor">
+    Put every invariant in one place: non-negative, maximum, currency match, format. Named constructors should be the only public way to create the value.
+  </Step>
+  <Step title="Parse at the boundary">
+    Convert request arrays and JSON into domain types immediately. Never pass `mixed` or raw arrays into the domain layer.
+  </Step>
+  <Step title="Annotate collections for static analysis">
+    Use `list<T>`, `array<string, T>` and array shapes where PHP cannot express the relationship. Run PHPStan and fix the errors rather than suppressing them.
+  </Step>
+  <Step title="Test the invariants, not the syntax">
+    Tests should prove that invalid values are rejected and that operations preserve invariants. Do not test that PHP can assign an int.
+  </Step>
+</Steps>
+
+## Production-shaped code: a typed receipt DTO
+
+```php title="app/Http/Requests/ReceiveGoodsRequest.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Requests;
+
+use App\Domain\Inventory\Quantity;
+use Illuminate\Foundation\Http\FormRequest;
+
+final class ReceiveGoodsRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return $this->user()->can('receive', $this->route('purchaseOrder'));
+    }
+
+    /** @return array<string, mixed> */
+    public function rules(): array
+    {
+        return [
+            'lines' => ['required', 'array', 'min:1'],
+            'lines.*.purchase_order_line_id' => ['required', 'uuid', 'distinct'],
+            'lines.*.quantity' => ['required', 'integer', 'min:1'],
+            'lines.*.discrepancy_reason' => ['nullable', 'string', 'max:255'],
+        ];
+    }
+
+    /** @return list<array{lineId: string, quantity: Quantity, reason: ?string}> */
+    public function receiptLines(): array
+    {
+        return collect($this->validated('lines'))
+            ->map(fn (array $line) => [
+                'lineId' => $line['purchase_order_line_id'],
+                'quantity' => Quantity::of($line['quantity']),
+                'reason' => $line['discrepancy_reason'] ?? null,
+            ])
+            ->all();
+    }
+}
+```
+
+The request validates shape and range. The DTO conversion turns integers into `Quantity` instances. The application service receives a typed structure and never has to ask whether a quantity is negative or a string. If the transport changes, only the parsing layer changes.
+
+<Hint title="Where should validation live?">
+  Use form requests for transport concerns: required fields, types, sizes. Use value objects and domain methods for meaning: a quantity must be positive, a transition must be legal, a currency must match. Duplicating a rule in both places is acceptable when the layers have different jobs; relying on only one is not.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Scalar type hints only", strengths: "Low ceremony, fast to write", costs: "No domain guarantees; arrays and strings leak inward", useWhen: "Tiny scripts, glue code, throwaway tooling" },
+    { approach: "Enums for closed sets", strengths: "Exhaustive matching, readable names, safe persistence", costs: "Migration when the set changes; serialization choices", useWhen: "Statuses, reasons, roles and fixed categories" },
+    { approach: "Readonly value objects", strengths: "Invariants enforced at construction, immutable, self-documenting", costs: "More classes; mapping at boundaries", useWhen: "Money, quantities, identifiers, periods, ranges" },
+    { approach: "PHPStan generics and shapes", strengths: "Catches collection and shape errors without runtime cost", costs: "Annotation burden; learning curve", useWhen: "Repositories, importers, complex array payloads" },
+  ]}
+/>
+
+## Common mistakes
+
+- **Forgetting `declare(strict_types=1)`.** One non-strict file is enough to reintroduce coercion at its call sites.
+- **Using `mixed` as an escape hatch.** Every `mixed` is a place where the type system has been switched off. Parse it immediately.
+- **Using floats for money.** Binary floating point cannot represent most decimal amounts exactly. Store integer minor units.
+- **Adding setters to value objects.** A setter turns an invariant into a suggestion. Return a new instance instead.
+- **Putting validation only in form requests.** Commands, jobs and imports do not pass through HTTP validation. Domain invariants belong in the domain.
+- **Trusting array shapes at runtime.** PHPDoc shapes are checked by PHPStan, not by PHP. Validate external arrays before assuming their shape.
+- **Using string statuses everywhere.** They defeat exhaustiveness and invite illegal transitions.
+
+## Testing types and invariants
+
+```php title="tests/Unit/QuantityTest.php"
+it('rejects negative quantities', function () {
+    expect(fn () => Quantity::of(-1))
+        ->toThrow(InvalidArgumentException::class);
+});
+
+it('cannot subtract below zero', function () {
+    expect(fn () => Quantity::of(2)->subtract(Quantity::of(3)))
+        ->toThrow(InvalidArgumentException::class);
+});
+
+it('returns a new instance when adding', function () {
+    $a = Quantity::of(2);
+    $b = Quantity::of(3);
+
+    expect($a->add($b)->value)->toBe(5)
+        ->and($a->value)->toBe(2)
+        ->and($b->value)->toBe(3);
+});
+```
+
+The third test is the one people skip. It proves immutability in behaviour, not just in the `readonly` keyword. Add a PHPStan check to CI and treat new errors as review comments.
+
+## Challenge
+
+<Challenge
+  title="Make an illegal state unrepresentable"
+  deliverables={[
+    "A readonly Money value object with integer minor units and currency.",
+    "A readonly DateRange that rejects end-before-start.",
+    "A PurchaseOrderLine that requires a positive quantity and a non-negative unit cost.",
+    "Pest tests for every invariant and for immutability.",
+    "A PHPStan level 8 run with zero errors.",
+  ]}
+>
+  Refactor a small slice of RetailOS to use these types. Then deliberately try to construct each invalid state from a controller. The goal is that the invalid state is not merely rejected — it is impossible to express without bypassing the type.
+</Challenge>
+
+## Knowledge check
+
+<KnowledgeCheck
+  question="A file declares strict types. It calls a function declared in a non-strict file with a string where an int is expected. What happens?"
+  options={[
+    "The string is coerced, because strictness belongs to the declaration.",
+    "A TypeError is thrown, because strictness is evaluated at the call site.",
+    "The call is rejected at compile time.",
+    "PHP silently converts the string to zero.",
+  ]}
+  answer={1}
+  explanation="Strict typing is a property of the calling file. The call site is strict, so no coercion occurs. This asymmetry is why every file should declare strict types."
+/>
+
+<KnowledgeCheck
+  question="What does a readonly class actually guarantee?"
+  options={[
+    "Deep immutability of all nested objects and arrays.",
+    "Properties cannot be reassigned after construction.",
+    "All methods are pure.",
+    "The object is safe to share across processes.",
+  ]}
+  answer={1}
+  explanation="Readonly prevents reassignment of properties. It is shallow: nested objects and arrays can still be mutated through their own APIs. Immutability of the whole graph requires discipline or deeply immutable types."
+/>
+
+<KnowledgeCheck
+  question="Why use PHPStan generics when PHP itself has no generics?"
+  options={[
+    "They improve runtime performance.",
+    "They let static analysis verify collection element types and catch errors the runtime cannot.",
+    "They are required by Laravel.",
+    "They make code execute faster by avoiding arrays.",
+  ]}
+  answer={1}
+  explanation="Generics in PHPDoc are erased at runtime. Their value is that PHPStan can reason about `list<Product>` and reject code that inserts a string. They are a development-time safety net."
+/>
+
+## Summary
+
+PHP's type system is runtime-based and nominal. Strict types prevent coercion at call sites; enums close sets of values; readonly classes make immutable values ergonomic; value objects encode invariants; PHPStan fills the gaps for collections and shapes. None of these replace parsing untrusted input. The reliable pattern is: parse at the boundary, construct a domain type that cannot be invalid, and let the rest of the code rely on that guarantee.
+
+<KeyTakeaways
+  items={[
+    "Declare strict types in every file; strictness is evaluated at the call site.",
+    "Use enums for closed sets and readonly value objects for constrained values.",
+    "Validate invariants in constructors and named constructors, not in setters.",
+    "Parse external data into domain types immediately; do not pass mixed values inward.",
+    "Use PHPStan generics and array shapes to type what the runtime cannot express.",
+    "Runtime types and static analysis are complementary; neither is sufficient alone.",
+  ]}
+/>
+
+## Further reading
+
+- PHP Manual: [Type declarations](https://www.php.net/manual/en/language.types.declarations.php), [Enumerations](https://www.php.net/manual/en/language.enumerations.php)
+- PHPStan: [Generics by examples](https://phpstan.org/blog/generics-by-examples), [Array shapes](https://phpstan.org/writing-php-code/phpdoc-types)
+- Book: *Object Design Style Guide* by Matthias Noback — value objects and named constructors
+- Article: "Parse, don't validate" by Alexis King (the principle applies to PHP directly)

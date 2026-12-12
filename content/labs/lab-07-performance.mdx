@@ -1,0 +1,178 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+The catalog page takes 1.8 seconds. It returns 50 products with their category, supplier and latest stock movement. The endpoint issues 143 queries. Nobody noticed during development because the seed data had four products and the local database was on the same machine.
+
+This lab is a performance investigation with a contract: find the N+1 queries, prove the count, fix them, and add a regression guard so the next feature does not quietly reintroduce them.
+
+## What "slow" actually means
+
+Latency is a symptom with several possible causes. Before changing code, separate them:
+
+| Symptom | Likely cause | Where to look |
+| --- | --- | --- |
+| Query count scales with rows | N+1 loading | Query log, relationship access in a loop |
+| One query is slow | Missing index or bad plan | `EXPLAIN ANALYZE`, index usage |
+| Response large but query fast | Over-fetching or serialization | Selected columns, resource shape |
+| Time spent outside SQL | PHP loops, formatting, external calls | Profiler, timing around blocks |
+
+<Callout variant="insight" title="Measure before you optimise">
+  A 1.8-second endpoint can be fixed by eager loading in ten minutes, or made worse by adding indexes that do not match the query. Start with the query log. The shape of the problem tells you which fix applies.
+</Callout>
+
+## Requirements
+
+1. Capture the current query count and latency for a 50-product page. Record the baseline in the PR.
+2. Identify every N+1 relationship. For each, choose eager loading, `withCount`, an aggregate subquery or a join, and justify the choice.
+3. Select only the columns the response needs. Do not `SELECT *` for a list endpoint with wide rows.
+4. Add indexes for the filters and sort order actually used. Verify with `EXPLAIN ANALYZE` that the plan uses them.
+5. Keep the JSON contract unchanged. Performance work is not an excuse for a breaking change.
+6. Add a query-count test that fails if the budget is exceeded.
+7. Add a latency budget for the endpoint in a performance test or CI benchmark.
+8. Document the before/after numbers and the remaining bottleneck.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Establish a baseline">
+    Seed 50 products with realistic relationships. Log queries with `DB::listen`, count them, and measure the request time. Save the output; you will compare against it.
+  </Step>
+  <Step title="Read the query list">
+    Group identical queries. A query repeated 50 times with different IDs is an N+1. A single query that takes 900 ms is a different problem.
+  </Step>
+  <Step title="Fix the N+1s">
+    Add `with()` for relationships used in the resource. Use `withCount()` or a subquery for counts instead of loading collections. Use `withSum()` for aggregates where supported.
+  </Step>
+  <Step title="Trim the selected columns">
+    Use `select()` on the query and `whenLoaded()` in the resource. Verify that the resource does not trigger a lazy load after trimming.
+  </Step>
+  <Step title="Inspect the slow queries">
+    Run `EXPLAIN (ANALYZE, BUFFERS)` on each remaining query. Look for sequential scans on large tables, missing indexes and bad row estimates.
+  </Step>
+  <Step title="Add targeted indexes">
+    Match the filter and sort order. A composite index `(tenant_id, category_id, created_at desc)` serves a tenant-scoped, category-filtered, recency-sorted list. Add it in a migration and verify the plan changes.
+  </Step>
+  <Step title="Paginate deliberately">
+    For a list endpoint, return a page, not the whole table. Prefer cursor pagination for large, frequently changing collections.
+  </Step>
+  <Step title="Guard the result">
+    Assert the query budget in a feature test and the latency budget in a benchmark. A performance fix without a guard regresses within a quarter.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- The 50-product page issues no more than six queries.
+- The p95 latency in the benchmark is under the documented budget.
+- `EXPLAIN ANALYZE` shows index usage for the list query; no sequential scan on the product table.
+- The JSON contract is unchanged; existing contract tests still pass.
+- A query-count test fails if a relationship becomes lazy again.
+- The PR records baseline and final numbers.
+
+## Testing
+
+```php title="tests/Feature/CatalogPerformanceTest.php"
+it('lists products within the query budget', function () {
+    $tenant = Tenant::factory()->create();
+    Product::factory()->count(50)->for($tenant)->withRelations()->create();
+
+    $queries = [];
+    DB::listen(function ($query) use (&$queries) {
+        $queries[] = $query->sql;
+    });
+
+    $this->actingAs(tenantUser($tenant))
+        ->getJson('/api/v1/products?page[size]=50')
+        ->assertOk();
+
+    expect(count($queries))->toBeLessThanOrEqual(6);
+});
+```
+
+```php title="A benchmark with a latency budget"
+it('responds within the latency budget', function () {
+    Product::factory()->count(50)->withRelations()->create();
+
+    $start = hrtime(true);
+
+    $this->getJson('/api/v1/products?page[size]=50')->assertOk();
+
+    $milliseconds = (hrtime(true) - $start) / 1_000_000;
+
+    expect($milliseconds)->toBeLessThan(300);
+});
+```
+
+<Hint title="Counting queries correctly">
+  Register the listener after test setup, or filter out setup queries. Otherwise the factory's inserts inflate the count and the budget becomes meaningless. Assert the SQL statements you expect, not just the total.
+</Hint>
+
+## Progressive hints
+
+<Hint title="Hint 1 — Eager load, but only what you serialize">
+  `with(['category', 'supplier'])` fixes the N+1, but loading a heavy relationship the resource never uses is waste. Match eager loads to the resource's actual fields. Use `whenLoaded` so a missing eager load is visible rather than silently lazy-loading.
+</Hint>
+
+<Hint title="Hint 2 — Counts without loading collections">
+  `withCount('movements')` adds a subquery to the main query. It is usually better than loading every movement to call `count()`. For sums, `withSum` or a correlated subquery is better than hydrating rows.
+</Hint>
+
+<Hint title="Hint 3 — The index is not used">
+  Check the column order, the tenant condition, and whether the query casts the column (which can prevent index use). Run `EXPLAIN` with the real tenant ID and page size; the planner may choose a sequential scan for a tiny table, which is correct for small data.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Eager loading", strengths: "Fixes N+1 with minimal change", costs: "Can over-fetch; large `IN` lists at scale", useWhen: "Relationships needed for the response" },
+    { approach: "Aggregate subqueries", strengths: "Counts and sums without hydrating rows", costs: "Can be slow without supporting indexes", useWhen: "List pages with per-row aggregates" },
+    { approach: "Query cache / read model", strengths: "Very fast reads for stable data", costs: "Staleness; invalidation complexity", useWhen: "Read-heavy, tolerant of a staleness budget" },
+    { approach: "Denormalised counters", strengths: "Cheap reads, simple queries", costs: "Must be updated transactionally; drift risk", useWhen: "Hot counters with a clear update path" },
+  ]}
+/>
+
+## Common mistakes
+
+- Adding indexes before identifying whether the problem is query count or query cost.
+- Using `with()` but then accessing a different, non-eager-loaded relationship in the resource.
+- Selecting all columns and all relationships "just in case".
+- Testing performance against an empty or tiny database where the planner behaves differently.
+- Fixing the endpoint and skipping the regression guard.
+- Changing the response shape to reduce payload size without versioning the API.
+
+## Submission
+
+Save the PR link with the baseline and final query counts, the `EXPLAIN` output and the latency numbers. In the reflection, name the fix with the biggest impact and the one you would do next if you had another hour.
+
+<Challenge
+  title="Find the next bottleneck"
+  deliverables={[
+    "A profile of the goods-receiving dashboard with query counts and timings.",
+    "One structural fix and one index, each justified by evidence.",
+    "A query budget test for the dashboard.",
+    "A short note on what you would do at ten times the data volume.",
+  ]}
+>
+  Apply the same method to the goods-receiving dashboard. Measure first, fix the dominant cost, and guard the result. Then reason about scale: which fix stops working at ten times the data, and what replaces it?
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Separate query-count problems from query-cost problems before fixing anything.",
+    "Eager load only what the response serializes.",
+    "Use aggregates and counts instead of hydrating rows to compute them.",
+    "Index the filter and sort order actually used, and verify with EXPLAIN.",
+    "Keep the contract stable; performance work is not a breaking change.",
+    "A query budget test is the difference between a fix and a temporary improvement.",
+  ]}
+/>

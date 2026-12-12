@@ -1,0 +1,108 @@
+{
+  "code": "Module 02",
+  "number": 2,
+  "stageSlug": "foundations",
+  "slug": "composer-ecosystem",
+  "title": "Composer and the PHP Ecosystem",
+  "summary": "Autoloading, dependency management and the tooling that keeps a Laravel codebase honest as it grows.",
+  "description": "Composer is the substrate under every Laravel project. This module covers PSR-4 autoloading, version constraints, lockfiles, transitive dependency risk, internal packages, static analysis and the testing toolchain.",
+  "level": "intermediate",
+  "estimatedHours": 6,
+  "status": "outline",
+  "prerequisites": [
+    "Module 01 — Modern PHP for Laravel Engineers"
+  ],
+  "objectives": [
+    "Explain PSR-4 autoloading and diagnose class-not-found failures.",
+    "Choose dependency constraints that are reproducible without freezing security updates.",
+    "Configure PHPStan and Laravel Pint as part of a repeatable quality gate.",
+    "Publish an internal package with its own tests and versioning strategy."
+  ],
+  "topics": [
+    "Composer architecture",
+    "PSR-4 autoloading",
+    "Semantic versioning and constraints",
+    "Lockfiles and reproducible installs",
+    "Dependency audits",
+    "Monorepo and path repositories",
+    "PHPStan and Pint",
+    "PHPUnit and Pest tooling"
+  ],
+  "lessons": [
+    {
+      "id": "m02-l01",
+      "slug": "autoloading-and-psr",
+      "title": "Autoloading, Namespaces and PSR-4",
+      "summary": "How Composer turns namespace paths into loaded classes, and how to debug it when it does not.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Trace an autoload call through Composer's generated maps.",
+        "Apply PSR-4 rules to application and package namespaces.",
+        "Diagnose duplicate, stale and case-sensitive autoload failures."
+      ]
+    },
+    {
+      "id": "m02-l02",
+      "slug": "dependency-management",
+      "title": "Dependency Management and Semantic Versioning",
+      "summary": "Make installs reproducible while keeping a credible upgrade and security path.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Interpret caret, tilde and exact constraints in real upgrade scenarios.",
+        "Decide when to commit a lockfile and how to audit transitive risk.",
+        "Plan framework upgrades with a staging branch and automated tests."
+      ]
+    },
+    {
+      "id": "m02-l03",
+      "slug": "static-analysis",
+      "title": "Static Analysis with PHPStan",
+      "summary": "Turn implicit assumptions into machine-checked contracts without drowning in noise.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Configure a PHPStan baseline and ratchet levels safely.",
+        "Use generic annotations, array shapes and custom rules.",
+        "Integrate analysis into editor feedback and CI."
+      ]
+    },
+    {
+      "id": "m02-l04",
+      "slug": "testing-toolchain",
+      "title": "The PHP Testing Toolchain",
+      "summary": "Understand PHPUnit, Pest and Laravel's testing helpers as one coherent toolchain.",
+      "durationMinutes": 35,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Compare PHPUnit and Pest execution models and output.",
+        "Organise tests by risk rather than by file type.",
+        "Run focused, parallel and coverage-aware test commands."
+      ]
+    },
+    {
+      "id": "m02-l05",
+      "slug": "package-architecture",
+      "title": "Packaging and Internal Libraries",
+      "summary": "Extract shared code without creating a distributed monolith.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Decide when an internal package is justified.",
+        "Set up a path repository with local development and CI installs.",
+        "Version and deprecate internal packages responsibly."
+      ]
+    }
+  ],
+  "labIds": [],
+  "assessmentId": "stage-1-assessment",
+  "milestoneIds": [
+    "project-bootstrap"
+  ]
+}

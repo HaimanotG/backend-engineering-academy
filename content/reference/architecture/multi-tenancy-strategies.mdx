@@ -1,0 +1,139 @@
+import { Callout, KeyTakeaways, Step, Steps, Term, TradeoffTable } from "@/components/mdx";
+
+## Three strategies
+
+Multi-tenancy is the question of how one product serves many customers while keeping their data isolated.
+
+1. **Shared schema, shared tables.** Every row carries a tenant ID. Cheapest to operate, weakest isolation, requires discipline everywhere.
+2. **Schema per tenant.** Each tenant has its own schema with identical tables. Stronger logical isolation, migration fan-out and connection management.
+3. **Database per tenant.** Full separation. Strongest isolation and noisy-neighbour control, highest operational cost.
+
+There is no universally correct choice. The right answer depends on the number and size of tenants, regulatory requirements and how much operational complexity the team can carry.
+
+<TradeoffTable
+  rows={[
+    { approach: "Shared schema", strengths: "Cheapest, simplest migrations, easy cross-tenant analytics", costs: "One missed WHERE clause is a breach; noisy neighbours; no per-tenant restore", useWhen: "Many small tenants with moderate isolation needs" },
+    { approach: "Schema per tenant", strengths: "Logical isolation, per-tenant backup and restore, shared infrastructure", costs: "Migration fan-out, connection/schema switching, schema count limits", useWhen: "Dozens to hundreds of tenants with stronger isolation needs" },
+    { approach: "Database per tenant", strengths: "Strongest isolation, independent scaling and restore, regulatory comfort", costs: "Highest operational overhead, connection pooling per database, expensive at scale", useWhen: "A few large tenants with strict data-residency requirements" },
+  ]}
+/>
+
+## Shared schema done properly
+
+Shared schema is the default for most SaaS because it is the only one that stays cheap at thousands of tenants. It is also the one that fails most spectacularly when the discipline slips. The tenant ID must be part of every query, index and constraint, and the database should enforce it wherever possible.
+
+```sql
+CREATE TABLE products (
+    id uuid PRIMARY KEY,
+    organisation_id uuid NOT NULL REFERENCES organisations(id),
+    sku text NOT NULL,
+    name text NOT NULL,
+    UNIQUE (organisation_id, sku)
+);
+```
+
+The composite unique constraint is doing real isolation work: two tenants can have the same SKU, and neither can create a duplicate within their own organisation.
+
+<Callout variant="danger" title="The forgotten WHERE clause">
+  In a shared schema, a single query without the tenant condition leaks data. This is not a theoretical risk; it is the most common multi-tenant breach. Every read, write, delete, export, search and background job must be scoped, and tests must prove it.
+</Callout>
+
+## Enforcement layers
+
+Isolation should be enforced at more than one layer.
+
+- **Application scope:** a global scope or repository that filters by the current tenant.
+- **Policies:** authorization checks that the actor belongs to the tenant that owns the resource.
+- **Database RLS:** row-level security keyed to a session variable for high-risk tables.
+- **Composite foreign keys:** a child's tenant must match its parent's, enforced by the schema.
+
+```sql
+ALTER TABLE products ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY products_tenant ON products
+    USING (organisation_id = current_setting('app.tenant_id', true)::uuid);
+```
+
+Set the context per transaction with `SET LOCAL` so a pooled connection cannot leak it.
+
+## Tenant context and jobs
+
+HTTP requests resolve a tenant from the authenticated user or a subdomain. Background jobs have no request, so the tenant must travel in the payload and be restored explicitly. A job without tenant context should fail closed, never fall back to a global query.
+
+```php
+final class SyncSupplierReceipt implements ShouldQueue
+{
+    public function __construct(
+        public readonly string $receiptId,
+        public readonly ?string $tenantId,
+    ) {}
+
+    public function handle(TenantContext $context): void
+    {
+        if ($this->tenantId === null) {
+            throw new MissingTenantContext();
+        }
+
+        $context->run($this->tenantId, fn () => $this->sync($this->receiptId));
+    }
+}
+```
+
+## Onboarding and offboarding
+
+- **Onboarding:** create the tenant record, seed required reference data, provision any per-tenant resources, and record the tenant in the audit log.
+- **Offboarding:** export the tenant's data, delete or anonymise it according to the contract, and retain only what regulation requires. A shared schema makes deletion a careful, tested operation; a per-tenant database makes it a drop.
+
+Write the offboarding procedure before you need it. "We will figure it out" is how data outlives its contract.
+
+## Noisy neighbours
+
+In a shared schema, one tenant's heavy query or bulk import affects everyone. Mitigations:
+
+- Per-tenant rate limits at the API boundary.
+- Query budgets and statement timeouts.
+- Separate queues for bulk work with bounded concurrency.
+- Monitoring that attributes latency and errors to a tenant.
+
+## Migration strategy
+
+- **Shared schema:** one migration, applied once. The simple option.
+- **Schema per tenant:** migrate every schema, in batches, with progress tracking and the ability to resume. Test on a copy and handle long-running migrations per schema.
+- **Database per tenant:** orchestrate migrations across databases; expect some to be unreachable and design for retry.
+
+<Callout variant="insight" title="Choose the simplest strategy that meets the requirement">
+  If the contract does not demand physical separation, shared schema with strong enforcement is usually the right call. Isolation is a property of enforcement, not of deployment topology.
+</Callout>
+
+## Steps to choose a strategy
+
+<Steps>
+  <Step title="Quantify the tenants">How many, how large, how fast growing?</Step>
+  <Step title="Read the contracts">Data residency, deletion, audit and isolation clauses.</Step>
+  <Step title="Estimate operational load">Migrations, backups, restores and monitoring per strategy.</Step>
+  <Step title="Choose the cheapest that satisfies the contracts">Usually shared schema early.</Step>
+  <Step title="Design enforcement before features">Scopes, policies, RLS and tests from day one.</Step>
+  <Step title="Write onboarding and offboarding">Before the first paying tenant.</Step>
+  <Step title="Revisit at scale">A strategy can change; the data migration is the hard part.</Step>
+</Steps>
+
+## Common traps
+
+- Tenant ID accepted from the request body.
+- Eager-loaded relationships not scoped to the tenant.
+- Jobs that query globally when context is missing.
+- Exports that ignore the tenant filter.
+- RLS enabled but the owner role bypasses it.
+- Assuming schema-per-tenant is free; migrations multiply.
+- Offboarding that deletes the tenant row and leaves orphaned data.
+
+<KeyTakeaways
+  items={[
+    "Shared schema, schema per tenant and database per tenant trade isolation against operational cost.",
+    "Shared schema is cheapest and most fragile; enforcement must be layered and tested.",
+    "The database should enforce tenancy where practical: constraints and RLS.",
+    "Jobs must carry and restore tenant context, and fail closed without it.",
+    "Write onboarding and offboarding before the first tenant.",
+    "Tenant-aware rate limits and timeouts protect against noisy neighbours.",
+  ]}
+/>

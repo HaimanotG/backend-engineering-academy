@@ -1,0 +1,97 @@
+{
+  "code": "Module 12",
+  "number": 12,
+  "stageSlug": "advanced-architecture",
+  "slug": "events",
+  "title": "Events and Event-Driven Design",
+  "summary": "Domain events, listeners and workflow boundaries that remain correct when handlers fail.",
+  "description": "Events decouple producers from reactions, but they also hide control flow. This module covers naming, payload design, synchronous versus queued listeners, event reliability and the audit trail RetailOS needs.",
+  "level": "advanced",
+  "estimatedHours": 8,
+  "status": "outline",
+  "prerequisites": [
+    "Module 10 — Application and Domain Architecture"
+  ],
+  "requiredAssessmentId": "stage-3-assessment",
+  "objectives": [
+    "Design domain events as immutable facts with stable payloads.",
+    "Choose synchronous, queued or outbox-backed delivery.",
+    "Avoid event cascades that are impossible to reason about.",
+    "Build an audit log from domain events without coupling it to every action."
+  ],
+  "topics": [
+    "Domain events",
+    "Laravel events and listeners",
+    "Queued listeners",
+    "Subscribers",
+    "Event naming",
+    "Idempotent handlers",
+    "Audit logs",
+    "Event cascades"
+  ],
+  "lessons": [
+    {
+      "id": "m12-l01",
+      "slug": "domain-events",
+      "title": "Domain Events",
+      "summary": "Name and shape facts so consumers can depend on them safely.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Distinguish domain, application and integration events.",
+        "Design payloads with stable identifiers and no lazy ORM references.",
+        "Document event ownership."
+      ]
+    },
+    {
+      "id": "m12-l02",
+      "slug": "listeners",
+      "title": "Listeners, Subscribers and Queues",
+      "summary": "Understand the execution model behind each listener registration style.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Register listeners explicitly and with discovery.",
+        "Choose queue connections and retry behavior per listener.",
+        "Test listeners in isolation and in the full pipeline."
+      ]
+    },
+    {
+      "id": "m12-l03",
+      "slug": "event-workflows",
+      "title": "Event-Driven Workflows",
+      "summary": "Compose reactions without losing the causal story.",
+      "durationMinutes": 45,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Map workflow state transitions to events.",
+        "Bound fan-out and prevent cycles.",
+        "Observe correlations across asynchronous handlers."
+      ]
+    },
+    {
+      "id": "m12-l04",
+      "slug": "event-reliability",
+      "title": "Reliability Boundaries for Events",
+      "summary": "Events emitted inside a transaction are not automatically delivered.",
+      "durationMinutes": 40,
+      "status": "outline",
+      "type": "lesson",
+      "objectives": [
+        "Recognise the dual-write problem.",
+        "Introduce an outbox boundary.",
+        "Make consumers idempotent."
+      ]
+    }
+  ],
+  "labIds": [
+    "lab-6"
+  ],
+  "assessmentId": "stage-3-assessment",
+  "milestoneIds": [
+    "audit-log"
+  ]
+}

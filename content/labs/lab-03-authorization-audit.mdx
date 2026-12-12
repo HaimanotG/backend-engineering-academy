@@ -1,0 +1,189 @@
+import {
+  Callout,
+  Challenge,
+  Hint,
+  KeyTakeaways,
+  Step,
+  Steps,
+  TradeoffTable,
+} from "@/components/mdx";
+
+## Business context
+
+RetailOS is multi-tenant. Each organisation has its own catalog, stock and purchase orders. The platform team assumed isolation was handled because every query "looked scoped". A penetration test found two ways around it: a role change endpoint that accepted an organisation ID from the request body, and a report export that ran as a queued job without restoring tenant context.
+
+This lab is an audit. You will attack your own access control, write down what you find, and close each hole with a policy, a scope, or a database-level constraint — plus a regression test that would have caught it.
+
+## Threat model
+
+Assume the attacker:
+
+- Is an authenticated user of organisation A.
+- Knows or can guess IDs of resources in organisation B.
+- Can call any endpoint their role allows, including bulk operations and exports.
+- Can influence queued job payloads indirectly through normal actions.
+- Cannot read the database or the application's secrets.
+
+The question for every endpoint and job is: what happens if this actor sends an ID that belongs to another tenant, or a role they should not have?
+
+## Requirements
+
+1. **Every tenant-owned model is scoped.** Reads, writes and deletes are constrained by the authenticated organisation. A cross-tenant ID returns 404, not 403 alone, to avoid confirming existence.
+2. **Authorization lives in policies.** Controllers do not contain `if ($user->role === ...)` checks. Policies are registered and covered by a parameterised matrix test.
+3. **Mass assignment is restricted.** Requests validate an explicit allowlist of fields. Role and organisation fields cannot be set from user input.
+4. **Role changes are privileged.** Only an owner or admin may change roles; a user cannot elevate themselves; the last owner cannot be demoted.
+5. **Queued jobs restore tenant context.** A job that touches tenant data carries an organisation ID and fails closed if it is missing.
+6. **Exports and reports are scoped.** A bulk export cannot be widened by a query parameter.
+7. **Audit evidence exists.** Sensitive changes record actor, tenant, resource and correlation ID.
+
+## Step-by-step
+
+<Steps>
+  <Step title="Map the surface">
+    List every route that touches a tenant-owned model. Include console commands, queued jobs and export endpoints. The HTTP routes are rarely the whole story.
+  </Step>
+  <Step title="Write the attack list">
+    For each route: cross-tenant read, cross-tenant write, cross-tenant delete, role escalation, mass assignment, IDOR on nested resources. Write the exact request you would send.
+  </Step>
+  <Step title="Run the attacks">
+    Build a test suite with two organisations and users in each. Attempt every attack. Record pass/fail. Do not fix anything yet; you want the full picture.
+  </Step>
+  <Step title="Close with policies">
+    Create policies per model and register them. Use `authorizeResource` or explicit `authorize` calls in form requests and controllers. Remove role conditionals from controllers.
+  </Step>
+  <Step title="Add a global tenant scope">
+    Apply a scope or repository constraint that filters by the current organisation. Provide an explicit, audited escape hatch for platform administrators only.
+  </Step>
+  <Step title="Harden jobs">
+    Require an organisation ID in job payloads, restore context in `handle()`, and throw if it is absent. Test the job with the wrong tenant and assert it cannot read the row.
+  </Step>
+  <Step title="Add the database backstop">
+    Where practical, add a composite foreign key or row-level security policy that ties the row to the tenant. The database should refuse a cross-tenant reference even if application code is wrong.
+  </Step>
+  <Step title="Keep the regression suite">
+    Every attack becomes a permanent test. The suite is the evidence that isolation is enforced, and it will catch the next refactor.
+  </Step>
+</Steps>
+
+## Acceptance criteria
+
+- A cross-tenant read returns 404 and creates no data.
+- A cross-tenant write and delete are impossible through every route.
+- Role escalation attempts fail, including self-promotion and demoting the last owner.
+- No endpoint accepts an organisation ID from the request body to select a tenant.
+- Queued jobs fail closed without tenant context.
+- The attack suite runs in CI and covers reads, writes, deletes, roles and exports.
+- An audit record exists for role changes and cross-tenant attempts are logged.
+
+## Testing
+
+```php title="tests/Feature/Security/TenantIsolationTest.php"
+it('cannot read a product from another organisation', function () {
+    [$tenantA, $userA] = tenantWithUser();
+    [$tenantB] = tenantWithUser();
+
+    $product = Product::factory()->for($tenantB)->create();
+
+    $this->actingAs($userA)
+        ->getJson("/api/v1/products/{$product->id}")
+        ->assertNotFound();
+});
+
+it('cannot move a product into another organisation', function () {
+    [$tenantA, $userA] = tenantWithUser();
+    [$tenantB] = tenantWithUser();
+
+    $product = Product::factory()->for($tenantA)->create();
+
+    $this->actingAs($userA)
+        ->patchJson("/api/v1/products/{$product->id}", [
+            'organisation_id' => $tenantB->id,
+            'name' => 'Renamed',
+        ])
+        ->assertUnprocessable()
+        ->assertJsonPath('error.code', 'validation.failed');
+
+    expect($product->fresh()->organisation_id)->toBe($tenantA->id);
+});
+```
+
+```php title="A role matrix test"
+it('enforces the role matrix', function (string $role, string $action, int $status) {
+    [$tenant, $user] = tenantWithUser(role: $role);
+    $order = PurchaseOrder::factory()->for($tenant)->create();
+
+    $this->actingAs($user)
+        ->postJson("/api/v1/purchase-orders/{$order->id}/{$action}")
+        ->assertStatus($status);
+})->with([
+    ['viewer', 'submit', 403],
+    ['buyer', 'submit', 200],
+    ['warehouse', 'submit', 403],
+    ['admin', 'submit', 200],
+]);
+```
+
+<Callout variant="warning" title="403 versus 404">
+  Returning 403 for a cross-tenant resource confirms that the resource exists. For tenant-owned data, prefer 404 so an attacker cannot enumerate IDs. Reserve 403 for cases where the actor legitimately knows the resource exists but lacks a permission.
+</Callout>
+
+## Progressive hints
+
+<Hint title="Hint 1 — Where do tenant leaks hide?">
+  Nested resources (`/orders/{order}/lines/{line}`), bulk endpoints that accept arrays of IDs, exports, search, and queued jobs. A global scope on the parent model does not automatically scope a child loaded by ID.
+</Hint>
+
+<Hint title="Hint 2 — How do I test a queued job's tenant context?">
+  Dispatch the job with an organisation ID, then call `handle()` in a test with the tenant context cleared. Assert it throws rather than reading the first row it finds. Jobs are often the weakest link because they do not pass through middleware.
+</Hint>
+
+<Hint title="Hint 3 — Should the database enforce tenancy?">
+  Yes, as a backstop. A composite foreign key `(organisation_id, product_id)` referencing a composite unique key on the parent makes a cross-tenant reference impossible. Row-level security is stronger but requires disciplined session setup.
+</Hint>
+
+## Trade-offs
+
+<TradeoffTable
+  rows={[
+    { approach: "Application-level scopes", strengths: "Flexible, easy to implement, good error messages", costs: "One forgotten scope is a breach; relies on discipline", useWhen: "Baseline for every tenant-owned query" },
+    { approach: "Database RLS", strengths: "Enforced even for raw queries; strong defence", costs: "Session context management; harder debugging; migration complexity", useWhen: "High-isolation requirements and mature operations" },
+    { approach: "Schema per tenant", strengths: "Strong logical isolation; simpler per-tenant restore", costs: "Migration fan-out; connection management; cross-tenant reporting", useWhen: "A small number of large, regulated tenants" },
+    { approach: "Separate databases", strengths: "Strongest isolation; noisy-neighbour control", costs: "Operational overhead; expensive at scale", useWhen: "Enterprise contracts with strict data residency" },
+  ]}
+/>
+
+## Common mistakes
+
+- Trusting a route model binding to be tenant-safe. It resolves by ID, not by ownership.
+- Putting role checks in controllers and forgetting the console command that calls the same service.
+- Accepting `organisation_id` from the request body.
+- Testing only the happy path for the "wrong" role; test every role against every protected action.
+- Logging cross-tenant attempts without alerting on them.
+- Assuming a queued job inherits the request's tenant context. It does not.
+
+## Submission
+
+Save the PR link and attach the attack list with pass/fail results. In the reflection, name the single change that closed the most risk and the one place where you had to accept residual risk. Be honest about what is not covered.
+
+<Challenge
+  title="Add row-level security to one module"
+  deliverables={[
+    "A PostgreSQL RLS policy for the inventory tables keyed to the current organisation.",
+    "A session-context helper that sets the tenant for HTTP requests and jobs.",
+    "A test proving a raw query cannot read another tenant's rows.",
+    "A rollback plan and a note on the operational risks of RLS.",
+  ]}
+>
+  Choose the inventory module and enforce tenancy at the database with row-level security. Keep the application scope as well; defence in depth is the point. Document how the session variable is set, what happens when it is missing, and how you would debug a query that returns no rows because the policy is too strict.
+</Challenge>
+
+<KeyTakeaways
+  items={[
+    "Tenant isolation is a property of every query path, including jobs and exports.",
+    "Authorization belongs in policies, tested as a matrix, not scattered conditionals.",
+    "Cross-tenant access should usually return 404 to avoid confirming existence.",
+    "Mass assignment is a tenancy risk when organisation or role fields are fillable.",
+    "Queued jobs must restore tenant context explicitly and fail closed.",
+    "Database constraints and RLS are backstops for application mistakes, not replacements for policies.",
+  ]}
+/>

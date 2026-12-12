@@ -1,0 +1,19 @@
+{
+  "number": 6,
+  "slug": "final-project",
+  "title": "Final Engineering Project",
+  "shortTitle": "Capstone",
+  "tagline": "Harden RetailOS, survive realistic incidents and defend the architecture you built.",
+  "description": "The final stage is an engineering review disguised as a course. You will harden the platform, respond to production incidents, investigate performance and security issues, and defend your decisions in a structured architecture review.",
+  "outcomes": [
+    "Run an architecture review and defend trade-offs with evidence.",
+    "Diagnose and mitigate realistic production incidents under uncertainty.",
+    "Complete a capstone implementation challenge against acceptance criteria.",
+    "Produce a release-readiness assessment for a multi-tenant financial-adjacent system."
+  ],
+  "estimatedWeeks": 3,
+  "moduleSlugs": [
+    "production-hardening",
+    "final-assessment"
+  ]
+}

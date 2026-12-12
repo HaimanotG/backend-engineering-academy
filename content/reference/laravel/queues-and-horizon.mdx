@@ -1,0 +1,122 @@
+import { Callout, KeyTakeaways, Step, Steps, Term } from "@/components/mdx";
+
+## The queue contract
+
+A Laravel queue is at-least-once. A job is serialized, pushed to a backend (Redis, database, SQS), claimed by a worker, executed, and acknowledged. If the worker crashes after doing the work but before acknowledging, the job is redelivered. If a job throws, it is retried according to its configuration.
+
+The practical consequence: every job handler must be idempotent. "Exactly once" is an illusion built from at-least-once delivery plus deduplication.
+
+## Job anatomy
+
+```php
+final class SyncSupplierReceipt implements ShouldQueue
+{
+    use InteractsWithQueue, Queueable;
+
+    public int $tries = 5;
+    public int $timeout = 30;
+    public array $backoff = [10, 30, 60, 120];
+
+    public function __construct(
+        public readonly string $receiptId,
+        public readonly string $tenantId,
+    ) {}
+
+    public function handle(SupplierGateway $gateway): void
+    {
+        $receipt = Receipt::query()
+            ->where('organisation_id', $this->tenantId)
+            ->findOrFail($this->receiptId);
+
+        $gateway->push($receipt);
+    }
+}
+```
+
+Pass IDs and context, not serialized models. A model may be deleted or changed between dispatch and execution, and serializing it hides that dependency.
+
+## Retries and backoff
+
+Retries handle transient failures. They must be bounded, and the delay should increase. Jitter prevents synchronized retry storms.
+
+```php
+public function backoff(): array
+{
+    return [10, 30, 90];
+}
+```
+
+For permanent failures, call `$this->fail($e)` so the job does not consume the full retry budget. Retrying a 400 from a supplier wastes capacity and delays the dead-letter signal.
+
+<Callout variant="warning" title="Timeout versus visibility timeout">
+  A job's `$timeout` must be shorter than the queue's visibility timeout (or retry-after). Otherwise the job is redelivered while the first worker is still running it, and two workers process the same work.
+</Callout>
+
+## Idempotency
+
+Deduplicate using a business identifier and a unique constraint, checked inside the job's transaction.
+
+```php
+DB::transaction(function () use ($receipt) {
+    ProcessedMessage::query()->create([
+        'key' => "receipt:{$receipt->id}",
+        'processed_at' => now(),
+    ]);
+
+    $this->apply($receipt);
+});
+```
+
+A duplicate insert throws a unique-constraint exception, which the job treats as "already done" and returns successfully. This is the simplest reliable deduplication pattern.
+
+## Queues by failure domain
+
+A single queue creates head-of-line blocking: a slow supplier sync delays every notification behind it. Use separate queues with separate worker allocations.
+
+```bash
+php artisan queue:work --queue=notifications,default --tries=3
+php artisan queue:work --queue=integrations --timeout=60
+```
+
+## Horizon
+
+Horizon supervises Redis queues, provides a dashboard and exposes metrics: throughput, wait time, runtime and failures. Configure supervisors per queue and monitor:
+
+- Queue depth and wait time.
+- Failed-job rate.
+- Long-running jobs.
+- Worker memory.
+
+## Dispatching after commit
+
+A job dispatched inside a transaction can run before the transaction commits, or run even if it rolls back. Use `afterCommit` or `DB::afterCommit()`.
+
+```php
+SendReceiptNotification::dispatch($receipt->id, $tenantId)
+    ->afterCommit();
+```
+
+## Failed jobs
+
+Failed jobs are production data, not just an error log. Review them, replay safely, and keep enough context to decide. A failed-job spike is an incident signal.
+
+## Steps to debug a stuck queue
+
+<Steps>
+  <Step title="Check the worker">Is a worker running for that queue? `queue:monitor` or Horizon shows it.</Step>
+  <Step title="Check the connection">The job may be on a different connection than the worker is consuming.</Step>
+  <Step title="Check failures">`queue:failed` lists failed jobs with exceptions.</Step>
+  <Step title="Check timeouts">A job that exceeds its timeout is killed and retried; look for repeated starts.</Step>
+  <Step title="Check the payload">A serialized model or a missing class prevents deserialization.</Step>
+</Steps>
+
+<KeyTakeaways
+  items={[
+    "Queues are at-least-once; handlers must be idempotent.",
+    "Pass IDs and context, not models.",
+    "Bound retries, add backoff and jitter, and fail permanently on non-retryable errors.",
+    "Keep the job timeout below the visibility timeout.",
+    "Separate queues by failure domain to avoid head-of-line blocking.",
+    "Dispatch after commit so jobs only run for durable state.",
+  ]}
+/>
